@@ -1164,74 +1164,78 @@
   <div
     class="sticky top-0 z-10 bg-surface-950/95 backdrop-blur border-b border-surface-800/50 px-4 py-3 pb-0"
   >
+    <!-- Bovenste rij: titel + knoppen links, compacte jaarkiezer rechts.
+         De Minpunten-chip zakt op mobiel naar een eigen regel (order-last). -->
     <div
-      class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 mb-3"
+      class="mb-3 flex flex-wrap items-center gap-x-2 gap-y-2 sm:flex-nowrap sm:gap-x-3"
     >
-      <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-        <h1 class="text-xl font-black text-white italic tracking-tighter">
-          Cijfers
-        </h1>
+      <h1
+        class="shrink-0 whitespace-nowrap text-xl font-black text-white italic tracking-tighter sm:order-1"
+      >
+        Cijfers
+      </h1>
+      <IconButton
+        onclick={() => loadGrades(true)}
+        aria-label="Vernieuwen"
+        class="hover:rotate-180 duration-700 sm:order-1"
+      >
+        <svg
+          class="w-4 h-4"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          ><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path
+            d="M21 3v5h-5"
+          /></svg
+        >
+      </IconButton>
+      {#if revealEnabled}
         <IconButton
-          onclick={() => loadGrades(true)}
-          aria-label="Vernieuwen"
-          class="hover:rotate-180 duration-700"
+          onclick={() => gradePeek.update((v) => !v)}
+          aria-label={$gradePeek
+            ? "Cijfers weer verbergen"
+            : "Alle cijfers tonen"}
+          aria-pressed={$gradePeek}
+          title={$gradePeek ? "Cijfers weer verbergen" : "Alle cijfers tonen"}
+          class="{$gradePeek ? 'text-amber-300!' : ''} sm:order-1"
         >
           <svg
             class="w-4 h-4"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
-            stroke-width="2.5"
+            stroke-width="2.2"
             stroke-linecap="round"
             stroke-linejoin="round"
-            ><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path
-              d="M21 3v5h-5"
-            /></svg
           >
+            {#if $gradePeek}
+              <path
+                d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"
+              /><circle cx="12" cy="12" r="3" />
+            {:else}
+              <path
+                d="M17.94 17.94A10.07 10.07 0 0 1 12 19c-6.5 0-10-7-10-7a17.7 17.7 0 0 1 4.06-5.06M9.9 4.24A9.12 9.12 0 0 1 12 4c6.5 0 10 7 10 7a17.6 17.6 0 0 1-2.16 3.19M1 1l22 22"
+              />
+            {/if}
+          </svg>
         </IconButton>
-        {#if revealEnabled}
-          <IconButton
-            onclick={() => gradePeek.update((v) => !v)}
-            aria-label={$gradePeek
-              ? "Cijfers weer verbergen"
-              : "Alle cijfers tonen"}
-            aria-pressed={$gradePeek}
-            title={$gradePeek ? "Cijfers weer verbergen" : "Alle cijfers tonen"}
-            class={$gradePeek ? "text-amber-300!" : ""}
-          >
-            <svg
-              class="w-4 h-4"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              {#if $gradePeek}
-                <path
-                  d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"
-                /><circle cx="12" cy="12" r="3" />
-              {:else}
-                <path
-                  d="M17.94 17.94A10.07 10.07 0 0 1 12 19c-6.5 0-10-7-10-7a17.7 17.7 0 0 1 4.06-5.06M9.9 4.24A9.12 9.12 0 0 1 12 4c6.5 0 10 7 10 7a17.6 17.6 0 0 1-2.16 3.19M1 1l22 22"
-                />
-              {/if}
-            </svg>
-          </IconButton>
-        {/if}
-        {#if $userSettings.showMinpunten !== false}
+      {/if}
+      {#if $userSettings.showMinpunten !== false && compensationList.result.rows.length > 0}
+        <div class="order-last basis-full sm:order-2 sm:basis-auto sm:shrink-0">
           <MinpuntenChip
             result={compensationList.result}
             passGrade={$userSettings.compensation.passGrade}
             decimals={$userSettings.decimalPoints ?? 1}
           />
-        {/if}
-      </div>
+        </div>
+      {/if}
       {#if schoolyears.length > 0}
         <!-- Jaar-/klaskeuze: op mobiel een compacte menuknop, vanaf sm als chips -->
         <div
-          class="flex w-full min-w-0 items-center justify-end gap-2 sm:w-auto sm:flex-1"
+          class="ml-auto flex min-w-0 flex-1 items-center justify-end gap-2 sm:order-3"
         >
           <!-- Vanaf sm: alle schooljaren als chips -->
           <div
@@ -1249,8 +1253,13 @@
             {/each}
           </div>
           <!-- Op mobiel: één compacte knop met de schooljaren in een menu -->
-          <div class="sm:hidden">
-            <DropdownMenu bind:open={yearMenuOpen} align="right">
+          <div class="flex min-w-0 items-center justify-end sm:hidden">
+            <!-- Interne trigger-wrap ook min-w-0 geven, anders duwt een lange klascode de knop voorbij de viewport. -->
+            <DropdownMenu
+              bind:open={yearMenuOpen}
+              align="right"
+              class="min-w-0 max-w-full [&>div]:min-w-0"
+            >
               {#snippet trigger(toggle, open)}
                 <button
                   type="button"
@@ -1258,7 +1267,7 @@
                   aria-haspopup="menu"
                   aria-expanded={open}
                   aria-label="Kies schooljaar"
-                  class="inline-flex h-8 max-w-[45vw] items-center gap-1.5 rounded-m3-sm border px-3 text-label-large transition-all active:scale-95 {open
+                  class="inline-flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-m3-sm border px-2.5 text-label-large transition-all active:scale-95 {open
                     ? 'border-transparent bg-secondary-container text-on-secondary-container'
                     : 'border-surface-700/60 bg-transparent text-gray-300'}"
                 >
@@ -1274,7 +1283,7 @@
                       d="M16 2v4M8 2v4M3 10h18"
                     /></svg
                   >
-                  <span class="truncate"
+                  <span class="min-w-0 truncate"
                     >{selectedYear?.groep?.code ??
                       selectedYear?.studie?.code ??
                       "Schooljaar"}</span

@@ -45,6 +45,8 @@ import {
 /** Agenda: 4 weken terug, 8 weken vooruit. */
 export const CALENDAR_DAYS_BACK = 28;
 export const CALENDAR_DAYS_AHEAD = 56;
+/** Oud huiswerk (inleverdatum vóór deze grens) mag uit de offline-opslag. */
+export const ASSIGNMENT_DAYS_BACK = 28;
 const MESSAGE_DETAILS = 15;
 const ASSIGNMENT_DETAILS = 15;
 const ATTACHMENTS_PER_SYNC = 10;
@@ -123,14 +125,18 @@ async function doSync(pid: number): Promise<SyncResult> {
   }
 
   // 1. Agenda eerst: dat is wat je het vaakst nodig hebt.
+  // Alleen als ALLE vensters live slaagden mogen oude agenda-items weg; een
+  // half geslaagde ronde laat de bestaande kopieën met rust.
+  let calendarComplete = true;
   for (let from = -CALENDAR_DAYS_BACK; from < CALENDAR_DAYS_AHEAD; from += 28) {
     const to = Math.min(from + 27, CALENDAR_DAYS_AHEAD);
+    const failedBefore = result.failed.length;
     const ok = await step(`agenda ${from}..${to}`, () =>
       getCalendarEvents(pid, day(from), day(to)),
     );
+    if (!ok || result.failed.length > failedBefore) calendarComplete = false;
     if (!ok && result.offline) return finish(result, pid);
   }
-  await pruneItemsBefore("calendar", pid, day(-CALENDAR_DAYS_BACK));
 
   // 2. Cijfers: huidig jaar volledig, eerdere jaren voor de voortgangsgrafiek.
   let years: Awaited<ReturnType<typeof getSchoolyears>> = [];
@@ -174,15 +180,19 @@ async function doSync(pid: number): Promise<SyncResult> {
   }
   await step("laatste cijfers", () => getRecentGrades(pid, 5));
 
-  // 3. Opdrachten.
+  // 3. Opdrachten. Alleen bij een volledig geslaagde lijst mogen oude
+  // opdrachten opgeruimd worden.
   let assignments: Awaited<ReturnType<typeof getAssignments>> = [];
-  await step("opdrachten", async () => {
+  const assignmentFailsBefore = result.failed.length;
+  const assignmentsOk = await step("opdrachten", async () => {
     assignments = await getAssignments(
       pid,
       "2013-01-01",
       formatDate(new Date(Date.now() + 365 * 86400000)),
     );
   });
+  const assignmentsComplete =
+    assignmentsOk && result.failed.length === assignmentFailsBefore;
   const open = assignments
     .filter((a) => !a.Afgesloten)
     .sort((a, b) => a.InleverenVoor.localeCompare(b.InleverenVoor))
@@ -259,6 +269,18 @@ async function doSync(pid: number): Promise<SyncResult> {
   await step("activiteiten", () => getActivities(pid));
   await step("leermiddelen", () => getLeermiddelen(pid));
   await step("bronnen", () => getExternalBronSources(pid));
+
+  // 6. Opruimen, alleen als het onderdeel volledig live is opgehaald en de
+  // ronde niet offline is. Anders laten we oude kopieën bewust staan:
+  // dataverlies is erger dan een paar verouderde items.
+  if (!result.offline) {
+    if (calendarComplete) {
+      await pruneItemsBefore("calendar", pid, day(-CALENDAR_DAYS_BACK));
+    }
+    if (assignmentsComplete) {
+      await pruneItemsBefore("assignments", pid, day(-ASSIGNMENT_DAYS_BACK));
+    }
+  }
 
   return finish(result, pid);
 }
