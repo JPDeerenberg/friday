@@ -5,7 +5,10 @@
    * Never red, never alarming (see grades/minpunten.ts).
    */
   import type { CompensationResult } from "#lib/grades/compensation.ts";
-  import { summarizeMinpunten, describeMinpunten } from "#lib/grades/minpunten.ts";
+  import {
+    summarizeMinpunten,
+    describeMinpunten,
+  } from "#lib/grades/minpunten.ts";
   import Icon from "#lib/components/Icon.svelte";
 
   let {
@@ -19,19 +22,106 @@
   } = $props();
 
   let open = $state(false);
-  let root = $state<HTMLElement | null>(null);
+  let root = $state<HTMLDivElement | null>(null);
+  let pill = $state<HTMLButtonElement | null>(null);
+  let pop = $state<HTMLDivElement | null>(null);
+  let popTop = $state(0);
+  let popLeft = $state(8);
+  let popMaxHeight = $state(320);
+
+  const MARGIN = 8;
+  const GAP = 6;
 
   const summary = $derived(summarizeMinpunten(result, passGrade));
   const text = $derived(describeMinpunten(summary));
   const nl = (n: number) => n.toFixed(decimals).replace(".", ",");
   const signed = (n: number) => `${n > 0 ? "+" : ""}${n}`;
 
+  function clamp(value: number, min: number, max: number) {
+    return Math.min(Math.max(value, min), max);
+  }
+
+  /**
+   * De header heeft `backdrop-blur`, waardoor die het containing block wordt
+   * voor fixed kinderen. Verplaats de popup naar <body>, zodat de gemeten
+   * viewport-coördinaten overal kloppen (mobiele header, desktop-sidebar) en
+   * de overflow van de pagina hem nooit kan afknippen.
+   */
+  function portal(node: HTMLDivElement) {
+    document.body.appendChild(node);
+    return {
+      destroy() {
+        node.remove();
+      },
+    };
+  }
+
+  /** Zet de popup onder de trigger, binnen de viewport; klap om als het niet past. */
+  function placePopup() {
+    if (!pill) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = pill.getBoundingClientRect();
+    const width = Math.min(320, vw - MARGIN * 2);
+    const left = clamp(
+      rect.left,
+      MARGIN,
+      Math.max(MARGIN, vw - width - MARGIN),
+    );
+
+    const spaceBelow = vh - rect.bottom - GAP - MARGIN;
+    const spaceAbove = rect.top - GAP - MARGIN;
+    const natural = pop ? pop.scrollHeight + 2 : 0;
+    const flipAbove = natural > spaceBelow && spaceAbove > spaceBelow;
+    const available = Math.max(64, flipAbove ? spaceAbove : spaceBelow);
+    const maxHeight = Math.min(
+      natural > 0 ? natural : available,
+      available,
+      vh - MARGIN * 2,
+    );
+    const height = Math.min(natural > 0 ? natural : maxHeight, maxHeight);
+    const top = clamp(
+      flipAbove ? rect.top - GAP - height : rect.bottom + GAP,
+      MARGIN,
+      Math.max(MARGIN, vh - height - MARGIN),
+    );
+
+    popLeft = left;
+    popTop = top;
+    popMaxHeight = maxHeight;
+  }
+
+  function toggle() {
+    if (open) {
+      open = false;
+      return;
+    }
+    // Positioneer alvast vóór de eerste paint; na het meten verfijnen we.
+    placePopup();
+    open = true;
+  }
+
   function onWindowClick(e: MouseEvent) {
-    if (open && root && !root.contains(e.target as Node)) open = false;
+    if (!open) return;
+    const target = e.target as Node;
+    if (root?.contains(target) || pop?.contains(target)) return;
+    open = false;
   }
   function onKey(e: KeyboardEvent) {
     if (e.key === "Escape") open = false;
   }
+
+  $effect(() => {
+    if (!open) return;
+    const frame = requestAnimationFrame(() => placePopup());
+    window.addEventListener("resize", placePopup);
+    window.addEventListener("scroll", placePopup, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", placePopup);
+      window.removeEventListener("scroll", placePopup, true);
+    };
+  });
 </script>
 
 <svelte:window onclick={onWindowClick} onkeydown={onKey} />
@@ -44,14 +134,22 @@
       class:great={text.tone === "great"}
       aria-expanded={open}
       aria-haspopup="dialog"
-      onclick={() => (open = !open)}
+      bind:this={pill}
+      onclick={toggle}
     >
       <Icon name={text.tone === "great" ? "sparkles" : "sprout"} size={13} />
       {text.headline}
     </button>
 
     {#if open}
-      <div class="pop" role="dialog" aria-label="Minpunten">
+      <div
+        class="pop"
+        role="dialog"
+        aria-label="Minpunten"
+        bind:this={pop}
+        use:portal
+        style="top: {popTop}px; left: {popLeft}px; max-height: {popMaxHeight}px;"
+      >
         <p class="hint">{text.hint}</p>
         {#if summary.subjects.length > 0}
           <ul>
@@ -102,11 +200,14 @@
     border-color: rgb(16 185 129 / 0.3);
   }
   .pop {
-    position: absolute;
+    position: fixed;
     z-index: 30;
-    top: calc(100% + 0.4rem);
-    left: 0;
-    width: min(20rem, calc(100vw - 2rem));
+    width: min(20rem, calc(100vw - 1rem));
+    max-width: calc(100vw - 1rem);
+    max-height: calc(100vh - 1rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
     padding: 0.8rem 0.9rem;
     border-radius: 1rem;
     color: white;
