@@ -39,6 +39,7 @@
   import FriendsCard from "#lib/components/FriendsCard.svelte";
   import WrappedCard from "#lib/components/WrappedCard.svelte";
   import WrappedStory from "#lib/components/WrappedStory.svelte";
+  import AbsenceStatsCard from "#lib/components/AbsenceStatsCard.svelte";
   import { recordQuestEvent } from "#lib/quests-store.ts";
   import { homeworkKey } from "#lib/quests.ts";
   import {
@@ -1243,6 +1244,12 @@
     {#if showWrapped}
       <WrappedStory onclose={() => (showWrapped = false)} />
     {/if}
+
+    <!-- Absence counters load on their own, so a slow Magister call here can
+         never hold up the dashboard loader. -->
+    <section class="mt-10">
+      <AbsenceStatsCard />
+    </section>
   </main>
 </div>
 

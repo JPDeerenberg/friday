@@ -36,6 +36,9 @@
   let hand = $state<BlackjackHand | null>(null);
   let shoe = $state<Card[]>(createShoe());
   let bet = $state(10);
+  /** Editable draft; kept separate so an empty field can disable dealing. */
+  let betDraft = $state("10");
+  let customBet = $state(false);
   let fxCanvas: HTMLCanvasElement | undefined = $state();
   let feltEl: HTMLDivElement | undefined = $state();
   let flashTone = $state<"gold" | "red" | "blue" | null>(null);
@@ -52,6 +55,13 @@
   /** Deterministic indices; the CSS spreads the coins across the table. */
   const coinRain = Array.from({ length: 18 }, (_, i) => i);
 
+  /** Whole XP within the wallet: at least 1, never negative. */
+  function clampBet(value: number, max: number): number {
+    if (max < 1) return 0;
+    if (!Number.isFinite(value)) return 1;
+    return Math.min(max, Math.max(1, Math.floor(value)));
+  }
+
   const wallet = $derived($quests.xp);
   const stats = $derived($casino.stats);
   const playerValue = $derived(hand ? handValue(hand.player) : null);
@@ -65,9 +75,19 @@
   const finished = $derived(hand?.phase === "done");
   const inProgress = $derived(hand?.phase === "player");
   const net = $derived(hand && hand.result ? hand.payout - hand.totalWager : 0);
-  const effectiveBet = $derived(
-    wallet < 1 ? 0 : Math.min(wallet, Math.max(1, Math.floor(bet))),
-  );
+  const effectiveBet = $derived(clampBet(bet, wallet));
+  const betValid = $derived(betDraft.trim() !== "" && effectiveBet >= 1);
+  const canDeal = $derived(betValid && effectiveBet >= 1);
+
+  // Keep the selected amount affordable when a loss lowers the wallet. Skip
+  // the in-between state where the stake has left the wallet but payout is
+  // still pending, so a hand does not silently rewrite the next bet.
+  $effect(() => {
+    const max = wallet;
+    if (hand?.phase === "player" || max < 1 || bet <= max) return;
+    bet = max;
+    if (betDraft !== "") betDraft = String(max);
+  });
 
   // Count the wallet up/down instead of snapping, so a payout visibly lands.
   $effect(() => {
@@ -325,11 +345,55 @@
     return "De dealer wint deze";
   }
 
+  function selectBet(amount: number): void {
+    const next = clampBet(amount, wallet);
+    bet = next;
+    betDraft = String(next);
+    customBet = false;
+  }
+
+  function nudgeBet(delta: number): void {
+    if (!betValid) return;
+    const next = clampBet(effectiveBet + delta, wallet);
+    bet = next;
+    betDraft = String(next);
+    customBet = true;
+  }
+
+  function onBetInput(
+    event: Event & { currentTarget: HTMLInputElement },
+  ): void {
+    const input = event.currentTarget;
+    customBet = true;
+    if (input.value.trim() === "" || !Number.isFinite(input.valueAsNumber)) {
+      betDraft = "";
+      input.value = "";
+      return;
+    }
+    const next = clampBet(input.valueAsNumber, wallet);
+    bet = next;
+    betDraft = String(next);
+    // Rein in values the number field lets through (decimals, leading signs).
+    if (input.value !== betDraft) input.value = betDraft;
+  }
+
+  function normalizeBet(): void {
+    if (wallet < 1) {
+      betDraft = "";
+      return;
+    }
+    if (!betValid || Number(betDraft) !== effectiveBet) {
+      bet = effectiveBet;
+      betDraft = String(effectiveBet);
+    }
+  }
+
   function start(): void {
-    const stake = Math.min(effectiveBet, wallet);
-    if (stake < 1) return;
+    const stake = effectiveBet;
+    if (!canDeal || stake < 1) return;
     clearOutcome();
     bet = stake;
+    betDraft = String(stake);
     if (!spendXp(stake)) return;
     const next = startHand(shoe, stake);
     shoe = next.shoe;
@@ -584,9 +648,9 @@
               <button
                 type="button"
                 class="chip"
-                class:active={effectiveBet === amount}
+                class:active={!customBet && effectiveBet === amount}
                 disabled={amount > wallet}
-                onclick={() => (bet = amount)}
+                onclick={() => selectBet(amount)}
               >
                 {amount}
               </button>
@@ -594,17 +658,65 @@
             <button
               type="button"
               class="chip all"
-              class:active={effectiveBet === wallet && wallet > 0}
+              class:active={!customBet && effectiveBet === wallet && wallet > 0}
               disabled={wallet < 1}
-              onclick={() => (bet = wallet)}
+              onclick={() => selectBet(wallet)}
             >
               All-in
             </button>
           </div>
+          <div class="custom-bet">
+            <label
+              class="custom-label"
+              class:active={customBet && betValid}
+              for="blackjack-custom-bet">Eigen inzet</label
+            >
+            <div class="stepper" class:active={customBet && betValid}>
+              <button
+                type="button"
+                class="step"
+                aria-label="Inzet met 1 XP verlagen"
+                disabled={wallet < 1 || !betValid || effectiveBet <= 1}
+                onclick={() => nudgeBet(-1)}
+              >
+                −
+              </button>
+              <input
+                id="blackjack-custom-bet"
+                class="bet-input tabular-nums"
+                type="number"
+                inputmode="numeric"
+                enterkeyhint="go"
+                autocomplete="off"
+                min="1"
+                max={wallet}
+                step="1"
+                value={betDraft}
+                disabled={wallet < 1}
+                oninput={onBetInput}
+                onblur={normalizeBet}
+                onkeydown={(e) => {
+                  if (e.key === "Enter" && canDeal) {
+                    e.preventDefault();
+                    start();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                class="step"
+                aria-label="Inzet met 1 XP verhogen"
+                disabled={wallet < 1 || !betValid || effectiveBet >= wallet}
+                onclick={() => nudgeBet(1)}
+              >
+                +
+              </button>
+            </div>
+          </div>
           <button
             type="button"
             class="deal"
-            disabled={wallet < 1 || effectiveBet < 1}
+            disabled={!canDeal}
             onclick={start}
           >
             <Icon name="cards" size={16} />
@@ -1251,7 +1363,9 @@
   }
   .actions button:disabled,
   .deal:disabled,
-  .chip:disabled {
+  .chip:disabled,
+  .step:disabled,
+  .bet-input:disabled {
     opacity: 0.4;
   }
   .betting {
@@ -1302,6 +1416,89 @@
   }
   .chip.all {
     flex-basis: 100%;
+  }
+  .custom-bet {
+    display: grid;
+    gap: 0.3rem;
+    min-width: 0;
+  }
+  .custom-label {
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: rgb(156 163 175);
+    transition: color 0.15s ease;
+  }
+  .custom-label.active {
+    color: rgb(252 211 77);
+  }
+  .stepper {
+    display: grid;
+    grid-template-columns: 2.75rem minmax(0, 1fr) 2.75rem;
+    align-items: stretch;
+    gap: 0.35rem;
+    min-width: 0;
+  }
+  .step {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    border-radius: 0.7rem;
+    font-size: 1.15rem;
+    font-weight: 800;
+    line-height: 1;
+    color: rgb(229 231 235);
+    background: color-mix(in oklch, white, transparent 90%);
+    border: 1px solid transparent;
+    touch-action: manipulation;
+    transition:
+      transform 0.15s ease,
+      border-color 0.15s ease,
+      color 0.15s ease,
+      background 0.15s ease;
+  }
+  .step:hover:not(:disabled) {
+    border-color: rgb(255 255 255 / 0.22);
+    color: rgb(252 211 77);
+    background: color-mix(in oklch, white, transparent 84%);
+  }
+  .step:active:not(:disabled) {
+    transform: scale(0.94);
+  }
+  .bet-input {
+    width: 100%;
+    min-width: 0;
+    min-height: 2.75rem;
+    padding: 0 0.4rem;
+    border-radius: 0.7rem;
+    text-align: center;
+    font-size: 1rem;
+    font-weight: 800;
+    color: white;
+    background: rgb(0 0 0 / 0.22);
+    border: 1px solid rgb(255 255 255 / 0.16);
+    appearance: textfield;
+    -moz-appearance: textfield;
+    transition:
+      border-color 0.15s ease,
+      box-shadow 0.15s ease,
+      color 0.15s ease;
+  }
+  .bet-input::-webkit-inner-spin-button,
+  .bet-input::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  .step:focus-visible,
+  .bet-input:focus-visible {
+    outline: 2px solid rgb(252 211 77 / 0.75);
+    outline-offset: 1px;
+  }
+  .stepper.active .bet-input {
+    border-color: rgb(252 211 77 / 0.65);
+    color: rgb(252 211 77);
+    box-shadow: inset 0 0 14px rgb(252 211 77 / 0.1);
   }
   .broke {
     font-size: 0.75rem;
@@ -1602,12 +1799,17 @@
     .chip,
     .actions button,
     .play,
-    .deal {
+    .deal,
+    .custom-label,
+    .step,
+    .bet-input {
       transition: none;
     }
     .card:hover,
     .actions button:hover:not(:disabled),
-    .chip:hover:not(:disabled) {
+    .chip:hover:not(:disabled),
+    .step:hover:not(:disabled),
+    .step:active:not(:disabled) {
       transform: none;
     }
   }
