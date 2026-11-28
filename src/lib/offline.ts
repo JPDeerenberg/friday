@@ -240,13 +240,67 @@ function itemPrefix(kind: string, pid: number) {
   return `${kind}:${pid}:`;
 }
 
+/** Echte kalenderdatum-check (YYYY-MM-DD), niet alleen de vorm. */
+function isDateOnly(s: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day
+  );
+}
+
+/**
+ * Alleen het datumdeel van een ISO-string, en alleen als het een echte
+ * kalenderdatum is. Leeg/onparsebaar wordt "", zodat zulke records nooit
+ * per ongeluk in een bereik vallen en bij de volgende opslag opgeruimd worden.
+ */
 function dateOnly(s: string | null | undefined): string {
-  return (s ?? "").slice(0, 10);
+  if (typeof s !== "string") return "";
+  const d = s.slice(0, 10);
+  return isDateOnly(d) ? d : "";
+}
+
+/** Ligt `date` (YYYY-MM-DD) in het geldige venster [start, end]? */
+function isInRange(date: string, start: string, end: string): boolean {
+  const from = dateOnly(start);
+  const to = dateOnly(end);
+  if (!from || !to || from > to) return false;
+  return date >= from && date <= to;
+}
+
+/** Sleutel-deel voor een item-id; null als het id niet bruikbaar is. */
+function usableId(value: unknown): string | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : null;
+  }
+  if (typeof value === "string") {
+    const id = value.trim();
+    return id === "" ? null : id;
+  }
+  return null;
 }
 
 /**
  * Vervang alles binnen [start, end] door `items`. Items buiten dat venster
  * blijven staan, zodat bladeren door verschillende weken de opslag opbouwt.
+ *
+ * Fail-safes:
+ * - Eerst wordt de complete nieuwe set gevalideerd. Is de payload geen array,
+ *   of heeft een item geen bruikbaar id, dan wordt er niets gewijzigd: liever
+ *   een oude kopie dan data verliezen.
+ * - Opruimen gebeurt op id (niet op datum): een record verdwijnt alleen als
+ *   het niet meer in de verse set staat én in dit venster lag (of een lege/
+ *   ongeldige datum had). Een item dat naar een andere datum verschoof blijft
+ *   dus staan tot het daar opnieuw wordt opgeslagen; buiten het venster wordt
+ *   nooit iets aangeraakt.
+ * - Verwijderen en schrijven delen één readwrite-transactie. Bij een fout
+ *   wordt die teruggedraaid, zodat het bereik nooit half leeg achterblijft.
  */
 export async function saveRange<T>(
   kind: string,
@@ -258,30 +312,77 @@ export async function saveRange<T>(
   dateOfItem: (t: T) => string | null | undefined,
 ): Promise<void> {
   if (!enabled) return;
+
+  // Valideer de verse payload vóór we iets in de database aanraken.
+  if (!Array.isArray(items)) {
+    console.warn(`[Offline] saveRange ${kind}: payload is not an array`);
+    return;
+  }
+  const fresh: Array<{ id: string; date: string; data: T }> = [];
+  try {
+    for (const it of items) {
+      const id = usableId(idOf(it));
+      if (id === null) {
+        console.warn(
+          `[Offline] saveRange ${kind}: item without usable id; keeping stored data`,
+        );
+        return;
+      }
+      fresh.push({ id, date: dateOnly(dateOfItem(it)), data: it });
+    }
+  } catch (e) {
+    console.warn(`[Offline] saveRange ${kind}: invalid payload`, e);
+    return;
+  }
+
+  const freshIds = new Set(fresh.map((it) => it.id));
   try {
     const db = await getDb();
     const tx = db.transaction(ITEMS, "readwrite");
-    const store = tx.store;
-    const prefix = itemPrefix(kind, pid);
-    const range = IDBKeyRange.bound(prefix, prefix + "\uffff");
-    let cursor = await store.openCursor(range);
-    while (cursor) {
-      const d = (cursor.value as ItemEntry).date;
-      if (d >= start && d <= end) await cursor.delete();
-      cursor = await cursor.continue();
+    // Als we hieronder moeten afbreken, hoort de afwijzing van `tx.done` bij
+    // de afhandeling; zonder deze handler wordt het een unhandled rejection.
+    void tx.done.catch(() => {});
+    try {
+      const store = tx.store;
+      const prefix = itemPrefix(kind, pid);
+      const range = IDBKeyRange.bound(prefix, prefix + "\uffff");
+      let cursor = await store.openCursor(range);
+      while (cursor) {
+        const key = String(cursor.key);
+        const localId = key.slice(prefix.length);
+        const stored = cursor.value as Partial<ItemEntry> | undefined;
+        const storedDate =
+          typeof stored?.date === "string" ? dateOnly(stored.date) : "";
+        const stale = !freshIds.has(localId);
+        // Alleen records die echt bij dit venster horen (of waarvan de datum
+        // onbruikbaar is) mogen weg. Een opgeslagen buurweek blijft staan.
+        if (stale && (storedDate === "" || isInRange(storedDate, start, end))) {
+          await cursor.delete();
+        }
+        cursor = await cursor.continue();
+      }
+      const now = Date.now();
+      for (const it of fresh) {
+        await store.put(
+          {
+            date: it.date,
+            data: it.data,
+            savedAt: now,
+          } satisfies ItemEntry<T>,
+          `${prefix}${it.id}`,
+        );
+      }
+      await tx.done;
+    } catch (e) {
+      // Expliciet terugdraaien: een eigen fout (geen IDB-requestfout) zou
+      // anders de transactie alsnog kunnen laten committen.
+      try {
+        tx.abort();
+      } catch {
+        // Transactie was al afgelopen/afgebroken.
+      }
+      throw e;
     }
-    const now = Date.now();
-    for (const it of items) {
-      await store.put(
-        {
-          date: dateOnly(dateOfItem(it)),
-          data: it,
-          savedAt: now,
-        } satisfies ItemEntry<T>,
-        `${prefix}${idOf(it)}`,
-      );
-    }
-    await tx.done;
   } catch (e) {
     console.warn(`[Offline] saveRange failed for ${kind}`, e);
   }
@@ -328,12 +429,20 @@ export async function loadItem<T>(
   }
 }
 
-/** Verwijder bewaarde items die vóór `cutoff` (YYYY-MM-DD) vallen. */
+/**
+ * Verwijder bewaarde items die vóór `cutoff` (YYYY-MM-DD) vallen.
+ * Een ongeldige cutoff wordt genegeerd: nooit per ongeluk alles wissen.
+ */
 export async function pruneItemsBefore(
   kind: string,
   pid: number,
   cutoff: string,
 ): Promise<void> {
+  const before = dateOnly(cutoff);
+  if (!before) {
+    console.warn(`[Offline] prune skipped for ${kind}: invalid cutoff`, cutoff);
+    return;
+  }
   try {
     const db = await getDb();
     const tx = db.transaction(ITEMS, "readwrite");
@@ -342,7 +451,11 @@ export async function pruneItemsBefore(
       IDBKeyRange.bound(prefix, prefix + "\uffff"),
     );
     while (cursor) {
-      if ((cursor.value as ItemEntry).date < cutoff) await cursor.delete();
+      const stored = cursor.value as Partial<ItemEntry> | undefined;
+      const d = typeof stored?.date === "string" ? dateOnly(stored.date) : "";
+      // Ook records zonder bruikbare datum kunnen nooit meer getoond worden
+      // door loadRange; die ruimen we hier mee op.
+      if (d === "" || d < before) await cursor.delete();
       cursor = await cursor.continue();
     }
     await tx.done;

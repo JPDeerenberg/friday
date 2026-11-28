@@ -1844,8 +1844,8 @@
                       </p>
 
                       <!-- Enable toggle -->
-                      <div class="flex items-center justify-between">
-                        <div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div class="min-w-0">
                           <p class="text-title-small text-gray-100">
                             AI Assistent inschakelen
                           </p>
@@ -1880,7 +1880,7 @@
                             placeholder={aiHasKey
                               ? "•••••••• (opgeslagen)"
                               : "sk-..."}
-                            class="flex-1 bg-surface-800/80 border border-white/10 rounded-m3-xs px-4 py-3 text-body-medium text-white placeholder-gray-600 focus:outline-none focus:border-primary-500/50 transition-all font-mono"
+                            class="min-w-0 flex-1 bg-surface-800/80 border border-white/10 rounded-m3-xs px-4 py-3 text-body-medium text-white placeholder-gray-600 focus:outline-none focus:border-primary-500/50 transition-all font-mono"
                           />
                           <Button
                             variant="text"
@@ -1924,7 +1924,9 @@
                         <span class="text-label-medium text-gray-500"
                           >AI Provider</span
                         >
-                        <div class="grid grid-cols-2 gap-2">
+                        <div
+                          class="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2"
+                        >
                           {#each Object.entries(AI_PROVIDERS) as [key, info]}
                             <Chip
                               variant="filter"
@@ -1934,7 +1936,7 @@
                                 aiBaseUrl = info.defaultBaseUrl;
                                 aiModel = info.defaultModel;
                               }}
-                              class="h-auto! flex-col items-start gap-0 py-3 px-4 w-full"
+                              class="h-auto! w-full min-w-0 flex-col items-start gap-0 py-3 px-4 text-left whitespace-normal! break-words"
                             >
                               <span class="block text-label-medium"
                                 >{info.label}</span
@@ -1976,8 +1978,8 @@
                       <div class="w-full h-px bg-white/5"></div>
 
                       <!-- Data Access Toggle -->
-                      <div class="flex items-center justify-between">
-                        <div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div class="min-w-0">
                           <p class="text-title-small text-gray-100">
                             Toegang tot schoolgegevens
                           </p>
@@ -1997,7 +1999,7 @@
 
                       {#if aiUseDataAccess}
                         <div
-                          class="rounded-m3-md px-4 py-3 bg-primary-500/5 border border-primary-500/10 text-body-medium text-gray-400 leading-relaxed"
+                          class="min-w-0 break-words rounded-m3-md px-4 py-3 bg-primary-500/5 border border-primary-500/10 text-body-medium text-gray-400 leading-relaxed"
                         >
                           <span class="text-label-medium text-primary-400"
                             >✓ Data-toegang ingeschakeld</span
@@ -2016,7 +2018,7 @@
                         </div>
                       {:else}
                         <div
-                          class="rounded-m3-md px-4 py-3 bg-amber-500/5 border border-amber-500/10 text-body-medium text-gray-400 leading-relaxed"
+                          class="min-w-0 break-words rounded-m3-md px-4 py-3 bg-amber-500/5 border border-amber-500/10 text-body-medium text-gray-400 leading-relaxed"
                         >
                           <span
                             class="text-label-medium text-amber-400 inline-flex items-center gap-1"
@@ -2081,7 +2083,8 @@
                             size={14}
                             class="mt-0.5"
                           />
-                          <span>{aiTestResult}</span>
+                          <span class="min-w-0 break-words">{aiTestResult}</span
+                          >
                         </div>
                       {/if}
                     </div>
@@ -2110,8 +2113,8 @@
 
                       <div class="h-px w-full bg-white/5"></div>
 
-                      <div class="flex items-center justify-between">
-                        <div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div class="min-w-0">
                           <p class="text-title-small text-gray-100">
                             AI mag notities bewerken
                           </p>
@@ -2132,8 +2135,8 @@
                         />
                       </div>
 
-                      <div class="flex items-center justify-between">
-                        <div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div class="min-w-0">
                           <p class="text-title-small text-gray-100">
                             Notities gebruiken in nieuwe chats
                           </p>
@@ -2157,8 +2160,8 @@
                       <div class="h-px w-full bg-white/5"></div>
 
                       <!-- Chat privacy (Phase 5 item 3) -->
-                      <div class="flex items-center justify-between">
-                        <div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div class="min-w-0">
                           <p class="text-title-small text-gray-100">
                             Gesprekken bewaren
                           </p>
@@ -2178,8 +2181,8 @@
                       </div>
 
                       {#if $userSettings.saveAiChats}
-                        <div class="flex items-center justify-between gap-4">
-                          <div>
+                        <div class="flex flex-col gap-2">
+                          <div class="min-w-0">
                             <p class="text-title-small text-gray-100">
                               Bewaartermijn
                             </p>
@@ -2199,7 +2202,7 @@
                                   v === "" ? null : Number(v),
                               }));
                             }}
-                            class="shrink-0 bg-surface-800/80 border border-white/10 rounded-m3-xs px-3 py-2 text-body-medium text-white focus:outline-none focus:border-primary-500/50"
+                            class="w-full bg-surface-800/80 border border-white/10 rounded-m3-xs px-3 py-3 text-body-medium text-white focus:outline-none focus:border-primary-500/50"
                             aria-label="Bewaartermijn gesprekken"
                           >
                             <option value={30}>30 dagen</option>
@@ -2245,7 +2248,7 @@
 
                       {#if notesError}
                         <div
-                          class="rounded-m3-md border border-red-500/20 bg-red-500/10 px-5 py-3 text-body-small text-red-400"
+                          class="min-w-0 break-words rounded-m3-md border border-red-500/20 bg-red-500/10 px-5 py-3 text-body-small text-red-400"
                         >
                           {notesError}
                         </div>
@@ -2420,7 +2423,9 @@
                             <div
                               class="rounded-m3-xs border border-white/5 bg-surface-800/60 px-3 py-2"
                             >
-                              <p class="text-label-medium text-gray-200">
+                              <p
+                                class="min-w-0 break-words text-label-medium text-gray-200"
+                              >
                                 <span
                                   class="font-bold {entry.status === 'ok'
                                     ? 'text-emerald-400'
@@ -2433,7 +2438,9 @@
                                   {entry.durationMs}ms
                                 </span>
                               </p>
-                              <p class="text-label-small text-gray-500">
+                              <p
+                                class="min-w-0 break-words text-label-small text-gray-500"
+                              >
                                 {new Date(entry.ts).toLocaleString("nl-NL", {
                                   day: "numeric",
                                   month: "short",

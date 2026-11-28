@@ -14,6 +14,7 @@ import {
   loadDownloadedPath,
   loadFile,
   loadIdentity,
+  loadItem,
   loadRange,
   MAX_OFFLINE_FILE_BYTES,
   offlineStatus,
@@ -33,6 +34,40 @@ const ev = (Id: number, d: string, t = "x"): Ev => ({
   t,
 });
 const boom = () => Promise.reject(new Error("Magister is down"));
+
+type Hw = { Id: number; InleverenVoor: string };
+const hw = (Id: number, d: string): Hw => ({
+  Id,
+  InleverenVoor: `${d}T23:59:00Z`,
+});
+
+const calendarArgs = (
+  start: string,
+  end: string,
+  fetcher: () => Promise<Ev[]>,
+) => ({
+  kind: "calendar",
+  pid: 7,
+  start,
+  end,
+  fetcher,
+  idOf: (e: Ev) => e.Id,
+  dateOf: (e: Ev) => e.Start,
+});
+
+const assignmentArgs = (
+  start: string,
+  end: string,
+  fetcher: () => Promise<Hw[]>,
+) => ({
+  kind: "assignments",
+  pid: 7,
+  start,
+  end,
+  fetcher,
+  idOf: (a: Hw) => a.Id,
+  dateOf: (a: Hw) => a.InleverenVoor,
+});
 
 test("live result is saved and returned; failure falls back to the copy", async () => {
   setOfflineEnabled(true);
@@ -126,6 +161,227 @@ test("range: live replaces only its own window, failure serves saved items", asy
     left!.items.map((e) => e.Id),
     [3],
   );
+});
+
+test("range: fresh empty result clears exactly the successful window", async () => {
+  setOfflineEnabled(true);
+  await clearOffline();
+  await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", async () => [
+      ev(1, "2026-11-02"),
+      ev(2, "2026-11-10"),
+    ]),
+  );
+  await withOfflineRange(
+    calendarArgs("2026-11-15", "2026-11-28", async () => [ev(3, "2026-11-16")]),
+  );
+
+  // Magister says the first window is now empty (lessons cancelled/removed).
+  const fresh = await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", async () => []),
+  );
+  assert.deepStrictEqual(fresh, []);
+  assert.strictEqual(
+    await loadRange("calendar", 7, "2026-11-01", "2026-11-14"),
+    null,
+  );
+  // The neighbouring window must survive: we never touch records outside the
+  // range that was just fetched successfully.
+  const next = await loadRange<Ev>("calendar", 7, "2026-11-15", "2026-11-28");
+  assert.deepStrictEqual(
+    next!.items.map((e) => e.Id),
+    [3],
+  );
+  assert.ok(await loadItem("calendar", 7, 3));
+});
+
+test("range: stale item with empty or invalid date is removed", async () => {
+  setOfflineEnabled(true);
+  await clearOffline();
+  await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", async () => [
+      ev(1, "2026-11-02"),
+      { Id: 98, Start: "not-a-date", t: "invalid" },
+      { Id: 99, Start: "", t: "empty" },
+    ]),
+  );
+  assert.ok(await loadItem("calendar", 7, 98));
+  assert.ok(await loadItem("calendar", 7, 99));
+
+  // Both records cannot be attributed to a window; a successful replace of
+  // this range must clean them up because they are no longer fresh.
+  await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", async () => [
+      ev(1, "2026-11-02"),
+      ev(2, "2026-11-03"),
+    ]),
+  );
+  assert.strictEqual(await loadItem("calendar", 7, 98), null);
+  assert.strictEqual(await loadItem("calendar", 7, 99), null);
+  const hit = await loadRange<Ev>("calendar", 7, "2026-11-01", "2026-11-14");
+  assert.deepStrictEqual(
+    hit!.items.map((e) => e.Id),
+    [1, 2],
+  );
+});
+
+test("range: failed fetch returns the stored window and keeps it", async () => {
+  setOfflineEnabled(true);
+  await clearOffline();
+  await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", async () => [
+      ev(1, "2026-11-02"),
+      ev(2, "2026-11-10"),
+    ]),
+  );
+
+  const fallback = await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", boom),
+  );
+  assert.deepStrictEqual(
+    fallback.map((e) => e.Id),
+    [1, 2],
+  );
+  // A failed fetch must never delete or overwrite the saved range.
+  const stored = await loadRange<Ev>("calendar", 7, "2026-11-01", "2026-11-14");
+  assert.deepStrictEqual(
+    stored!.items.map((e) => e.Id),
+    [1, 2],
+  );
+  assert.strictEqual(stored!.items[0].t, "x");
+});
+
+test("range: moved item is overwritten in place, never duplicated", async () => {
+  setOfflineEnabled(true);
+  await clearOffline();
+  await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", async () => [ev(1, "2026-11-05")]),
+  );
+  // The same event (same id) moved to December.
+  await withOfflineRange(
+    calendarArgs("2026-12-01", "2026-12-14", async () => [
+      ev(1, "2026-12-05", "moved"),
+    ]),
+  );
+  // Refetching the old window must leave the moved copy alone: its stored
+  // date is genuinely outside this window.
+  await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", async () => []),
+  );
+
+  assert.strictEqual(
+    await loadRange("calendar", 7, "2026-11-01", "2026-11-14"),
+    null,
+  );
+  const dec = await loadRange<Ev>("calendar", 7, "2026-12-01", "2026-12-14");
+  assert.deepStrictEqual(
+    dec!.items.map((e) => e.Id),
+    [1],
+  );
+  assert.strictEqual(dec!.items[0].t, "moved");
+  const all = await loadRange<Ev>("calendar", 7, "2026-01-01", "2026-12-31");
+  assert.strictEqual(all!.items.length, 1);
+});
+
+test("range: invalid payload aborts the replace and keeps stored data", async () => {
+  setOfflineEnabled(true);
+  await clearOffline();
+  await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", async () => [
+      ev(1, "2026-11-02"),
+      ev(2, "2026-11-10"),
+    ]),
+  );
+
+  // An item without a usable id must abort the whole replace, not silently
+  // drop it and delete everything else in the window.
+  const bad = [
+    { Id: undefined, Start: "2026-11-03T08:00:00Z", t: "bad" },
+  ] as unknown as Ev[];
+  await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", async () => bad),
+  );
+  // A non-array payload must also leave the stored range untouched.
+  await withOfflineRange(
+    calendarArgs(
+      "2026-11-01",
+      "2026-11-14",
+      async () => ({ nope: true }) as unknown as Ev[],
+    ),
+  );
+
+  const stored = await loadRange<Ev>("calendar", 7, "2026-11-01", "2026-11-14");
+  assert.deepStrictEqual(
+    stored!.items.map((e) => e.Id),
+    [1, 2],
+  );
+});
+
+test("assignments: prune removes old homework and ignores invalid cutoffs", async () => {
+  setOfflineEnabled(true);
+  await clearOffline();
+  await withOfflineRange(
+    assignmentArgs("2026-01-01", "2026-12-31", async () => [
+      hw(1, "2026-09-01"),
+      hw(2, "2026-10-15"),
+      hw(3, "2026-11-20"),
+    ]),
+  );
+
+  // A broken cutoff (e.g. from a bad clock/locale) must not wipe anything.
+  await pruneItemsBefore("assignments", 7, "not-a-date");
+  assert.strictEqual(
+    (await loadRange<Hw>("assignments", 7, "2026-01-01", "2026-12-31"))!.items
+      .length,
+    3,
+  );
+
+  await pruneItemsBefore("assignments", 7, "2026-10-01");
+  const left = await loadRange<Hw>(
+    "assignments",
+    7,
+    "2026-01-01",
+    "2026-12-31",
+  );
+  assert.deepStrictEqual(
+    left!.items.map((a) => a.Id),
+    [2, 3],
+  );
+});
+
+test("range: failed write rolls back the whole replace", async () => {
+  setOfflineEnabled(true);
+  await clearOffline();
+  await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", async () => [
+      ev(1, "2026-11-02"),
+      ev(2, "2026-11-10"),
+    ]),
+  );
+
+  // IndexedDB cannot clone a function, so the insert fails after record 1 was
+  // already deleted. The transaction must roll back instead of leaving a
+  // half-empty range (record 1 gone, record 2 changed).
+  const poison = {
+    Id: 9,
+    Start: "2026-11-04T08:00:00Z",
+    t: "poison",
+    notCloneable: () => {},
+  } as unknown as Ev;
+  await withOfflineRange(
+    calendarArgs("2026-11-01", "2026-11-14", async () => [
+      poison,
+      ev(2, "2026-11-10", "changed"),
+    ]),
+  );
+
+  const stored = await loadRange<Ev>("calendar", 7, "2026-11-01", "2026-11-14");
+  assert.deepStrictEqual(
+    stored!.items.map((e) => e.Id),
+    [1, 2],
+  );
+  assert.strictEqual(stored!.items.find((e) => e.Id === 2)!.t, "x");
+  assert.strictEqual(await loadItem("calendar", 7, 9), null);
 });
 
 test("disabling storage stops saving and clearOffline wipes it", async () => {
