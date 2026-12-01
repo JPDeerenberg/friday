@@ -41,7 +41,7 @@
 <style>
   .ico {
     display: flex;
-    color: rgb(196 181 253);
+    color: var(--color-primary-300);
   }
   .toast {
     position: fixed;
@@ -57,7 +57,7 @@
     border-radius: 9999px;
     font-size: 0.85rem;
     font-weight: 600;
-    color: white;
+    color: var(--color-white);
     background: color-mix(in oklch, var(--color-surface-900), black 15%);
     border: 1px solid rgb(251 191 36 / 0.4);
     box-shadow: 0 12px 30px -12px black;
@@ -68,7 +68,7 @@
     white-space: nowrap;
   }
   b {
-    color: rgb(252 211 77);
+    color: var(--color-amber-300);
     white-space: nowrap;
   }
 </style>
