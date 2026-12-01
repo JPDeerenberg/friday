@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { isLoggedIn, currentPage } from '#lib/stores.ts';
-  import { fly } from 'svelte/transition';
-  import Login from './login/Login.svelte';
+  import { isLoggedIn, currentPage } from "#lib/stores.ts";
+  import { springIn } from "#lib/motion.ts";
+  import LoadingIndicator from "#lib/components/LoadingIndicator.svelte";
+  import Login from "./login/Login.svelte";
 
   // Lazy-loaded page components. Each entry becomes its own JS chunk that is
   // only fetched/parsed when the user actually navigates to that page —
@@ -9,20 +10,20 @@
   // Grades' predictor/combinatie logic and the tiptap editor pulled in via
   // Assignments) into a single ~770KB startup bundle.
   const pageLoaders: Record<string, () => Promise<{ default: unknown }>> = {
-    dashboard: () => import('./dashboard/Dashboard.svelte'),
-    calendar: () => import('./calendar/Calendar.svelte'),
-    grades: () => import('./grades/Grades.svelte'),
-    messages: () => import('./messages/Messages.svelte'),
-    assignments: () => import('./assignments/Assignments.svelte'),
-    leermiddelen: () => import('./leermiddelen/Leermiddelen.svelte'),
-    afwezigheid: () => import('./afwezigheid/Afwezigheid.svelte'),
-    bronnen: () => import('./bronnen/Bronnen.svelte'),
-    studiewijzers: () => import('./studiewijzers/Studiewijzers.svelte'),
-    activiteiten: () => import('./activiteiten/Activiteiten.svelte'),
-    'ai-schedule': () => import('./ai-schedule/AiSchedule.svelte'),
-    friends: () => import('./friends/Friends.svelte'),
-    profile: () => import('./profile/Profile.svelte'),
-    settings: () => import('./settings/Settings.svelte'),
+    dashboard: () => import("./dashboard/Dashboard.svelte"),
+    calendar: () => import("./calendar/Calendar.svelte"),
+    grades: () => import("./grades/Grades.svelte"),
+    messages: () => import("./messages/Messages.svelte"),
+    assignments: () => import("./assignments/Assignments.svelte"),
+    leermiddelen: () => import("./leermiddelen/Leermiddelen.svelte"),
+    afwezigheid: () => import("./afwezigheid/Afwezigheid.svelte"),
+    bronnen: () => import("./bronnen/Bronnen.svelte"),
+    studiewijzers: () => import("./studiewijzers/Studiewijzers.svelte"),
+    activiteiten: () => import("./activiteiten/Activiteiten.svelte"),
+    "ai-schedule": () => import("./ai-schedule/AiSchedule.svelte"),
+    friends: () => import("./friends/Friends.svelte"),
+    profile: () => import("./profile/Profile.svelte"),
+    settings: () => import("./settings/Settings.svelte"),
   };
 
   // Resolved-component cache keyed by page id, so navigating back to an
@@ -31,7 +32,7 @@
   let ActivePage = $state<any>(null);
 
   $effect(() => {
-    const page = $currentPage in pageLoaders ? $currentPage : 'dashboard';
+    const page = $currentPage in pageLoaders ? $currentPage : "dashboard";
 
     if (componentCache[page]) {
       ActivePage = componentCache[page];
@@ -50,22 +51,50 @@
       cancelled = true;
     };
   });
+
+  // Dev-only Material 3 Expressive gallery (http://localhost:1420/?gallery).
+  // `import.meta.env.DEV` is replaced by `false` in production, so Rollup drops
+  // the conditional together with the dynamic import — the gallery chunk is
+  // never emitted in `pnpm build` output.
+  const galleryMode =
+    import.meta.env.DEV &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(location.search).has("gallery");
+  const galleryLoader = import.meta.env.DEV
+    ? () => import("./dev/Gallery.svelte")
+    : null;
+  let DevGallery = $state<any>(null);
+
+  $effect(() => {
+    if (!galleryMode || !galleryLoader || DevGallery) return;
+    galleryLoader().then((mod) => {
+      DevGallery = mod.default;
+    });
+  });
 </script>
 
-{#if !$isLoggedIn}
+{#if galleryMode}
+  {#if DevGallery}
+    <DevGallery />
+  {:else}
+    <div class="flex h-[60vh] items-center justify-center">
+      <LoadingIndicator />
+    </div>
+  {/if}
+{:else if !$isLoggedIn}
   {#key $currentPage}
-    <div in:fly={{ y: 20, duration: 300 }}>
+    <div in:springIn={{ y: 20 }}>
       <Login />
     </div>
   {/key}
 {:else}
   {#key $currentPage}
-    <div in:fly={{ y: 12, duration: 250 }}>
+    <div in:springIn={{ y: 14 }}>
       {#if ActivePage}
         <ActivePage />
       {:else}
-        <div class="flex items-center justify-center h-[60vh]">
-          <div class="w-8 h-8 border-2 border-primary-500 border-t-transparent rounded-full animate-spin"></div>
+        <div class="flex h-[60vh] items-center justify-center">
+          <LoadingIndicator />
         </div>
       {/if}
     </div>

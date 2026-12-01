@@ -46,7 +46,8 @@
   import { aiPageContext, describeAiPageContext } from "#lib/ai-context.ts";
   import { get } from "svelte/store";
   import { onMount, untrack } from "svelte";
-  import { fly, scale } from "svelte/transition";
+  import { fade, fly } from "svelte/transition";
+  import { springIn } from "#lib/motion.ts";
   import MarkdownRenderer from "#lib/components/MarkdownRenderer.svelte";
   import {
     preloadMarkdown,
@@ -777,45 +778,50 @@
   <!-- Floating button -->
   <button
     onclick={handleOpen}
-    class="fixed z-50 bottom-20 md:bottom-8 right-4 md:right-8 w-14 h-14 rounded-2xl bg-gradient-to-br from-primary-500 to-accent-500 text-on-fill shadow-2xl shadow-primary-500/40 hover:scale-105 active:scale-95 transition-all duration-300 flex items-center justify-center group"
+    class="fab fixed z-50 bottom-20 md:bottom-8 right-4 md:right-8 w-14 h-14 rounded-m3-lg-inc motion-press bg-gradient-to-br from-primary-500 to-accent-500 text-on-fill shadow-2xl shadow-primary-500/40 hover:scale-105 flex items-center justify-center group"
     aria-label="AI Assistent"
   >
-    {#if isOpen}
-      <svg
-        class="w-6 h-6"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2.5"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        ><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg
-      >
-    {:else}
-      <svg
-        class="w-6 h-6"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      >
-        <path d="M12 2a4 4 0 0 1 4 4c0 2-2 3-4 5-2-2-4-3-4-5a4 4 0 0 1 4-4z" />
-        <path d="M12 14l-2 6h4l-2-6z" />
-        <path d="M2 12h4" />
-        <path d="M18 12h4" />
-        <path d="M12 2v2" />
-        <path d="M12 14v2" />
-      </svg>
-    {/if}
+    <span class="fab-icon" class:fab-icon-open={isOpen}>
+      {#if isOpen}
+        <svg
+          class="w-6 h-6"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          ><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg
+        >
+      {:else}
+        <svg
+          class="w-6 h-6"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path
+            d="M12 2a4 4 0 0 1 4 4c0 2-2 3-4 5-2-2-4-3-4-5a4 4 0 0 1 4-4z"
+          />
+          <path d="M12 14l-2 6h4l-2-6z" />
+          <path d="M2 12h4" />
+          <path d="M18 12h4" />
+          <path d="M12 2v2" />
+          <path d="M12 14v2" />
+        </svg>
+      {/if}
+    </span>
   </button>
 
   <!-- Chat panel -->
   {#if isOpen}
     <div
       class="fixed z-50 bottom-36 md:bottom-24 right-4 md:right-8 w-[calc(100vw-2rem)] md:w-[400px] max-h-[600px] h-[60vh] md:h-[500px] rounded-3xl bg-surface-900/95 backdrop-blur-2xl border border-white/10 shadow-3xl flex flex-col overflow-hidden"
-      transition:scale={{ start: 0.9, duration: 200 }}
+      in:springIn={{ y: 24, from: 0.96 }}
+      out:fade={{ duration: 120 }}
     >
       <!-- Header -->
       <div
@@ -1386,6 +1392,25 @@
 {/if}
 
 <style>
+  /* FAB press morph: 20px rounded square → 12px squircle. `motion-press`
+     supplies the spring timing for scale and border-radius. */
+  .fab:active:not(:disabled) {
+    scale: 0.95;
+    border-radius: var(--radius-m3-md, 12px);
+  }
+
+  /* Icon swap gets a quarter turn while the panel opens. The duration/ease
+     tokens collapse to ~0 under `motion-uit` and prefers-reduced-motion. */
+  .fab-icon {
+    display: flex;
+    rotate: 0deg;
+    transition: rotate var(--dur-spatial-fast) var(--ease-spatial-fast);
+  }
+
+  .fab-icon-open {
+    rotate: 90deg;
+  }
+
   .no-scrollbar::-webkit-scrollbar {
     display: none;
   }
