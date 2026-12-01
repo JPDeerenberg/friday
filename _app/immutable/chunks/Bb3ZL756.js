@@ -1,0 +1,1 @@
+export{n as getCurrent,r as onOpenUrl}from"./BNRT_l-P.js";

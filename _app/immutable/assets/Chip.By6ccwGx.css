@@ -1,0 +1,1 @@
+.chip.svelte-ogjsci:active:not(:disabled){scale:.97}.chip.svelte-ogjsci:after{content:"";height:48px;position:absolute;top:50%;left:0;right:0;translate:0 -50%}.check.svelte-ogjsci{animation:svelte-ogjsci-chip-check var(--dur-spatial-fast) var(--ease-spatial-fast) both}@keyframes svelte-ogjsci-chip-check{0%{scale:0}to{scale:1}}

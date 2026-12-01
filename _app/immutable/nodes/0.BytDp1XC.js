@@ -1,1 +1,0 @@
-export{t as component,i as universal}from"../chunks/DgsK_WkQ.js";

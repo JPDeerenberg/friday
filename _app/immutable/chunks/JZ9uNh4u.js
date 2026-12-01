@@ -1,0 +1,1 @@
+import{zn as e}from"./C-tKh0vz.js";async function t(t,n){await e(`plugin:opener|open_url`,{url:t,with:n})}export{t};
