@@ -17,6 +17,7 @@
     restoreStatus,
     getStartPage,
     resolveBackgroundMode,
+    type MotionStyle,
   } from "#lib/stores.ts";
   import {
     restoreSession,
@@ -32,8 +33,16 @@
   import { navIcon } from "#lib/icons.ts";
   import { get } from "svelte/store";
   import { fade } from "svelte/transition";
+  import {
+    prefersReducedMotion,
+    setMotionMode,
+    springIn,
+  } from "#lib/motion.ts";
+  import { setUiHapticsEnabled } from "#lib/card-feedback.ts";
   import AIAssistant from "#lib/components/AIAssistant.svelte";
+  import BottomNav from "#lib/components/BottomNav.svelte";
   import IconButton from "#lib/components/IconButton.svelte";
+  import LoadingIndicator from "#lib/components/LoadingIndicator.svelte";
   import { ensureAutoUpdateCheck } from "#lib/updates.ts";
   import { photoDataUrl } from "#lib/web-session.ts";
   import Logo from "#lib/components/Logo.svelte";
@@ -362,6 +371,44 @@
     document
       .querySelector('meta[name="theme-color"]')
       ?.setAttribute("content", themeColor);
+  });
+
+  // --- Material 3 Expressive motion mode -------------------------------------
+  // OS "reduce motion" always wins; otherwise the user setting decides.
+  let reduceMotion = $state(prefersReducedMotion());
+  const effectiveMotion: MotionStyle = $derived(
+    reduceMotion ? "uit" : $userSettings.motionStyle,
+  );
+
+  function applyMotionMode(mode: MotionStyle) {
+    setMotionMode(mode);
+    if (typeof document === "undefined") return;
+    const root = document.documentElement;
+    root.classList.remove("motion-expressief", "motion-rustig", "motion-uit");
+    root.classList.add(`motion-${mode}`);
+  }
+
+  // Run once before the first page transition is created (effects fire after
+  // mount, which is too late for the initial springIn duration tokens).
+  applyMotionMode(
+    prefersReducedMotion() ? "uit" : get(userSettings).motionStyle,
+  );
+  setUiHapticsEnabled(get(userSettings).uiHaptics !== false);
+
+  $effect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    reduceMotion = mq.matches;
+    const onChange = (e: MediaQueryListEvent) => (reduceMotion = e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  });
+
+  // Mirror the motion mode on <html> as well, so dialogs/toasts/portals that
+  // live outside the layout wrapper follow the tokens and the off switches.
+  $effect(() => {
+    applyMotionMode(effectiveMotion);
+    setUiHapticsEnabled($userSettings.uiHaptics !== false);
   });
 
   onMount(() => {
@@ -818,12 +865,10 @@
 </script>
 
 {#if loading}
-  <div class="flex items-center justify-center h-screen bg-surface-950">
+  <div class="flex h-screen items-center justify-center bg-surface-950">
     <div class="flex flex-col items-center gap-4">
-      <div
-        class="w-12 h-12 border-4 border-primary-500 border-t-transparent rounded-full animate-spin"
-      ></div>
-      <p class="text-gray-400 text-body-medium">Laden...</p>
+      <LoadingIndicator size={48} />
+      <p class="text-body-medium text-gray-400">Laden...</p>
     </div>
   </div>
 {:else if restoreState === "unavailable" && !$isLoggedIn}
@@ -878,9 +923,13 @@
         <div
           class="fixed inset-0 bg-black/60 z-40 md:hidden"
           onclick={() => (mobileSidebarOpen = false)}
+          in:fade={{ duration: 150 }}
+          out:fade={{ duration: 120 }}
         ></div>
         <div
           class="fixed bottom-[64px] left-0 right-0 z-50 md:hidden bg-surface-900 border border-surface-700/50 rounded-t-m3-xl shadow-2xl overflow-y-auto max-h-[70dvh]"
+          in:springIn={{ y: 48 }}
+          out:fade={{ duration: 120 }}
         >
           <div
             class="flex items-center justify-between px-5 py-4 border-b border-surface-700/50"
@@ -1052,7 +1101,7 @@
                 <button
                   onclick={() => navigate(item.id)}
                   title={sidebarCollapsed ? item.label : ""}
-                  class="w-full flex items-center gap-3 px-3 py-2 rounded-m3-full text-label-large transition-all group {$currentPage ===
+                  class="w-full flex items-center gap-3 px-3 py-2 rounded-m3-full text-label-large transition-all motion-effects group {$currentPage ===
                   item.id
                     ? 'bg-primary-container text-on-primary-container'
                     : 'text-gray-400 hover:bg-surface-800 hover:text-gray-200'}"
@@ -1224,33 +1273,11 @@
 
     <!-- ====== MOBILE: Fixed bottom tab bar ====== -->
     {#if $isLoggedIn}
-      <nav
-        class="fixed md:hidden bottom-0 left-0 right-0 z-30 bg-surface-950/95 backdrop-blur-md border-t border-surface-800/50 pb-[env(safe-area-inset-bottom)]"
-      >
-        <div class="flex items-stretch h-[64px]">
-          {#each bottomNavItems as item}
-            <button
-              onclick={() => handleBottomNav(item.id)}
-              class="flex-1 flex flex-col items-center justify-center gap-1 transition-all {isBottomActive(
-                item.id,
-              )
-                ? 'text-primary-400'
-                : 'text-gray-500'}"
-            >
-              <span
-                class="px-4 py-0.5 rounded-m3-full transition-colors {isBottomActive(
-                  item.id,
-                )
-                  ? 'bg-primary-container text-on-primary-container'
-                  : ''}"
-              >
-                {@html navIcon(item.icon, isBottomActive(item.id))}
-              </span>
-              <span class="text-label-medium">{item.label}</span>
-            </button>
-          {/each}
-        </div>
-      </nav>
+      <BottomNav
+        items={bottomNavItems}
+        isActive={isBottomActive}
+        onselect={handleBottomNav}
+      />
     {/if}
   </div>
 {/if}
