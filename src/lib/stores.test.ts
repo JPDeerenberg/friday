@@ -174,3 +174,34 @@ test("loadSettings repairs invalid grade-math settings and keeps valid ones", ()
   assert.strictEqual(s.compensation.minTotal, 0);
   assert.deepStrictEqual(s.compensationExcluded, ["LO"]);
 });
+
+test("loadSettings falls back to expressief for an unknown motionStyle", () => {
+  mockLocalStorage.clear();
+  mockLocalStorage.setItem(
+    "user_settings",
+    JSON.stringify({ motionStyle: "wild" }),
+  );
+  assert.strictEqual(loadSettings().motionStyle, "expressief");
+
+  // A stored valid value survives the reload path.
+  mockLocalStorage.setItem(
+    "user_settings",
+    JSON.stringify({ motionStyle: "rustig" }),
+  );
+  assert.strictEqual(loadSettings().motionStyle, "rustig");
+});
+
+test("loadSettings defaults uiHaptics to true and keeps an explicit false", () => {
+  mockLocalStorage.clear();
+  mockLocalStorage.setItem(
+    "user_settings",
+    JSON.stringify({ themeColor: "blue" }),
+  );
+  assert.strictEqual(loadSettings().uiHaptics, true);
+
+  mockLocalStorage.setItem(
+    "user_settings",
+    JSON.stringify({ uiHaptics: false }),
+  );
+  assert.strictEqual(loadSettings().uiHaptics, false);
+});

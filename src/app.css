@@ -7,6 +7,10 @@
 @import "tailwindcss";
 @source "./src/**/*.{svelte,ts,js,html}";
 
+/* Material 3 Expressive shape/type tokens are picked up by the next work
+   packages; safelist their utilities so they exist before first use. */
+@source inline("rounded-m3-lg-inc rounded-m3-xl-inc rounded-m3-2xl text-display-small-em text-headline-medium-em text-headline-small-em text-title-large-em text-title-medium-em text-label-large-em");
+
 /* Disable pinch / double-tap zoom – app should behave like native, not a webpage */
 html {
   touch-action: manipulation;
@@ -58,6 +62,11 @@ body {
   --radius-m3-lg: 16px;
   --radius-m3-xl: 28px;
   --radius-m3-full: 9999px;
+
+  /* Material 3 Expressive extra shape sizes (in-between / larger radii). */
+  --radius-m3-lg-inc: 20px;
+  --radius-m3-xl-inc: 32px;
+  --radius-m3-2xl: 48px;
 
   /* Material 3 type scale (m3.material.io/styles/typography/type-scale-tokens).
      Sizes/weights confirmed against two independent sources; line-height and
@@ -134,6 +143,33 @@ body {
   --text-label-small--line-height: 16px;
   --text-label-small--letter-spacing: 0.5px;
   --text-label-small--font-weight: 500;
+
+  /* Material 3 Expressive "emphasized" roles: same size/line-height/tracking as
+     the base role, heavier weight for a stronger hierarchy. */
+  --text-display-small-em: 36px;
+  --text-display-small-em--line-height: 44px;
+  --text-display-small-em--letter-spacing: 0px;
+  --text-display-small-em--font-weight: 700;
+  --text-headline-medium-em: 28px;
+  --text-headline-medium-em--line-height: 36px;
+  --text-headline-medium-em--letter-spacing: 0px;
+  --text-headline-medium-em--font-weight: 700;
+  --text-headline-small-em: 24px;
+  --text-headline-small-em--line-height: 32px;
+  --text-headline-small-em--letter-spacing: 0px;
+  --text-headline-small-em--font-weight: 700;
+  --text-title-large-em: 22px;
+  --text-title-large-em--line-height: 28px;
+  --text-title-large-em--letter-spacing: 0px;
+  --text-title-large-em--font-weight: 700;
+  --text-title-medium-em: 16px;
+  --text-title-medium-em--line-height: 24px;
+  --text-title-medium-em--letter-spacing: 0.15px;
+  --text-title-medium-em--font-weight: 600;
+  --text-label-large-em: 14px;
+  --text-label-large-em--line-height: 20px;
+  --text-label-large-em--letter-spacing: 0.1px;
+  --text-label-large-em--font-weight: 600;
 }
 
 /* --- Material 3 Elevation ---
@@ -348,6 +384,38 @@ body {
   --color-accent-950: color-mix(in oklch, var(--color-accent-500), black 72%);
 }
 
+/* Tertiary container (Material 3 Expressive tonal container). Declared on every
+   themed element so the hue follows THAT element's --theme-hue. */
+:root,
+[class*="theme-"] {
+  --m3-tertiary-container: oklch(0.36 0.09 calc(var(--theme-hue, 290) + 70));
+  --m3-on-tertiary-container: oklch(0.92 0.05 calc(var(--theme-hue, 290) + 70));
+}
+/* theme-custom sets --theme-hue: 280; pin the resulting hue (280 + 70) so the
+   pair also works where the theme class is on a different element. */
+.theme-custom {
+  --m3-tertiary-container: oklch(0.36 0.09 350);
+  --m3-on-tertiary-container: oklch(0.92 0.05 350);
+}
+/* Light mode flips the token values. This generic .mode-light rule matches both
+   <html class="mode-light"> and the layout wrapper (theme-* + mode-light), and
+   comes after the base rule so it wins on equal specificity. */
+.mode-light {
+  --m3-tertiary-container: oklch(0.93 0.05 calc(var(--theme-hue, 290) + 70));
+  --m3-on-tertiary-container: oklch(0.3 0.08 calc(var(--theme-hue, 290) + 70));
+}
+.mode-light.theme-custom {
+  --m3-tertiary-container: oklch(0.93 0.05 350);
+  --m3-on-tertiary-container: oklch(0.3 0.08 350);
+}
+
+.bg-tertiary-container {
+  background-color: var(--m3-tertiary-container);
+}
+.text-on-tertiary-container {
+  color: var(--m3-on-tertiary-container);
+}
+
 .text-accent {
   color: var(--color-accent-500);
 }
@@ -440,6 +508,76 @@ body {
     background-color, border-color, color, opacity, box-shadow, transform;
   transition-duration: 150ms;
   transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* ===== Material 3 Expressive — motion tokens ===== */
+:root {
+  /* Fallbacks for engines without linear() (old WebKitGTK/WebView) */
+  --ease-spatial-fast: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-spatial: cubic-bezier(0.34, 1.15, 0.64, 1);
+  --ease-effects: cubic-bezier(0.2, 0, 0, 1);
+
+  --dur-spatial-fast: 350ms;
+  --dur-spatial: 410ms;
+  --dur-spatial-slow: 570ms;
+  --dur-effects-fast: 140ms;
+  --dur-effects: 210ms;
+  --dur-effects-slow: 300ms;
+}
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    --ease-spatial-fast: linear(0, 0.053, 0.182, 0.348, 0.521, 0.683, 0.821, 0.929, 1.007, 1.057, 1.085, 1.095, 1.091, 1.08, 1.065, 1.049, 1.033, 1.019, 1.009, 1.001, 0.995, 0.992, 0.991, 0.991, 0.992, 0.994, 0.995, 0.997, 1);
+    --ease-spatial: linear(0, 0.035, 0.12, 0.232, 0.352, 0.471, 0.58, 0.677, 0.759, 0.827, 0.881, 0.923, 0.955, 0.978, 0.994, 1.004, 1.011, 1.014, 1.015, 1.015, 1.014, 1.012, 1.01, 1.009, 1.007, 1.005, 1.004, 1.003, 1);
+    --ease-effects: linear(0, 0.099, 0.284, 0.469, 0.623, 0.74, 0.824, 0.883, 0.923, 0.95, 0.968, 0.979, 0.987, 0.992, 0.995, 0.997, 1);
+  }
+}
+
+/* User setting "Animaties": Rustig = same timings, no bounce. Uit = instant. */
+html.motion-rustig {
+  --ease-spatial-fast: var(--ease-effects);
+  --ease-spatial: var(--ease-effects);
+}
+html.motion-uit {
+  --dur-spatial-fast: 0.01ms; --dur-spatial: 0.01ms; --dur-spatial-slow: 0.01ms;
+  --dur-effects-fast: 0.01ms; --dur-effects: 0.01ms; --dur-effects-slow: 0.01ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-spatial-fast: 0.01ms; --dur-spatial: 0.01ms; --dur-spatial-slow: 0.01ms;
+    --dur-effects-fast: 0.01ms; --dur-effects: 0.01ms; --dur-effects-slow: 0.01ms;
+  }
+}
+
+/* Ready-made transitions. PLAIN classes on purpose (see F1): they out-rank the global `*` rule. */
+.motion-press {
+  transition:
+    scale var(--dur-spatial-fast) var(--ease-spatial-fast),
+    translate var(--dur-spatial-fast) var(--ease-spatial-fast),
+    border-radius var(--dur-spatial-fast) var(--ease-spatial-fast),
+    background-color var(--dur-effects) var(--ease-effects),
+    color var(--dur-effects) var(--ease-effects),
+    border-color var(--dur-effects) var(--ease-effects),
+    box-shadow var(--dur-effects) var(--ease-effects),
+    opacity var(--dur-effects) var(--ease-effects),
+    filter var(--dur-effects) var(--ease-effects);
+}
+.motion-spatial {
+  transition:
+    scale var(--dur-spatial) var(--ease-spatial),
+    translate var(--dur-spatial) var(--ease-spatial),
+    rotate var(--dur-spatial) var(--ease-spatial),
+    border-radius var(--dur-spatial) var(--ease-spatial),
+    background-color var(--dur-effects) var(--ease-effects),
+    color var(--dur-effects) var(--ease-effects),
+    opacity var(--dur-effects) var(--ease-effects);
+}
+.motion-effects {
+  transition:
+    background-color var(--dur-effects) var(--ease-effects),
+    color var(--dur-effects) var(--ease-effects),
+    border-color var(--dur-effects) var(--ease-effects),
+    opacity var(--dur-effects) var(--ease-effects),
+    box-shadow var(--dur-effects) var(--ease-effects);
 }
 
 /* Status indicator colors */
