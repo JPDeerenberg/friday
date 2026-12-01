@@ -26,6 +26,7 @@
     DASHBOARD_MIN_INTERVAL_MS,
   } from "#lib/singleflight.ts";
   import { fade, fly } from "svelte/transition";
+  import { springIn } from "#lib/motion.ts";
   import Button from "#lib/components/Button.svelte";
   import IconButton from "#lib/components/IconButton.svelte";
   import PendingGradesBanner from "#lib/components/PendingGradesBanner.svelte";
@@ -600,7 +601,7 @@
 
   <main class="max-w-7xl mx-auto px-4 md:px-8 w-full py-8 pb-28">
     <!-- The one thing students open the app for: where is my next lesson? -->
-    <section class="mb-6" in:fly={{ y: -10, duration: 500 }}>
+    <section class="mb-6" in:springIn={{ y: 16 }}>
       <NextLessonHero events={heroEvents} loading={loadingEvents} />
     </section>
 
@@ -623,7 +624,7 @@
     {/if}
 
     <!-- Pack for Tomorrow -->
-    <section in:fly={{ y: -20, duration: 700 }} class="mb-14">
+    <section in:springIn={{ y: 16, delay: 70 }} class="mb-14">
       <div
         class="glass rounded-m3-md p-6 md:p-10 relative overflow-hidden border-white/5 shadow-2xl group"
       >
@@ -640,7 +641,7 @@
             Morgenklaar
             {#if !loadingTomorrow && nextSchoolDayDate}
               <span
-                class="text-label-medium text-emerald-400/80 bg-emerald-500/10 border border-emerald-500/20 px-3 py-1.5 rounded-full ml-1"
+                class="text-label-medium text-emerald-300 bg-emerald-500/10 border border-emerald-500/20 px-3 py-1.5 rounded-full ml-1"
               >
                 {nextSchoolDayShortLabel()}
               </span>
@@ -677,7 +678,7 @@
             >
             <p class="text-white text-headline-small">Voorlopig geen lessen</p>
             <p
-              class="text-body-medium text-gray-500 mt-2 max-w-xs leading-relaxed"
+              class="text-body-medium text-gray-400 mt-2 max-w-xs leading-relaxed"
             >
               Er staan de komende dagen geen lessen gepland. Tijd om uit te
               rusten!
@@ -708,7 +709,7 @@
 
             <!-- Vertical lesson list -->
             <div class="flex items-center gap-2 mb-1">
-              <span class="text-label-medium text-white/50">Voor de pauze</span>
+              <span class="text-label-medium text-gray-400">Voor de pauze</span>
               <div class="h-px flex-1 bg-white/5"></div>
             </div>
             <div class="space-y-2">
@@ -747,7 +748,7 @@
                       >
                         {event.LesuurVan ?? "—"}
                       </span>
-                      <span class="text-label-small text-gray-600 mt-1">
+                      <span class="text-label-small text-gray-300 mt-1">
                         {formatTime(event.Start)}
                       </span>
                     </div>
@@ -762,8 +763,8 @@
                       <div class="flex items-center gap-2 mt-1">
                         <span
                           class="flex items-center gap-1 text-label-small {hasHw
-                            ? 'text-amber-500/70'
-                            : 'text-gray-500'}"
+                            ? 'text-amber-300'
+                            : 'text-gray-400'}"
                         >
                           <svg
                             class="w-2.5 h-2.5"
@@ -778,7 +779,7 @@
                           {event.Lokalen?.[0]?.Naam ?? "??"}
                         </span>
                         {#if event.Docenten?.[0]?.Naam}
-                          <span class="text-label-small text-gray-600"
+                          <span class="text-label-small text-gray-300"
                             >· {displayTeacherName(
                               event.Docenten[0].Naam,
                             )}</span
@@ -796,7 +797,7 @@
                           <span
                             class="w-1.5 h-1.5 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.8)] animate-pulse"
                           ></span>
-                          <span class="text-label-small text-amber-400"
+                          <span class="text-label-small text-amber-300"
                             >{hw.assignments.length > 0
                               ? `${hw.assignments.length} taak`
                               : "HW"}</span
@@ -958,7 +959,7 @@
                 in:fly={{ y: 8, delay: 300, duration: 400 }}
               >
                 <div class="flex items-center gap-2 mb-1 mt-3">
-                  <span class="text-label-medium text-white/50"
+                  <span class="text-label-medium text-gray-400"
                     >Overige vakken met huiswerk</span
                   >
                   <div class="h-px flex-1 bg-white/5"></div>
@@ -1170,7 +1171,7 @@
       </div>
     </section>
 
-    <section in:fly={{ y: -20, duration: 700, delay: 100 }} class="mb-14">
+    <section in:springIn={{ y: 16, delay: 140 }} class="mb-14">
       <div class="flex items-center justify-between px-1 mb-4">
         <h2 class="text-headline-small text-white flex items-center gap-3">
           <div
@@ -1231,7 +1232,10 @@
     </section>
 
     <!-- Things to play with -->
-    <section class="mb-10 grid grid-cols-1 gap-4 md:grid-cols-2">
+    <section
+      class="mb-10 grid grid-cols-1 gap-4 md:grid-cols-2"
+      in:springIn={{ y: 16, delay: 210, fast: true }}
+    >
       <LevelCard />
       <QuickGradeSliders />
       <QuestsCard />

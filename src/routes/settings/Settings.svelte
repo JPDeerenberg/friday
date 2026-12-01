@@ -1480,6 +1480,25 @@
             { value: "system", label: "Automatisch (systeem)" },
           ],
         },
+        {
+          id: "motionStyle",
+          label: "Animaties",
+          description:
+            "Expressief: veerkrachtige animaties. Rustig: zacht, zonder stuiteren. Uit: geen animaties. Staat ook uit als je telefoon 'minder beweging' vraagt.",
+          type: "select",
+          options: [
+            { value: "expressief", label: "Expressief" },
+            { value: "rustig", label: "Rustig" },
+            { value: "uit", label: "Uit" },
+          ],
+        },
+        {
+          id: "uiHaptics",
+          label: "Trillingen bij tikken",
+          description:
+            "Korte trilling bij het menu en schakelaars. Werkt alleen op Android.",
+          type: "toggle",
+        },
       ],
     },
     {

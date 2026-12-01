@@ -10,7 +10,11 @@ import {
   type GradeLike,
 } from "./grades/scale.ts";
 import { RETAKE_RULES, type RetakeRule } from "./grades/retake.ts";
-import { sanitizeAliases, setTeacherAliases, type TeacherAliases } from "./teachers.ts";
+import {
+  sanitizeAliases,
+  setTeacherAliases,
+  type TeacherAliases,
+} from "./teachers.ts";
 import type { RoundingMode } from "./grades/rounding.ts";
 import {
   DEFAULT_COMPENSATION,
@@ -96,6 +100,11 @@ export const BACKGROUND_MODES: BackgroundMode[] = [
   "system",
 ];
 
+// Motion setting (Material 3 Expressive): "expressief" springs, "rustig" without
+// bounce, "uit" instant. See #lib/motion.ts and the html.motion-* classes.
+export const MOTION_STYLES = ["expressief", "rustig", "uit"] as const;
+export type MotionStyle = (typeof MOTION_STYLES)[number];
+
 /** Resolve "system" to a concrete mode using the OS colour-scheme preference. */
 export function resolveBackgroundMode(
   mode: string,
@@ -154,6 +163,10 @@ export const DEFAULT_SETTINGS = {
   themeColor: "violet",
   // "normal" | "amoled" | "light" | "system" (system follows the OS setting).
   backgroundMode: "normal" as BackgroundMode,
+  // How much the app animates: "expressief" | "rustig" | "uit".
+  motionStyle: "expressief" as MotionStyle,
+  // Short vibration on menu taps and switches (Android only).
+  uiHaptics: true,
   customThemeColor: "",
   // Notification toggles
   notifyMessages: true,
@@ -254,6 +267,11 @@ export function loadSettings() {
       if (!BACKGROUND_MODES.includes(merged.backgroundMode)) {
         merged.backgroundMode = DEFAULT_SETTINGS.backgroundMode;
       }
+      if (!MOTION_STYLES.includes(merged.motionStyle)) {
+        merged.motionStyle = DEFAULT_SETTINGS.motionStyle;
+      }
+      // Missing stored value means "on"; only an explicit false disables it.
+      merged.uiHaptics = (parsed as any).uiHaptics !== false;
       if (!START_PAGE_VALUES.includes((merged as any).startPage)) {
         (merged as any).startPage = "dashboard";
       }

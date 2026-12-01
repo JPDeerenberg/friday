@@ -91,10 +91,19 @@
     flex-direction: column;
     gap: 0.35rem;
     overflow: hidden;
-    border-radius: 1.75rem;
+    border-radius: var(--radius-m3-xl-inc);
     padding: 1.25rem 1.4rem 1.2rem;
     text-align: left;
-    color: white;
+    /* Flips to ink in light mode, so the pale surface stays readable. */
+    color: var(--color-white);
+    /* Dark-mode text colours; light mode overrides them at the bottom. */
+    --hero-accent: hsl(var(--hue, 270) 90% 85%);
+    --hero-muted: rgb(156 163 175);
+    --hero-muted-strong: rgb(209 213 219);
+    --hero-tag-bg: hsl(var(--hue, 270) 70% 60% / 0.22);
+    --hero-tag-fg: hsl(var(--hue, 270) 90% 85%);
+    --hero-live-bg: rgb(16 185 129 / 0.22);
+    --hero-live-fg: rgb(110 231 183);
     background:
       radial-gradient(
         120% 90% at 100% 0%,
@@ -104,10 +113,14 @@
       color-mix(in oklch, var(--color-surface-900), transparent 15%);
     border: 1px solid hsl(var(--hue, 270) 70% 60% / 0.35);
     box-shadow: 0 24px 60px -24px hsl(var(--hue, 270) 80% 50% / 0.55);
-    transition: transform 0.15s ease;
+    transition:
+      scale var(--dur-spatial-fast) var(--ease-spatial-fast),
+      border-radius var(--dur-spatial-fast) var(--ease-spatial-fast);
   }
+  /* Finite radii only: 32px -> 26px morphs visibly (F4). */
   button.hero:active {
-    transform: scale(0.985);
+    scale: 0.98;
+    border-radius: 26px;
   }
   .glow {
     position: absolute;
@@ -134,17 +147,17 @@
     font-weight: 800;
     letter-spacing: 0.08em;
     text-transform: uppercase;
-    background: hsl(var(--hue, 270) 70% 60% / 0.22);
-    color: hsl(var(--hue, 270) 90% 85%);
+    background: var(--hero-tag-bg);
+    color: var(--hero-tag-fg);
   }
   .tag.live {
-    background: rgb(16 185 129 / 0.22);
-    color: rgb(110 231 183);
+    background: var(--hero-live-bg);
+    color: var(--hero-live-fg);
   }
   .time {
     font-size: 0.95rem;
     font-weight: 700;
-    color: rgb(209 213 219);
+    color: var(--hero-muted-strong);
   }
   .subject {
     position: relative;
@@ -164,16 +177,16 @@
   }
   .room.noroom {
     font-size: 1.6rem;
-    color: rgb(156 163 175);
+    color: var(--hero-muted);
   }
   .when {
     font-size: 1.05rem;
     font-weight: 700;
-    color: hsl(var(--hue, 270) 90% 85%);
+    color: var(--hero-accent);
   }
   .teacher {
     font-size: 0.95rem;
-    color: rgb(156 163 175);
+    color: var(--hero-muted);
     text-align: right;
     margin-left: auto;
   }
@@ -185,8 +198,31 @@
   .empty {
     min-height: 7rem;
     justify-content: center;
+    /* No lesson means no subject hue; follow the app theme instead of violet. */
+    --hue: var(--theme-hue, 270);
     border-color: rgb(255 255 255 / 0.08);
   }
+
+  /* Light mode: surface-900 becomes white and --color-white becomes ink, so
+     the dark-mode pastels above are unreadable. Keep the subject hue but
+     darken each role. Every pair clears WCAG AA (>= 5:1) on the pale hero,
+     including the hue-tinted top-right gradient and bottom-right glow. */
+  :global(html.mode-light) .hero {
+    --hero-accent: hsl(var(--hue, 270) 60% 28%);
+    --hero-muted: hsl(var(--hue, 270) 12% 36%);
+    --hero-muted-strong: hsl(var(--hue, 270) 18% 30%);
+    --hero-tag-bg: hsl(var(--hue, 270) 75% 45% / 0.14);
+    --hero-tag-fg: hsl(var(--hue, 270) 70% 24%);
+    --hero-live-bg: rgb(16 185 129 / 0.14);
+    --hero-live-fg: rgb(6 95 70);
+  }
+  :global(html.mode-light) .hero.empty {
+    border-color: hsl(var(--hue, 270) 40% 45% / 0.3);
+  }
+  :global(html.mode-light) .hero.skeleton {
+    background: color-mix(in oklch, var(--color-surface-800), transparent 30%);
+  }
+
   @keyframes pulse {
     50% {
       opacity: 0.6;
@@ -196,6 +232,7 @@
     .skeleton {
       animation: none;
     }
+    /* Covers the scale + border-radius press transition as well. */
     .hero {
       transition: none;
     }
