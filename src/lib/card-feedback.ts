@@ -5,11 +5,17 @@
  */
 
 let enabled = false;
+let uiHapticsOn = true;
 let ctx: AudioContext | null = null;
 let noise: AudioBuffer | null = null;
 
 export function setSoundEnabled(on: boolean): void {
   enabled = on;
+}
+
+/** UI haptics (menu taps, switches, nav) — separate from the card reveal buzzes. */
+export function setUiHapticsEnabled(on: boolean): void {
+  uiHapticsOn = on;
 }
 
 function audio(): AudioContext | null {
@@ -266,6 +272,15 @@ export function buzz(pattern: number | number[]): void {
   } catch {
     /* haptics are optional */
   }
+}
+
+/**
+ * Short UI tick for presses, toggles and nav taps. Silent when the user turned
+ * "Trillingen bij tikken" off; a no-op on platforms without vibrate().
+ */
+export function uiHaptic(kind: "tick" | "toggle" | "nav"): void {
+  if (!uiHapticsOn) return;
+  buzz(kind === "toggle" ? 10 : 6);
 }
 
 const RARITY_PATTERNS: number[][] = [
