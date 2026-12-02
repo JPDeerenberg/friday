@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "message": "Welk cijfer moet ik halen voor een 5,5 gemiddelde?",
+      "expectedIncludes": ["core", "grades"],
+      "expectedExcludes": ["notes"]
+    },
+    {
+      "message": "Wat is mijn gemiddelde voor wiskunde?",
+      "expectedIncludes": ["core", "grades"]
+    },
+    { "message": "Laat mijn rapport zien", "expectedIncludes": ["grades"] },
+    {
+      "message": "Heb ik voldoende punten voor overgang?",
+      "expectedIncludes": ["grades"]
+    },
+    {
+      "message": "Wat heb ik morgen in het rooster?",
+      "expectedIncludes": ["calendar"]
+    },
+    { "message": "Is er uitval vandaag?", "expectedIncludes": ["calendar"] },
+    {
+      "message": "In welk lokaal is de les van maandag?",
+      "expectedIncludes": ["calendar"]
+    },
+    {
+      "message": "Wat is deze week mijn agenda?",
+      "expectedIncludes": ["calendar"]
+    },
+    {
+      "message": "Welk huiswerk moet ik inleveren?",
+      "expectedIncludes": ["homework"]
+    },
+    {
+      "message": "Wanneer is de deadline van de opdracht?",
+      "expectedIncludes": ["homework"]
+    },
+    {
+      "message": "Lees de bijlage van die opdracht",
+      "expectedIncludes": ["homework"]
+    },
+    {
+      "message": "Heb ik een toets voor wiskunde?",
+      "expectedIncludes": ["tests"]
+    },
+    {
+      "message": "Wanneer is het proefwerk aardrijkskunde?",
+      "expectedIncludes": ["tests"]
+    },
+    {
+      "message": "Moet ik leren voor de overhoring?",
+      "expectedIncludes": ["tests"]
+    },
+    { "message": "Is er een toetsweek of SO3?", "expectedIncludes": ["tests"] },
+    {
+      "message": "Stuur een bericht naar mijn mentor",
+      "expectedIncludes": ["messages"]
+    },
+    {
+      "message": "Lees het laatste bericht van de docent",
+      "expectedIncludes": ["messages"]
+    },
+    {
+      "message": "Markeer mijn berichten als gelezen",
+      "expectedIncludes": ["messages"]
+    },
+    {
+      "message": "Plan mijn week vol studieblokken",
+      "expectedIncludes": ["plan"]
+    },
+    {
+      "message": "Verplaats mijn studieblok van morgen",
+      "expectedIncludes": ["plan"]
+    },
+    { "message": "Herplan de AI-planning", "expectedIncludes": ["plan"] },
+    {
+      "message": "Wanneer heb ik vrije tijd deze week?",
+      "expectedIncludes": ["plan"]
+    },
+    {
+      "message": "Onthoud dat ik liever 's ochtends leer",
+      "expectedIncludes": ["notes"]
+    },
+    { "message": "Maak een notitie voor later", "expectedIncludes": ["notes"] },
+    {
+      "message": "Herinner me om 16:00 dat ik wiskunde moet doen",
+      "expectedIncludes": ["reminders"]
+    },
+    {
+      "message": "Laat me weten wanneer ik moet inleveren",
+      "expectedIncludes": ["reminders"]
+    },
+    {
+      "message": "Hoeveel absentie heb ik dit jaar?",
+      "expectedIncludes": ["info"]
+    },
+    { "message": "Open mijn studiewijzer", "expectedIncludes": ["info"] },
+    {
+      "message": "Laat mijn activiteiten en bronnen zien",
+      "expectedIncludes": ["info"]
+    },
+    {
+      "message": "Vertel me iets over mijn profiel",
+      "expectedIncludes": ["info"]
+    },
+    {
+      "message": "Wat is de hoofdstad van Frankrijk?",
+      "expectedIncludes": ["core", "calendar", "homework", "plan"]
+    },
+    { "message": "En morgen?", "expectedIncludes": ["calendar"] },
+    {
+      "message": "Bedankt!",
+      "expectedIncludes": ["core", "calendar", "homework", "plan"]
+    },
+    {
+      "message": "Wat moet ik doen?",
+      "page": "Friday's Plan - de AI-planning",
+      "expectedIncludes": ["core", "plan", "tests", "homework"]
+    },
+    {
+      "message": "En dan?",
+      "page": "Cijfers - beoordelingen en gemiddelden",
+      "expectedIncludes": ["grades"]
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "provider": "groq",
+      "model": "llama-3.3-70b-versatile",
+      "setting": "auto",
+      "expected": "lite"
+    },
+    {
+      "provider": "groq",
+      "model": "llama-3.1-8b-instant",
+      "setting": "auto",
+      "expected": "lite"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-4.1-mini",
+      "setting": "auto",
+      "expected": "lite"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-4.1",
+      "setting": "auto",
+      "expected": "standard"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-20250514",
+      "setting": "auto",
+      "expected": "standard"
+    },
+    {
+      "provider": "gemini",
+      "model": "gemini-2.5-flash",
+      "setting": "auto",
+      "expected": "standard"
+    },
+    {
+      "provider": "deepseek",
+      "model": "deepseek-chat",
+      "setting": "auto",
+      "expected": "standard"
+    },
+    {
+      "provider": "mistral",
+      "model": "mistral-small-latest",
+      "setting": "auto",
+      "expected": "lite"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-4.1",
+      "setting": "full",
+      "expected": "full"
+    },
+    {
+      "provider": "groq",
+      "model": "llama-3.3-70b-versatile",
+      "setting": "standard",
+      "expected": "standard"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-4.1",
+      "setting": "lite",
+      "expected": "lite"
+    }
+  ]
+}

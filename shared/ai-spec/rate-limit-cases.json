@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "groq tpm 35s",
+      "text": "Rate limit reached for model `llama-3.3-70b-versatile` in organization `org_TEST` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Used 6012, Requested 6652. Please try again in 34.98s. Visit https://console.groq.com/docs/rate-limits for more information.",
+      "expected": {
+        "kind": "tpm",
+        "limit": 8000,
+        "used": 6012,
+        "requested": 6652,
+        "waitMs": 34980
+      }
+    },
+    {
+      "name": "groq tpm 1m3.5s",
+      "text": "Rate limit reached on tokens per minute (TPM): Limit 6000, Used 5800, Requested 900. Please try again in 1m3.5s.",
+      "expected": {
+        "kind": "tpm",
+        "limit": 6000,
+        "used": 5800,
+        "requested": 900,
+        "waitMs": 63500
+      }
+    },
+    {
+      "name": "groq tpm 850ms",
+      "text": "Rate limit reached on tokens per minute (TPM): Limit 8000, Used 7900, Requested 500. Please try again in 850ms.",
+      "expected": {
+        "kind": "tpm",
+        "limit": 8000,
+        "used": 7900,
+        "requested": 500,
+        "waitMs": 850
+      }
+    },
+    {
+      "name": "groq tpd hours",
+      "text": "Rate limit reached on tokens per day (TPD): Limit 100000, Used 99000, Requested 5000. Please try again in 6h12m.",
+      "expected": {
+        "kind": "tpd",
+        "limit": 100000,
+        "used": 99000,
+        "requested": 5000,
+        "waitMs": 22320000
+      }
+    },
+    {
+      "name": "openai rpm",
+      "text": "Rate limit reached for requests per minute (RPM): Limit 20, Used 20, Requested 1. Please try again in 2m.",
+      "expected": {
+        "kind": "rpm",
+        "limit": 20,
+        "used": 20,
+        "requested": 1,
+        "waitMs": 120000
+      }
+    },
+    {
+      "name": "openai generic 1.2s",
+      "text": "Rate limit reached for gpt-4.1 in organization org_TEST. Please try again in 1.2s.",
+      "expected": { "kind": "unknown", "waitMs": 1200 }
+    }
+  ]
+}

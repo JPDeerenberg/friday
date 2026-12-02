@@ -44,6 +44,7 @@
     AI_PROVIDERS,
   } from "#lib/ai.ts";
   import { diagnosticsText, type AiDiagEntry } from "#lib/ai-diagnostics.ts";
+  import type { AiMode } from "#lib/ai-profile.ts";
   import {
     NOTES_MAX_CHARS,
     clearNotes,
@@ -294,6 +295,7 @@
   let aiModel = $state("gpt-4.1-mini");
   let aiEnabled = $state(false);
   let aiProvider = $state<AiProviderType>("openai");
+  let aiMode = $state<AiMode>("auto");
   let aiUseDataAccess = $state(true); // Whether to use tool calling with Magister data
   let aiTesting = $state(false);
   let aiToolsTesting = $state(false);
@@ -458,6 +460,7 @@
         aiModel = config.model;
         aiEnabled = config.enabled;
         aiProvider = config.provider || "openai";
+        aiMode = config.ai_mode ?? "auto";
         aiUseDataAccess = config.use_data_access ?? true;
         aiNotesAiCanEdit = config.ai_notes_ai_can_edit ?? true;
         aiNotesUseInChats = config.ai_notes_use_in_chats ?? true;
@@ -910,6 +913,7 @@
         aiUseDataAccess,
         aiNotesAiCanEdit,
         aiNotesUseInChats,
+        aiMode,
       );
       aiTestResult = null;
     } catch (e) {
@@ -934,6 +938,7 @@
         aiUseDataAccess,
         aiNotesAiCanEdit,
         aiNotesUseInChats,
+        aiMode,
       );
       const valid = await validateAiKey();
       if (valid) {
@@ -978,13 +983,14 @@
         aiUseDataAccess,
         aiNotesAiCanEdit,
         aiNotesUseInChats,
+        aiMode,
       );
       const result = await aiChatWithTools(
         [
           {
             role: "user",
             content:
-              "Roep de tool get_current_time aan en antwoord daarna met precies: OK.",
+              "Roep de tool get_today_summary aan en antwoord daarna met precies: OK.",
           },
         ],
         "Test vanuit Instellingen: controleer of tool calling werkt.",
@@ -1994,6 +2000,30 @@
                         </p>
                       </div>
 
+                      <!-- Model profile -->
+                      <div class="space-y-2">
+                        <label
+                          for="aiMode"
+                          class="text-label-medium text-gray-500"
+                          >AI-modus</label
+                        >
+                        <select
+                          id="aiMode"
+                          bind:value={aiMode}
+                          class="w-full bg-surface-800/80 border border-white/10 rounded-m3-xs px-4 py-3 text-body-medium text-white focus:outline-none focus:border-primary-500/50 transition-all"
+                        >
+                          <option value="auto">Automatisch</option>
+                          <option value="lite">Zuinig (kleine modellen)</option>
+                          <option value="standard">Normaal</option>
+                          <option value="full">Uitgebreid</option>
+                        </select>
+                        <p class="text-label-small text-gray-600">
+                          Automatisch kiest een klein contextbudget voor Groq en
+                          8B-klasse modellen. Kies Zuinig als je provider klaagt
+                          over te veel tokens.
+                        </p>
+                      </div>
+
                       <div class="w-full h-px bg-white/5"></div>
 
                       <!-- Data Access Toggle -->
@@ -2474,6 +2504,14 @@
                                   <span>
                                     · tools: {entry.toolNames.join(", ")}</span
                                   >
+                                {/if}
+                                {#if entry.profile}
+                                  <span>
+                                    · profiel: {entry.profile} · ~{entry.estTokensSystem ??
+                                      0} sys / {entry.estTokensTools ?? 0} tools /
+                                    {entry.estTokensHistory ?? 0}
+                                    hist · {entry.nTools ?? 0} tools
+                                  </span>
                                 {/if}
                               </p>
                             </div>
