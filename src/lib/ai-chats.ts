@@ -414,6 +414,37 @@ export function summaryPromptFor(dropped: ThreadMessage[]): string {
 }
 
 /**
+ * Deterministic summary for lite models: no extra LLM call. Keeps the last
+ * three user questions (120 chars each) plus one-line tool traces.
+ */
+export function summarizeDroppedDeterministic(
+  dropped: ThreadMessage[],
+): string | null {
+  if (dropped.length === 0) return null;
+  const asks = dropped
+    .filter((m) => m.role === "user")
+    .slice(-3)
+    .map((m) => m.content.replace(/\s+/g, " ").trim().slice(0, 120))
+    .filter(Boolean);
+  const tools = dropped
+    .slice(-6)
+    .flatMap((m) => (m.trace ?? []).flatMap((t) => t.calls))
+    .slice(-6)
+    .map(
+      (c) =>
+        `${c.name}${c.ok ? "" : " (fout)"}: ${c.text
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, TRACE_PREVIEW_CHARS)}`,
+    );
+  const parts: string[] = [];
+  if (asks.length > 0) parts.push(`Gebruiker vroeg: ${asks.join(" | ")}`);
+  if (tools.length > 0) parts.push(`Tools: ${tools.join(" | ")}`);
+  const out = parts.join("\n").slice(0, 2000).trim();
+  return out || null;
+}
+
+/**
  * Generate the rolling summary over dropped history. Returns null when there
  * is nothing to summarize or the call fails — the caller then falls back to
  * plain truncation and never fails the chat.

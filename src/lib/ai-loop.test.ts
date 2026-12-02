@@ -332,6 +332,74 @@ test("budget trip with no answer still gets the closing call", async () => {
   assert.strictEqual(r.content, "wrapped up");
 });
 
+// ─── Phase 7: scripted sloppy-model harness ────────────────────────────────
+
+test("promises without a call get nudged into the real tool call", async () => {
+  let step = 0;
+  const out = await baseDeps({
+    chat: async () => {
+      step += 1;
+      if (step === 1)
+        return { content: "Ik ga dat nu voor je doen.", toolCalls: [] };
+      if (step === 2)
+        return {
+          content: "",
+          toolCalls: [{ id: "1", name: "get_grades", arguments: {} }],
+        };
+      return { content: "Je cijfers staan klaar.", toolCalls: [] };
+    },
+    executeTool: async () => ({ ok: true, data: { items: [1] } }),
+  });
+  const r = await runToolLoop(out);
+  assert.strictEqual(step, 3);
+  assert.ok(r.trace.some((t) => t.calls.length > 0));
+  assert.ok(r.content.includes("cijfers"));
+});
+
+test("false success claim is never shown to the user", async () => {
+  let step = 0;
+  const out = await baseDeps({
+    needsAction: true,
+    isWriteTool: () => true,
+    chat: async () => {
+      step += 1;
+      return { content: "Ik heb je studieblok toegevoegd.", toolCalls: [] };
+    },
+    executeTool: async () => ({ ok: true, data: {} }),
+  });
+  const r = await runToolLoop(out);
+  assert.ok(step >= 2);
+  assert.strictEqual(r.content, "Er is nog niets gewijzigd.");
+});
+
+test("one call per round still completes a multi-step request", async () => {
+  const names = ["get_grades", "get_assignments", "get_calendar_events"];
+  const out = await baseDeps({
+    chat: async (msgs) => {
+      const toolCount = msgs.filter((m) => m.role === "tool").length;
+      if (toolCount >= names.length)
+        return { content: "Alles opgehaald.", toolCalls: [] };
+      return {
+        content: "",
+        toolCalls: [
+          {
+            id: String(toolCount + 1),
+            name: names[toolCount],
+            arguments: {},
+          },
+        ],
+      };
+    },
+    executeTool: async () => ({ ok: true, data: { ok: 1 } }),
+  });
+  const r = await runToolLoop(out);
+  assert.strictEqual(r.content, "Alles opgehaald.");
+  assert.strictEqual(
+    r.trace.reduce((n, t) => n + t.calls.length, 0),
+    3,
+  );
+});
+
 test("max rounds default is 8", () => {
   assert.strictEqual(MAX_ROUNDS, 8);
 });

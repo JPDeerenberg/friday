@@ -18,6 +18,7 @@ static PROMPT_MD: &str = include_str!("../../../shared/ai-spec/prompt.nl.md");
 #[derive(Debug, Clone)]
 pub struct ToolSpec {
     pub name: String,
+    pub pack: String,
     pub description: String,
     pub parameters: serde_json::Value,
 }
@@ -29,9 +30,26 @@ pub struct PromptSections {
     pub context: String,
     pub tools: String,
     pub no_tools: String,
-    pub tail_tools: String,
     pub tail_shared: String,
+    /// PACK_<NAME> sections in template order, keyed by lowercase name.
+    pub packs: Vec<(String, String)>,
 }
+
+/// Template order; keeps Rust rendering identical to the TS object order.
+const PACK_SECTIONS: &[(&str, &str)] = &[
+    ("calendar", "PACK_CALENDAR"),
+    ("homework", "PACK_HOMEWORK"),
+    ("tests", "PACK_TESTS"),
+    ("grades", "PACK_GRADES"),
+    ("messages", "PACK_MESSAGES"),
+    ("plan", "PACK_PLAN"),
+    ("notes", "PACK_NOTES"),
+    ("reminders", "PACK_REMINDERS"),
+    ("info", "PACK_INFO"),
+];
+
+/// Lite/core profiles send only these packs.
+pub const CORE_PACKS: &[&str] = &["plan", "tests"];
 
 fn tool_specs_static() -> &'static Vec<ToolSpec> {
     static SPECS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
@@ -48,6 +66,11 @@ fn tool_specs_static() -> &'static Vec<ToolSpec> {
                     .get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
+                    .to_string(),
+                pack: t
+                    .get("pack")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("core")
                     .to_string(),
                 description: t
                     .get("description")
@@ -104,14 +127,19 @@ fn prompt_sections_static() -> &'static PromptSections {
     SECTIONS.get_or_init(|| {
         let parts = parse_sections(PROMPT_MD);
         let get = |name: &str| -> String { parts.get(name).cloned().unwrap_or_default() };
+        let packs = PACK_SECTIONS
+            .iter()
+            .map(|(key, marker)| (key.to_string(), get(marker)))
+            .filter(|(_, body)| !body.is_empty())
+            .collect();
         PromptSections {
             head: get("HEAD"),
             notes: get("NOTES"),
             context: get("CONTEXT"),
             tools: get("TOOLS"),
             no_tools: get("NO_TOOLS"),
-            tail_tools: get("TAIL_TOOLS"),
             tail_shared: get("TAIL_SHARED"),
+            packs,
         }
     })
 }
@@ -143,6 +171,10 @@ pub struct PromptInput<'a> {
     pub context: Option<&'a str>,
     /// Rendered tool list, or None for the no-tools prompt.
     pub tool_list: Option<&'a str>,
+    /// `core` | `packs` | `full`; None keeps the legacy full behavior.
+    pub prompt_mode: Option<&'a str>,
+    /// Pack keys for `packs` mode; None means all packs.
+    pub packs: Option<&'a [&'a str]>,
 }
 
 /// Assemble the system prompt from template + inputs.
@@ -161,10 +193,31 @@ pub fn render_prompt(sections: &PromptSections, input: &PromptInput) -> String {
     if input.context.is_some() {
         parts.push(fill(&sections.context));
     }
+    let mode = input.prompt_mode.unwrap_or(if input.tool_list.is_some() {
+        "full"
+    } else {
+        "core"
+    });
     if let Some(list) = input.tool_list {
         let _ = list;
-        parts.push(fill(&sections.tools));
-        parts.push(sections.tail_tools.clone());
+        if mode == "full" {
+            parts.push(fill(&sections.tools));
+        }
+        let selected: Vec<String> = if mode == "core" {
+            CORE_PACKS.iter().map(|p| p.to_string()).collect()
+        } else if mode == "packs" {
+            input
+                .packs
+                .map(|p| p.iter().map(|s| s.to_string()).collect())
+                .unwrap_or_else(|| sections.packs.iter().map(|(k, _)| k.clone()).collect())
+        } else {
+            sections.packs.iter().map(|(k, _)| k.clone()).collect()
+        };
+        for pack in selected {
+            if let Some((_, body)) = sections.packs.iter().find(|(k, _)| *k == pack) {
+                parts.push(fill(body));
+            }
+        }
     } else {
         parts.push(sections.no_tools.clone());
     }
@@ -181,9 +234,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spec_holds_forty_tools() {
+    fn spec_holds_39_tools() {
         let specs = tool_specs();
-        assert_eq!(specs.len(), 40);
+        assert_eq!(specs.len(), 39);
         for t in specs {
             assert!(!t.name.is_empty());
             assert!(!t.description.is_empty());
@@ -200,13 +253,15 @@ mod tests {
             ("CONTEXT", &s.context),
             ("TOOLS", &s.tools),
             ("NO_TOOLS", &s.no_tools),
-            ("TAIL_TOOLS", &s.tail_tools),
             ("TAIL_SHARED", &s.tail_shared),
         ] {
             assert!(!body.is_empty(), "section {} missing", name);
         }
         assert!(s.head.contains("{{NOW}}"));
         assert!(s.tools.contains("{{TOOL_LIST}}"));
+        assert_eq!(s.packs.len(), PACK_SECTIONS.len());
+        assert!(s.packs.iter().any(|(k, _)| k == "plan"));
+        assert!(s.packs.iter().any(|(k, _)| k == "tests"));
     }
 
     #[test]
@@ -229,6 +284,8 @@ mod tests {
                 notes: Some("<notities/>"),
                 context: Some("ctx"),
                 tool_list: Some(&list),
+                prompt_mode: None,
+                packs: None,
             },
         );
         assert!(!full.contains("{{"));
@@ -240,6 +297,8 @@ mod tests {
                 notes: None,
                 context: None,
                 tool_list: None,
+                prompt_mode: None,
+                packs: None,
             },
         );
         assert!(!plain.contains("{{"));

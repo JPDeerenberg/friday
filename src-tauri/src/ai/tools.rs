@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDef {
     pub name: String,
+    pub pack: String,
     pub description: String,
     pub parameters: Value, // JSON Schema for parameters
 }
@@ -75,7 +76,7 @@ pub fn resolve_calendar_range(
     };
     if !crate::ai::time::is_valid_date_str(&start) || !crate::ai::time::is_valid_date_str(&end) {
         return Err(format!(
-            "Ongeldige datum (verwacht yyyy-MM-dd): '{}' t/m '{}'. Vraag get_current_time om 'vandaag'.",
+            "Ongeldige datum (verwacht yyyy-MM-dd): '{}' t/m '{}'. Gebruik de NOW-datum uit de systeemprompt.",
             start_arg, end_arg
         ));
     }
@@ -275,6 +276,7 @@ pub fn get_all_tool_defs() -> Vec<ToolDef> {
         .iter()
         .map(|t| ToolDef {
             name: t.name.clone(),
+            pack: t.pack.clone(),
             description: t.description.clone(),
             parameters: t.parameters.clone(),
         })

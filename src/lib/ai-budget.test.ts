@@ -15,8 +15,12 @@ import {
   TOOL_RESULT_MAX_CHARS,
   TURN_BUDGET_MAX_CHARS,
   TurnBudget,
+  estimateTokens,
   limitToolResult,
 } from "./ai-budget.ts";
+import { getProfile } from "./ai-profile.ts";
+import { getPromptSections, renderPrompt } from "./ai-spec.ts";
+import { WEB_TOOL_DEFS } from "./web-ai-tools.ts";
 
 function size(v: unknown): number {
   return JSON.stringify(v)?.length ?? 0;
@@ -129,6 +133,29 @@ test("default budgets match the spec constants", () => {
   budget.account({ a: 1 });
   assert.ok(budget.usedChars > 0);
   assert.ok(budget.remainingChars <= TURN_BUDGET_MAX_CHARS);
+});
+
+test("lite worst-case request fits its 2,500-token target", () => {
+  const profile = getProfile("lite");
+  const prompt = renderPrompt(getPromptSections(), {
+    now: "NU: maandag 1 december 2026, 10:00 (Europe/Amsterdam)",
+    notes: null,
+    context: null,
+    toolList: "x",
+    promptMode: "core",
+  });
+  const tools = WEB_TOOL_DEFS.slice(0, profile.maxTools);
+  const history = profile.historyTokens; // budget is already in tokens
+  const userMessage = estimateTokens("Leg uit wat ik morgen moet inleveren.");
+  const total =
+    estimateTokens(prompt) +
+    estimateTokens(JSON.stringify(tools)) +
+    history +
+    userMessage;
+  assert.ok(
+    total <= profile.inputTargetTokens,
+    `lite request is ${total} tokens (target ${profile.inputTargetTokens})`,
+  );
 });
 
 test("custom per-result limit is honoured", () => {

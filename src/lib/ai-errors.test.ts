@@ -9,9 +9,11 @@
  */
 import test from "node:test";
 import assert from "node:assert";
+import RATE_CASES from "../../shared/ai-spec/rate-limit-cases.json" with { type: "json" };
 
 import {
   MAX_CHAT_ATTEMPTS,
+  parseRateLimit,
   classifyAiError,
   dedupeKey,
   parseToolArgs,
@@ -220,7 +222,7 @@ test("Retry-After is honoured over the computed backoff", async () => {
       { sleep: async (ms) => void seen.push(ms) },
     ),
   );
-  assert.deepStrictEqual(seen, [5000, 5000]);
+  assert.deepStrictEqual(seen, [5000, 5000, 5000]);
 });
 
 test("backoff grows exponentially within the cap", () => {
@@ -229,6 +231,25 @@ test("backoff grows exponentially within the cap", () => {
   assert.ok(d0 >= 500 && d0 < 750, `d0=${d0}`);
   assert.ok(d1 >= 1000 && d1 < 1250, `d1=${d1}`);
   assert.ok(retryDelayMs(99) <= 8000 + 250);
+});
+
+test("shared rate-limit cases parse kind, numbers and wait", () => {
+  for (const c of RATE_CASES.cases) {
+    const got = parseRateLimit(c.text);
+    assert.ok(got, c.name);
+    assert.strictEqual(got.kind, c.expected.kind, `${c.name}: kind`);
+    if ("limit" in c.expected)
+      assert.strictEqual(got.limit, c.expected.limit, `${c.name}: limit`);
+    if ("used" in c.expected)
+      assert.strictEqual(got.used, c.expected.used, `${c.name}: used`);
+    if ("requested" in c.expected)
+      assert.strictEqual(
+        got.requested,
+        c.expected.requested,
+        `${c.name}: requested`,
+      );
+    assert.strictEqual(got.waitMs, c.expected.waitMs, `${c.name}: waitMs`);
+  }
 });
 
 test("abort during backoff stops without another attempt", async () => {

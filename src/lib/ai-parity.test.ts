@@ -29,10 +29,10 @@ import TOOLS_JSON from "../../shared/ai-spec/tools.json" with { type: "json" };
 
 // ─── Tool definitions ──────────────────────────────────────────────────────
 
-test("spec holds 40 versioned tools", () => {
+test("spec holds 39 versioned tools", () => {
   const spec = getToolsSpec();
   assert.strictEqual(spec.version, 1);
-  assert.strictEqual(spec.tools.length, 40);
+  assert.strictEqual(spec.tools.length, 39);
   assert.deepStrictEqual(TOOLS_JSON, spec);
 });
 
@@ -83,7 +83,7 @@ test("descriptions survive first-sentence rendering", () => {
 
 // ─── Prompt template ───────────────────────────────────────────────────────
 
-test("template parses into seven ordered sections", () => {
+test("template parses into ordered sections and packs", () => {
   const sections = getPromptSections();
   for (const name of [
     "head",
@@ -91,10 +91,22 @@ test("template parses into seven ordered sections", () => {
     "context",
     "tools",
     "no_tools",
-    "tail_tools",
     "tail_shared",
   ] as const) {
     assert.ok(sections[name].length > 0, `section ${name} missing`);
+  }
+  for (const pack of [
+    "calendar",
+    "homework",
+    "tests",
+    "grades",
+    "messages",
+    "plan",
+    "notes",
+    "reminders",
+    "info",
+  ]) {
+    assert.ok(sections.packs[pack]?.length > 0, `pack ${pack} missing`);
   }
   const idx = (marker: string): number =>
     PROMPT_MD.indexOf(`<!-- SECTION:${marker} -->`);
@@ -116,7 +128,7 @@ test("each placeholder occurs exactly once", () => {
 test("tools mode renders every section in order, no leftovers", () => {
   const sections = getPromptSections();
   const list = renderToolList(getToolsSpec().tools);
-  assert.strictEqual(list.split("\n").length, 40);
+  assert.strictEqual(list.split("\n").length, 39);
   const out = renderPrompt(sections, {
     now: "NU: vrijdag 2 oktober 2026, 14:35 (Europe/Amsterdam, week 40, 2026-10-02)",
     notes: '<notities bewerkt_door="gebruiker" revisie="1">\nx\n</notities>',
@@ -131,11 +143,13 @@ test("tools mode renders every section in order, no leftovers", () => {
     "Huidige pagina: Agenda",
     "- get_calendar_events:",
     "- undo_last_ai_plan_change:",
-    "Standaard venster:",
-    "BELANGRIJK — AI Schedule",
+    "Agenda: gebruik get_calendar_events",
+    "Huiswerk: gebruik get_assignments",
+    "Toetsen: lessen met",
+    "Friday's Plan is een aparte",
     "Veiligheid:",
     "Vraag of doe:",
-    "no hallucineren",
+    "Verzin niets",
   ]) {
     assert.ok(out.includes(needle), `missing: ${needle}`);
   }
@@ -147,8 +161,8 @@ test("tools mode renders every section in order, no leftovers", () => {
     "<notities",
     "Huidige context van de app:",
     "Je hebt toegang tot de volgende tools",
-    "Standaard venster:",
-    "BELANGRIJK — AI Schedule",
+    "Agenda: gebruik get_calendar_events",
+    "Friday's Plan is een aparte",
     "Veiligheid:",
     "Vraag of doe:",
   ].map((s) => out.indexOf(s));
@@ -171,8 +185,7 @@ test("no-tools mode keeps notes, drops tools-only sections", () => {
   assert.ok(out.includes("Veiligheid:"));
   assert.ok(!out.includes("{{"));
   assert.ok(!out.includes("Je hebt toegang tot de volgende tools"));
-  assert.ok(!out.includes("Standaard venster:"));
-  assert.ok(!out.includes("BELANGRIJK — AI Schedule"));
+  assert.ok(!out.includes("Agenda: gebruik get_calendar_events"));
 });
 
 test("empty notes/context sections are skipped, never blank", () => {
@@ -188,10 +201,43 @@ test("empty notes/context sections are skipped, never blank", () => {
   assert.ok(!/\n{3,}/.test(out), "no triple blank lines");
 });
 
+test("packs mode omits the tool list and unselected packs", () => {
+  const sections = getPromptSections();
+  const out = renderPrompt(sections, {
+    now: "NU: ...",
+    notes: null,
+    context: null,
+    toolList: "x",
+    promptMode: "packs",
+    packs: ["grades"],
+  });
+  assert.ok(out.includes("Cijfers: gebruik eerst get_schoolyears"));
+  assert.ok(!out.includes("Agenda: gebruik get_calendar_events"));
+  assert.ok(!out.includes("Je hebt toegang tot de volgende tools"));
+  assert.ok(out.includes("Veiligheid:"));
+});
+
+test("core mode sends plan + tests, never grades/tool list", () => {
+  const sections = getPromptSections();
+  const out = renderPrompt(sections, {
+    now: "NU: ...",
+    notes: null,
+    context: null,
+    toolList: "x",
+    promptMode: "core",
+  });
+  assert.ok(out.includes("Friday's Plan is een aparte"));
+  assert.ok(out.includes("Toetsen: lessen met"));
+  assert.ok(!out.includes("Cijfers: gebruik eerst"));
+  assert.ok(!out.includes("Je hebt toegang tot de volgende tools"));
+});
+
 test("parse is total: garbage yields empty sections, never throws", () => {
   const sections = parsePromptSections("geen markers hier");
-  assert.deepStrictEqual(
-    Object.values(sections).every((s) => s === ""),
+  const { packs, ...scalars } = sections;
+  assert.strictEqual(
+    Object.values(scalars).every((s) => s === ""),
     true,
   );
+  assert.deepStrictEqual(packs, {});
 });

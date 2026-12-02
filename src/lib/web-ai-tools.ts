@@ -230,6 +230,7 @@ async function fetchPlanLessons(
 
 export interface WebToolDef {
   name: string;
+  pack: string;
   description: string;
   parameters: unknown;
 }
@@ -335,6 +336,7 @@ export function __clearPendingForTests(): void {
 // here — edit the spec; src/lib/ai-parity.test.ts fails CI on drift.
 export const WEB_TOOL_DEFS: WebToolDef[] = getToolsSpec().tools.map((t) => ({
   name: t.name,
+  pack: t.pack ?? "core",
   description: t.description,
   parameters: t.parameters,
 }));
@@ -743,7 +745,7 @@ export function resolveCalendarRange(
   const end = endArg || win.end;
   if (!isValidDateStr(start) || !isValidDateStr(end)) {
     throw new Error(
-      `Ongeldige datum (verwacht yyyy-MM-dd): '${startArg}' t/m '${endArg}'. Vraag get_current_time om 'vandaag'.`,
+      `Ongeldige datum (verwacht yyyy-MM-dd): '${startArg}' t/m '${endArg}'. Gebruik de NOW-datum uit de systeemprompt.`,
     );
   }
   if (diffDays(start, end) < 0) {
