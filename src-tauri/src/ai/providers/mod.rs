@@ -73,6 +73,20 @@ pub enum AiProviderType {
     OpenAICompatible,
 }
 
+impl AiProviderType {
+    /// Stable key used by the shared profile/router specs.
+    pub fn as_key(&self) -> &'static str {
+        match self {
+            AiProviderType::OpenAI => "openai",
+            AiProviderType::Anthropic => "anthropic",
+            AiProviderType::Gemini => "gemini",
+            AiProviderType::DeepSeek => "deepseek",
+            AiProviderType::Mistral => "mistral",
+            AiProviderType::OpenAICompatible => "openai_compatible",
+        }
+    }
+}
+
 impl std::fmt::Display for AiProviderType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -105,10 +119,17 @@ pub struct AiConfig {
     /// Whether notes are injected into new chats (default on, with a switch).
     #[serde(default = "default_true")]
     pub ai_notes_use_in_chats: bool,
+    /// User override for the model profile; "auto" follows provider/model.
+    #[serde(default = "default_ai_mode")]
+    pub ai_mode: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ai_mode() -> String {
+    "auto".to_string()
 }
 
 impl Default for AiConfig {
@@ -123,6 +144,7 @@ impl Default for AiConfig {
             has_api_key: false,
             ai_notes_ai_can_edit: true,
             ai_notes_use_in_chats: true,
+            ai_mode: "auto".to_string(),
         }
     }
 }

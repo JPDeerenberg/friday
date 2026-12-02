@@ -18,6 +18,7 @@
     type LoopTurnTrace,
   } from "#lib/ai-loop.ts";
   import { getNotes } from "#lib/ai-notes.ts";
+  import { pickProfile, type AiProfile } from "#lib/ai-profile.ts";
   import { formatNowBlock } from "#lib/ai-time.ts";
   import {
     appendMessage,
@@ -37,6 +38,7 @@
     shouldSaveChats,
     stripEmbeddedTrace,
     summarizeDropped,
+    summarizeDroppedDeterministic,
     summarySystemMessage,
     traceBlock,
     type Conversation,
@@ -45,7 +47,7 @@
   import { currentPage, accountInfo, personId } from "#lib/stores.ts";
   import { aiPageContext, describeAiPageContext } from "#lib/ai-context.ts";
   import { get } from "svelte/store";
-  import { onMount, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { fade, fly } from "svelte/transition";
   import { springIn } from "#lib/motion.ts";
   import MarkdownRenderer from "#lib/components/MarkdownRenderer.svelte";
@@ -62,6 +64,7 @@
   let inputText = $state("");
   let isLoading = $state(false);
   let messagesContainer: HTMLDivElement | undefined = $state();
+  let messagesInner: HTMLDivElement | undefined = $state();
   let isConfigured = $state(false);
   let aiModelLabel = $state("");
   let firstOpen = $state(true);
@@ -71,6 +74,17 @@
   let copiedDetails = $state(false);
   /** Live-streamed answer text for the running turn (streaming, plan 6b). */
   let streamText = $state("");
+  // --- Scroll behaviour (Phase 1) ---
+  /** Optional follow mode; off by default so an answer never moves under the finger. */
+  let autoFollow = $state(false);
+  /** Temporary room below the thread so the question can sit at the top. */
+  let spacerActive = $state(false);
+  let spacerHeight = $state(0);
+  /** "Nieuw antwoord" chip shown while the streamed answer is below the viewport. */
+  let showNewAnswer = $state(false);
+  let lastUserEl: HTMLElement | undefined;
+  let pinObserver: ResizeObserver | null = null;
+  let pinCleanup: (() => void) | null = null;
   /** Dutch liveness line ("Cijfers ophalen…") for the running turn. */
   let activityLabel = $state<string | null>(null);
   /** Shown when the AI wrote to AI-Geheugen during the last turn. */
@@ -126,6 +140,9 @@
 
   let useDataAccess = $state(false);
   let currentPersonId = $state<number | null>(null);
+  let aiProfile = $state<AiProfile>(
+    pickProfile("openai", "gpt-4.1-mini", "auto"),
+  );
 
   // Subscribe to personId
   personId.subscribe((id) => {
@@ -139,6 +156,7 @@
       isConfigured = config.enabled && config.has_api_key;
       useDataAccess = config.use_data_access;
       aiModelLabel = config.model;
+      aiProfile = pickProfile(config.provider, config.model, config.ai_mode);
       if (isConfigured) preloadMarkdown();
     } catch {
       isConfigured = false;
@@ -236,30 +254,118 @@
     }
   }
 
+  /** Track the newest user bubble so a sent question can be anchored on top. */
+  function trackUserMessage(node: HTMLElement, isUser: boolean) {
+    if (isUser) lastUserEl = node;
+    return {
+      destroy() {
+        if (lastUserEl === node) lastUserEl = undefined;
+      },
+    };
+  }
+
+  /** Show the jump chip only while a streaming answer extends below the view. */
+  function updateScrollState() {
+    const el = messagesContainer;
+    if (!el) {
+      showNewAnswer = false;
+      return;
+    }
+    const below = el.scrollHeight - el.scrollTop - el.clientHeight;
+    showNewAnswer = isLoading && !autoFollow && below > 80;
+  }
+
+  /** Instant scroll so the user's question sits at the top of the thread. */
+  function scrollUserToTop() {
+    const el = messagesContainer;
+    const node = lastUserEl;
+    if (!el || !node) return;
+    const top =
+      node.getBoundingClientRect().top -
+      el.getBoundingClientRect().top +
+      el.scrollTop -
+      8;
+    el.scrollTop = Math.max(0, top);
+    updateScrollState();
+  }
+
+  /** User-initiated jump to the newest content. */
+  function scrollToLatest() {
+    const el = messagesContainer;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    showNewAnswer = false;
+  }
+
+  function clearPin() {
+    pinCleanup?.();
+  }
+
+  /**
+   * Pin an opened conversation to the bottom until the user touches it or
+   * 800 ms pass — markdown and images change height after first paint.
+   */
+  function pinToBottom(ms = 800) {
+    const el = messagesContainer;
+    if (!el) return;
+    clearPin();
+    const deadline = performance.now() + ms;
+    const pin = () => {
+      if (!messagesContainer) return;
+      messagesContainer.scrollTop = messagesContainer.scrollHeight;
+    };
+    const stop = () => clearPin();
+    const timer = window.setTimeout(() => clearPin(), ms);
+    pinCleanup = () => {
+      window.clearTimeout(timer);
+      el.removeEventListener("pointerdown", stop);
+      el.removeEventListener("wheel", stop);
+      el.removeEventListener("touchstart", stop);
+      pinObserver?.disconnect();
+      pinObserver = null;
+      pinCleanup = null;
+    };
+    el.addEventListener("pointerdown", stop, { passive: true });
+    el.addEventListener("wheel", stop, { passive: true });
+    el.addEventListener("touchstart", stop, { passive: true });
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (!messagesContainer) return;
+        pin();
+        if (performance.now() > deadline || !messagesInner) return;
+        pinObserver = new ResizeObserver(() => {
+          if (performance.now() > deadline) {
+            clearPin();
+            return;
+          }
+          pin();
+        });
+        pinObserver.observe(messagesInner);
+      });
+    });
+  }
+
+  onDestroy(() => clearPin());
+
   onMount(() => {
     checkConfig();
   });
 
-  // Auto-scroll to the newest message when one is added, unless the user has
-  // scrolled up to read earlier chat history.
+  // Keep the "Nieuw antwoord" chip accurate as streamed content grows.
   $effect(() => {
-    const last = messages[messages.length - 1];
-    if (!last || !messagesContainer) return;
-    const el = messagesContainer;
-    const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 80;
-    if (nearBottom) {
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    }
+    const inner = messagesInner;
+    if (!inner || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => updateScrollState());
+    ro.observe(inner);
+    return () => ro.disconnect();
   });
 
-  // Keep the live answer visible while streaming (same near-bottom rule).
+  // Opt-in follow mode only: never move the view unless the user asked for it.
   $effect(() => {
-    if (!streamText || !messagesContainer) return;
+    if (!autoFollow) return;
+    void streamText;
     const el = messagesContainer;
-    const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 120;
-    if (nearBottom) {
-      el.scrollTo({ top: el.scrollHeight });
-    }
+    if (el) el.scrollTop = el.scrollHeight;
   });
 
   // Schedule markdown rendering when messages change — only assistant msgs, cached.
@@ -280,6 +386,8 @@
       checkConfig();
       preloadMarkdown();
       void ensureChatReady();
+      // Reopening an already-loaded chat lands on the last message.
+      void tick().then(() => pinToBottom());
     }
   }
 
@@ -301,6 +409,7 @@
       renderedHtml[idx] = sync;
       if (sync === null) void ensureMarkdownRendered(idx, greeting);
     }
+    void tick().then(() => pinToBottom());
   }
 
   function toAiMessage(m: {
@@ -352,6 +461,8 @@
       firstOpen = false;
       greet();
     }
+    await tick();
+    pinToBottom();
   }
 
   /** Start a fresh conversation (the old one stays in history). */
@@ -455,15 +566,28 @@
     }
   }
 
+  /**
+   * Add the user message, then anchor it at the top before the answer starts.
+   * The extra bottom room makes that possible even in a short chat.
+   */
+  async function startTurn(text: string) {
+    messages = [...messages, { role: "user", content: text }];
+    await persistUserMessage(text);
+    spacerHeight = messagesContainer?.clientHeight ?? 0;
+    spacerActive = true;
+    const turn = runTurn();
+    await tick();
+    scrollUserToTop();
+    await turn;
+  }
+
   async function sendMessage() {
     const text = inputText.trim();
     if (!text || isLoading) return;
 
     inputText = "";
     await ensureChatReady();
-    messages = [...messages, { role: "user", content: text }];
-    await persistUserMessage(text);
-    await runTurn();
+    await startTurn(text);
   }
 
   /** Stop generation (plan item 7): abort the web request, cancel desktop. */
@@ -499,6 +623,9 @@
           if (!streamText) activityLabel = "Antwoord schrijven…";
         } else if (a.kind === "idle") activityLabel = null;
       },
+      onNotice: (text: string) => {
+        messages = [...messages, { role: "assistant", content: text }];
+      },
     };
     // Revision probe for the "Notitie bijgewerkt" chip (plan 4.7).
     let notesRevBefore: number | null = null;
@@ -523,7 +650,7 @@
           content: stripEmbeddedTrace(m.content),
           trace: m.trace,
         }));
-      const fitted = fitHistoryForRequest(thread);
+      const fitted = fitHistoryForRequest(thread, aiProfile.historyTokens);
       // Tool traces stay in the UI/persistence. Replaying every old trace in
       // assistant content made the model repeat itself; send one compact
       // fact block from the most recent tool turns instead.
@@ -550,9 +677,12 @@
         : [];
       // Rolling summary over dropped history (item 5); failure → truncation.
       if (fitted.dropped.length > convSummaryThrough) {
-        const fresh = await summarizeDropped(fitted.dropped, (prompt) =>
-          aiChat([{ role: "user", content: prompt }], undefined, signal),
-        );
+        const fresh =
+          aiProfile.historySummary === "deterministic"
+            ? summarizeDroppedDeterministic(fitted.dropped)
+            : await summarizeDropped(fitted.dropped, (prompt) =>
+                aiChat([{ role: "user", content: prompt }], undefined, signal),
+              );
         if (fresh) {
           convSummary = fresh;
           convSummaryThrough = fitted.dropped.length;
@@ -643,6 +773,8 @@
       abortController = null;
       streamText = "";
       activityLabel = null;
+      spacerActive = false;
+      updateScrollState();
     }
   }
 
@@ -712,9 +844,7 @@
   async function quickAction(query: string) {
     if (isLoading) return;
     await ensureChatReady();
-    messages = [...messages, { role: "user", content: query }];
-    await persistUserMessage(query);
-    await runTurn();
+    await startTurn(query);
   }
 
   async function confirmAction(action: PendingActionInfo) {
@@ -1045,252 +1175,285 @@
       {/if}
 
       <!-- Messages -->
-      <div
-        class="flex-1 overflow-y-auto px-5 py-4 space-y-4 no-scrollbar scroll-smooth"
-        bind:this={messagesContainer}
-      >
-        <svelte:boundary>
-          {#each messages as msg, i (i)}
-            <div
-              class="flex {msg.role === 'user'
-                ? 'justify-end'
-                : 'justify-start'}"
-              in:fly={{ y: 10, duration: 200 }}
-            >
-              <div
-                class="max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed
+      <div class="relative flex-1 min-h-0">
+        <div
+          class="absolute inset-0 overflow-y-auto px-5 py-4 no-scrollbar"
+          bind:this={messagesContainer}
+          onscroll={updateScrollState}
+        >
+          <div class="space-y-4" bind:this={messagesInner}>
+            <svelte:boundary>
+              {#each messages as msg, i (i)}
+                <div
+                  class="flex {msg.role === 'user'
+                    ? 'justify-end'
+                    : 'justify-start'}"
+                  in:fly={{ y: 10, duration: 200 }}
+                  use:trackUserMessage={msg.role === "user"}
+                >
+                  <div
+                    class="max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed
               {msg.role === 'user'
-                  ? 'bg-primary-500/20 border border-primary-500/20 text-white rounded-tr-md'
-                  : 'bg-surface-800/60 border border-white/5 text-gray-200 rounded-tl-md'}"
-              >
-                {#if msg.role === "user"}
-                  <p class="whitespace-pre-wrap text-[13px]">{msg.content}</p>
-                {:else if msg.error}
-                  <div>
+                      ? 'bg-primary-500/20 border border-primary-500/20 text-white rounded-tr-md'
+                      : 'bg-surface-800/60 border border-white/5 text-gray-200 rounded-tl-md'}"
+                  >
+                    {#if msg.role === "user"}
+                      <p class="whitespace-pre-wrap text-[13px]">
+                        {msg.content}
+                      </p>
+                    {:else if msg.error}
+                      <div>
+                        <p
+                          class="flex items-start gap-1.5 text-[13px] text-red-300"
+                        >
+                          <Icon name="alert" size={14} class="mt-0.5" />
+                          <span>{msg.error.message}</span>
+                        </p>
+                        {#if msg.error.detail}
+                          <p class="mt-1 text-[11px] text-gray-500 break-words">
+                            {msg.error.detail}
+                          </p>
+                        {/if}
+                        <div class="mt-2 flex flex-wrap gap-2">
+                          <button
+                            onclick={retryTurn}
+                            class="px-3 py-1.5 rounded-xl bg-surface-700/80 border border-white/10 text-[11px] font-bold uppercase tracking-wide text-gray-200 hover:text-white hover:bg-surface-600 transition-all active:scale-95"
+                          >
+                            Opnieuw proberen
+                          </button>
+                          {#if msg.error.action && msg.error.action.kind !== "retry"}
+                            <button
+                              onclick={() =>
+                                errorAction(
+                                  msg.error!.action!.kind,
+                                  msg.error!.detail,
+                                  msg.error!.message,
+                                )}
+                              class="px-3 py-1.5 rounded-xl bg-primary-500/20 border border-primary-500/30 text-[11px] font-bold uppercase tracking-wide text-primary-200 hover:bg-primary-500/30 transition-all active:scale-95"
+                            >
+                              {msg.error.action.kind === "copy-detail" &&
+                              copiedDetails
+                                ? "Gekopieerd!"
+                                : msg.error.action.label}
+                            </button>
+                          {/if}
+                        </div>
+                      </div>
+                    {:else}
+                      {@const sources = sourcesFor(msg)}
+                      {#if msg.stopped}
+                        <p
+                          class="mb-1 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-amber-400"
+                        >
+                          <Icon name="stop" size={11} fill="currentColor" /> Gestopt
+                          — gedeeltelijk antwoord
+                        </p>
+                      {/if}
+                      <MarkdownRenderer
+                        content={msg.content}
+                        html={renderedHtml[i] ?? null}
+                      />
+                      {#if sources.length > 0}
+                        <div
+                          class="mt-2 flex flex-wrap items-center gap-1.5 border-t border-white/5 pt-2"
+                        >
+                          <span
+                            class="text-[10px] font-semibold uppercase tracking-wider text-gray-500"
+                            >Bronnen:</span
+                          >
+                          {#each sources as source}
+                            <span
+                              class="rounded-full bg-surface-700/60 px-2 py-0.5 text-[10px] text-gray-400"
+                              >{source}</span
+                            >
+                          {/each}
+                        </div>
+                      {/if}
+                    {/if}
+                  </div>
+                </div>
+              {/each}
+
+              {#each pendingActions as action (action.action_id)}
+                <div
+                  class="flex justify-start"
+                  in:fly={{ y: 10, duration: 200 }}
+                >
+                  <div
+                    class="max-w-[92%] w-full rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-gray-200"
+                  >
                     <p
-                      class="flex items-start gap-1.5 text-[13px] text-red-300"
+                      class="flex items-center gap-1.5 text-[11px] font-black uppercase tracking-widest text-amber-400 mb-1"
                     >
-                      <Icon name="alert" size={14} class="mt-0.5" />
-                      <span>{msg.error.message}</span>
+                      <Icon name="alert" size={12} /> Bevestiging vereist
                     </p>
-                    {#if msg.error.detail}
-                      <p class="mt-1 text-[11px] text-gray-500 break-words">
-                        {msg.error.detail}
+                    <p class="text-[12px] text-gray-300 mb-2">
+                      De AI wil namens jou {actionLabel(action.action_type)}. Er
+                      is nog niets uitgevoerd.
+                    </p>
+                    {#if action.action_type === "send_message"}
+                      <div class="space-y-1 text-[13px]">
+                        <p class="break-words">
+                          <span class="font-bold text-white">Naar:</span>
+                          {formatRecipients(action.recipients)}
+                        </p>
+                        <p class="break-words">
+                          <span class="font-bold text-white">Onderwerp:</span>
+                          {action.subject ?? "—"}
+                        </p>
+                        <p class="break-words whitespace-pre-wrap">
+                          <span class="font-bold text-white">Inhoud:</span>
+                          {action.body ?? "—"}
+                        </p>
+                      </div>
+                    {:else if action.action_type === "mark_messages_read"}
+                      <p class="text-[13px] break-words">
+                        <span class="font-bold text-white">Bericht-ID's:</span>
+                        {(action.message_ids ?? []).join(", ")}
+                      </p>
+                    {:else if action.action_type === "create_calendar_event"}
+                      <div class="space-y-1 text-[13px]">
+                        <p class="break-words">
+                          <span class="font-bold text-white">Afspraak:</span>
+                          {action.omschrijving ?? "—"}
+                        </p>
+                        <p class="break-words">
+                          <span class="font-bold text-white">Start:</span>
+                          {action.start ?? "—"}
+                        </p>
+                        <p class="break-words">
+                          <span class="font-bold text-white">Einde:</span>
+                          {action.einde ?? "—"}
+                        </p>
+                      </div>
+                    {/if}
+                    <div class="flex gap-2 mt-3">
+                      <button
+                        onclick={() => confirmAction(action)}
+                        disabled={confirmingActionId !== null}
+                        class="flex-1 px-3 py-2 rounded-xl bg-emerald-500 text-on-fill text-[11px] font-bold uppercase tracking-wide hover:bg-emerald-400 transition-all active:scale-95 disabled:opacity-50"
+                      >
+                        {confirmingActionId === action.action_id
+                          ? "Bezig..."
+                          : action.action_type === "send_message"
+                            ? "Bevestig en verzend"
+                            : "Bevestigen"}
+                      </button>
+                      <button
+                        onclick={() => dismissAction(action)}
+                        disabled={confirmingActionId !== null}
+                        class="flex-1 px-3 py-2 rounded-xl bg-surface-800 border border-white/10 text-[11px] font-bold uppercase tracking-wide text-gray-300 hover:text-white hover:bg-surface-700 transition-all active:scale-95 disabled:opacity-50"
+                      >
+                        Annuleren
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              {/each}
+
+              {#if isLoading}
+                <div
+                  class="flex justify-start"
+                  in:fly={{ y: 10, duration: 200 }}
+                >
+                  <div
+                    class="bg-surface-800/60 border border-white/5 rounded-2xl rounded-tl-md px-5 py-4 max-w-[85%]"
+                  >
+                    {#if activityLabel}
+                      <p class="text-[11px] text-gray-500 mb-2">
+                        {activityLabel}
                       </p>
                     {/if}
-                    <div class="mt-2 flex flex-wrap gap-2">
-                      <button
-                        onclick={retryTurn}
-                        class="px-3 py-1.5 rounded-xl bg-surface-700/80 border border-white/10 text-[11px] font-bold uppercase tracking-wide text-gray-200 hover:text-white hover:bg-surface-600 transition-all active:scale-95"
+                    {#if streamText}
+                      <p
+                        class="text-sm text-gray-100 whitespace-pre-wrap break-words"
                       >
-                        Opnieuw proberen
-                      </button>
-                      {#if msg.error.action && msg.error.action.kind !== "retry"}
-                        <button
-                          onclick={() =>
-                            errorAction(
-                              msg.error!.action!.kind,
-                              msg.error!.detail,
-                              msg.error!.message,
-                            )}
-                          class="px-3 py-1.5 rounded-xl bg-primary-500/20 border border-primary-500/30 text-[11px] font-bold uppercase tracking-wide text-primary-200 hover:bg-primary-500/30 transition-all active:scale-95"
-                        >
-                          {msg.error.action.kind === "copy-detail" &&
-                          copiedDetails
-                            ? "Gekopieerd!"
-                            : msg.error.action.label}
-                        </button>
-                      {/if}
-                    </div>
+                        {streamText}<span class="animate-pulse">▍</span>
+                      </p>
+                    {:else}
+                      <div class="flex items-center gap-2">
+                        <div
+                          class="w-2 h-2 rounded-full bg-primary-400 animate-bounce"
+                          style="animation-delay: 0ms"
+                        ></div>
+                        <div
+                          class="w-2 h-2 rounded-full bg-primary-400 animate-bounce"
+                          style="animation-delay: 150ms"
+                        ></div>
+                        <div
+                          class="w-2 h-2 rounded-full bg-primary-400 animate-bounce"
+                          style="animation-delay: 300ms"
+                        ></div>
+                      </div>
+                    {/if}
                   </div>
-                {:else}
-                  {@const sources = sourcesFor(msg)}
-                  {#if msg.stopped}
-                    <p
-                      class="mb-1 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-amber-400"
-                    >
-                      <Icon name="stop" size={11} fill="currentColor" /> Gestopt —
-                      gedeeltelijk antwoord
-                    </p>
-                  {/if}
-                  <MarkdownRenderer
-                    content={msg.content}
-                    html={renderedHtml[i] ?? null}
-                  />
-                  {#if sources.length > 0}
-                    <div
-                      class="mt-2 flex flex-wrap items-center gap-1.5 border-t border-white/5 pt-2"
-                    >
-                      <span
-                        class="text-[10px] font-semibold uppercase tracking-wider text-gray-500"
-                        >Bronnen:</span
-                      >
-                      {#each sources as source}
-                        <span
-                          class="rounded-full bg-surface-700/60 px-2 py-0.5 text-[10px] text-gray-400"
-                          >{source}</span
-                        >
-                      {/each}
-                    </div>
-                  {/if}
-                {/if}
-              </div>
-            </div>
-          {/each}
+                </div>
+              {/if}
 
-          {#each pendingActions as action (action.action_id)}
-            <div class="flex justify-start" in:fly={{ y: 10, duration: 200 }}>
-              <div
-                class="max-w-[92%] w-full rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-gray-200"
-              >
-                <p
-                  class="flex items-center gap-1.5 text-[11px] font-black uppercase tracking-widest text-amber-400 mb-1"
+              {#if messages.length === 0 && !isLoading}
+                <div
+                  class="flex-1 flex flex-col items-center justify-center text-center py-8"
                 >
-                  <Icon name="alert" size={12} /> Bevestiging vereist
-                </p>
-                <p class="text-[12px] text-gray-300 mb-2">
-                  De AI wil namens jou {actionLabel(action.action_type)}. Er is
-                  nog niets uitgevoerd.
-                </p>
-                {#if action.action_type === "send_message"}
-                  <div class="space-y-1 text-[13px]">
-                    <p class="break-words">
-                      <span class="font-bold text-white">Naar:</span>
-                      {formatRecipients(action.recipients)}
-                    </p>
-                    <p class="break-words">
-                      <span class="font-bold text-white">Onderwerp:</span>
-                      {action.subject ?? "—"}
-                    </p>
-                    <p class="break-words whitespace-pre-wrap">
-                      <span class="font-bold text-white">Inhoud:</span>
-                      {action.body ?? "—"}
-                    </p>
-                  </div>
-                {:else if action.action_type === "mark_messages_read"}
-                  <p class="text-[13px] break-words">
-                    <span class="font-bold text-white">Bericht-ID's:</span>
-                    {(action.message_ids ?? []).join(", ")}
+                  <svg
+                    class="w-12 h-12 text-primary-500/30 mb-4"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                  >
+                    <path
+                      d="M12 2a4 4 0 0 1 4 4c0 2-2 3-4 5-2-2-4-3-4-5a4 4 0 0 1 4-4z"
+                    />
+                    <path d="M12 14l-2 6h4l-2-6z" />
+                    <path d="M2 12h4" />
+                    <path d="M18 12h4" />
+                    <path d="M12 2v2" />
+                    <path d="M12 14v2" />
+                  </svg>
+                  <p class="text-gray-500 text-sm font-medium">
+                    Stel een vraag over je schoolzaken
                   </p>
-                {:else if action.action_type === "create_calendar_event"}
-                  <div class="space-y-1 text-[13px]">
-                    <p class="break-words">
-                      <span class="font-bold text-white">Afspraak:</span>
-                      {action.omschrijving ?? "—"}
-                    </p>
-                    <p class="break-words">
-                      <span class="font-bold text-white">Start:</span>
-                      {action.start ?? "—"}
-                    </p>
-                    <p class="break-words">
-                      <span class="font-bold text-white">Einde:</span>
-                      {action.einde ?? "—"}
-                    </p>
-                  </div>
-                {/if}
-                <div class="flex gap-2 mt-3">
+                </div>
+              {/if}
+
+              {#snippet failed(error, reset)}
+                <div
+                  class="rounded-2xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200"
+                >
+                  <p class="font-bold mb-1">
+                    Er ging iets mis bij het tonen van dit gesprek.
+                  </p>
+                  <p class="text-xs text-red-200/70 mb-3">
+                    Je berichten zijn bewaard — alleen de weergave is
+                    vastgelopen.
+                  </p>
                   <button
-                    onclick={() => confirmAction(action)}
-                    disabled={confirmingActionId !== null}
-                    class="flex-1 px-3 py-2 rounded-xl bg-emerald-500 text-on-fill text-[11px] font-bold uppercase tracking-wide hover:bg-emerald-400 transition-all active:scale-95 disabled:opacity-50"
+                    onclick={() => reset()}
+                    class="px-3 py-1.5 rounded-xl bg-red-500/20 border border-red-500/40 text-[11px] font-bold uppercase tracking-wide hover:bg-red-500/30 transition-all active:scale-95"
                   >
-                    {confirmingActionId === action.action_id
-                      ? "Bezig..."
-                      : action.action_type === "send_message"
-                        ? "Bevestig en verzend"
-                        : "Bevestigen"}
-                  </button>
-                  <button
-                    onclick={() => dismissAction(action)}
-                    disabled={confirmingActionId !== null}
-                    class="flex-1 px-3 py-2 rounded-xl bg-surface-800 border border-white/10 text-[11px] font-bold uppercase tracking-wide text-gray-300 hover:text-white hover:bg-surface-700 transition-all active:scale-95 disabled:opacity-50"
-                  >
-                    Annuleren
+                    Opnieuw tonen
                   </button>
                 </div>
-              </div>
-            </div>
-          {/each}
+              {/snippet}
+            </svelte:boundary>
+          </div>
 
-          {#if isLoading}
-            <div class="flex justify-start" in:fly={{ y: 10, duration: 200 }}>
-              <div
-                class="bg-surface-800/60 border border-white/5 rounded-2xl rounded-tl-md px-5 py-4 max-w-[85%]"
-              >
-                {#if activityLabel}
-                  <p class="text-[11px] text-gray-500 mb-2">{activityLabel}</p>
-                {/if}
-                {#if streamText}
-                  <p
-                    class="text-sm text-gray-100 whitespace-pre-wrap break-words"
-                  >
-                    {streamText}<span class="animate-pulse">▍</span>
-                  </p>
-                {:else}
-                  <div class="flex items-center gap-2">
-                    <div
-                      class="w-2 h-2 rounded-full bg-primary-400 animate-bounce"
-                      style="animation-delay: 0ms"
-                    ></div>
-                    <div
-                      class="w-2 h-2 rounded-full bg-primary-400 animate-bounce"
-                      style="animation-delay: 150ms"
-                    ></div>
-                    <div
-                      class="w-2 h-2 rounded-full bg-primary-400 animate-bounce"
-                      style="animation-delay: 300ms"
-                    ></div>
-                  </div>
-                {/if}
-              </div>
-            </div>
-          {/if}
-
-          {#if messages.length === 0 && !isLoading}
+          {#if spacerActive}
             <div
-              class="flex-1 flex flex-col items-center justify-center text-center py-8"
-            >
-              <svg
-                class="w-12 h-12 text-primary-500/30 mb-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.5"
-              >
-                <path
-                  d="M12 2a4 4 0 0 1 4 4c0 2-2 3-4 5-2-2-4-3-4-5a4 4 0 0 1 4-4z"
-                />
-                <path d="M12 14l-2 6h4l-2-6z" />
-                <path d="M2 12h4" />
-                <path d="M18 12h4" />
-                <path d="M12 2v2" />
-                <path d="M12 14v2" />
-              </svg>
-              <p class="text-gray-500 text-sm font-medium">
-                Stel een vraag over je schoolzaken
-              </p>
-            </div>
+              aria-hidden="true"
+              style:min-height={spacerHeight + "px"}
+            ></div>
           {/if}
+        </div>
 
-          {#snippet failed(error, reset)}
-            <div
-              class="rounded-2xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200"
-            >
-              <p class="font-bold mb-1">
-                Er ging iets mis bij het tonen van dit gesprek.
-              </p>
-              <p class="text-xs text-red-200/70 mb-3">
-                Je berichten zijn bewaard — alleen de weergave is vastgelopen.
-              </p>
-              <button
-                onclick={() => reset()}
-                class="px-3 py-1.5 rounded-xl bg-red-500/20 border border-red-500/40 text-[11px] font-bold uppercase tracking-wide hover:bg-red-500/30 transition-all active:scale-95"
-              >
-                Opnieuw tonen
-              </button>
-            </div>
-          {/snippet}
-        </svelte:boundary>
+        {#if showNewAnswer}
+          <button
+            onclick={scrollToLatest}
+            class="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 flex items-center gap-1.5 rounded-full border border-primary-500/30 bg-surface-800/95 px-3.5 py-2 text-[11px] font-bold text-primary-200 shadow-lg backdrop-blur transition-all hover:bg-surface-700 active:scale-95"
+          >
+            ↓ Nieuw antwoord
+          </button>
+        {/if}
       </div>
 
       <!-- Quick actions -->

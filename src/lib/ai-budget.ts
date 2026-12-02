@@ -17,6 +17,11 @@ export const TURN_BUDGET_MAX_CHARS = 24000;
 /** Long strings are cut to this many chars of content (plus …). */
 export const LONG_STRING_CUT = 300;
 
+/** Rough token estimate used by profiles, diagnostics and budget tests. */
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 3.5);
+}
+
 const HOW_TO_GET_MORE =
   "Beperk het bereik of gebruik offset/limit om verder te bladeren.";
 
@@ -184,9 +189,14 @@ export interface BudgetOutcome {
 export class TurnBudget {
   private used = 0;
   private readonly max: number;
+  private readonly resultMax: number;
 
-  constructor(max: number = TURN_BUDGET_MAX_CHARS) {
+  constructor(
+    max: number = TURN_BUDGET_MAX_CHARS,
+    resultMax: number = TOOL_RESULT_MAX_CHARS,
+  ) {
     this.max = max;
+    this.resultMax = resultMax;
   }
 
   get usedChars(): number {
@@ -198,7 +208,7 @@ export class TurnBudget {
   }
 
   account(data: unknown): BudgetOutcome {
-    const limited = limitToolResult(data);
+    const limited = limitToolResult(data, { maxChars: this.resultMax });
     const size = serializedLength(limited);
     if (this.used + size > this.max) {
       return {

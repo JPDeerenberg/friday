@@ -52,6 +52,18 @@ pub fn build_school_context_system_prompt(
     tools: Option<&[crate::ai::tools::ToolDef]>,
     notes: Option<&crate::commands::ai_notes::NotesPrompt>,
 ) -> String {
+    build_school_context_system_prompt_with_profile(page_context, tools, notes, None, None)
+}
+
+/// Profile-aware variant: `core`/`packs` skip the repeated TOOL_LIST and
+/// include only the selected PACK sections.
+pub fn build_school_context_system_prompt_with_profile(
+    page_context: Option<&str>,
+    tools: Option<&[crate::ai::tools::ToolDef]>,
+    notes: Option<&crate::commands::ai_notes::NotesPrompt>,
+    profile: Option<&crate::ai::profile::AiProfile>,
+    packs: Option<&[&str]>,
+) -> String {
     use crate::ai::spec;
     let sections = spec::prompt_sections();
     let now = crate::ai::time::format_now_block();
@@ -82,6 +94,8 @@ pub fn build_school_context_system_prompt(
             notes: notes_block.as_deref(),
             context: page_context,
             tool_list: tool_list_ref,
+            prompt_mode: profile.map(|p| p.prompt.as_str()),
+            packs,
         },
     )
 }
@@ -114,12 +128,12 @@ mod tests {
             prompt.lines().next().unwrap_or("")
         );
         assert!(
-            prompt.contains("Gebruik altijd deze datum als 'vandaag'"),
+            prompt.contains("Gebruik deze datum als 'vandaag'"),
             "moet de instructie bevatten om deze datum als vandaag te gebruiken"
         );
         assert!(
-            prompt.contains("get_current_time"),
-            "moet naar de get_current_time tool verwijzen"
+            !prompt.contains("get_current_time"),
+            "get_current_time hoort niet meer in de prompt (T3.1)"
         );
     }
 

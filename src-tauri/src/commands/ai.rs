@@ -119,6 +119,7 @@ pub fn set_ai_config(
     use_data_access: bool,
     ai_notes_ai_can_edit: bool,
     ai_notes_use_in_chats: bool,
+    ai_mode: Option<String>,
 ) -> Result<(), String> {
     let mut config = state.config.lock().map_err(|e| e.to_string())?;
     if !api_key.is_empty() {
@@ -140,6 +141,12 @@ pub fn set_ai_config(
     };
     config.ai_notes_ai_can_edit = ai_notes_ai_can_edit;
     config.ai_notes_use_in_chats = ai_notes_use_in_chats;
+    config.ai_mode = match ai_mode.as_deref() {
+        Some("lite") => "lite".to_string(),
+        Some("standard") => "standard".to_string(),
+        Some("full") => "full".to_string(),
+        _ => "auto".to_string(),
+    };
 
     drop(config);
     state.save();
@@ -168,6 +175,8 @@ pub async fn ai_chat(
     page_context: Option<String>,
 ) -> Result<String, String> {
     let config = state.config.lock().map_err(|e| e.to_string())?.clone();
+    let profile =
+        crate::ai::profile::pick_profile(config.provider.as_key(), &config.model, &config.ai_mode);
 
     let mut messages: Vec<AiMessage> = serde_json::from_str(&messages_json)
         .map_err(|e| format!("Ongeldig berichtformaat: {}", e))?;
@@ -184,6 +193,11 @@ pub async fn ai_chat(
         None,
         notes.as_ref(),
     );
+    let sys_tokens = estimate_tokens_chars(&system_prompt);
+    let hist_tokens = messages
+        .iter()
+        .map(|m| estimate_tokens_chars(&m.content))
+        .sum::<u64>();
     messages.insert(0, AiMessage::simple("system", system_prompt));
 
     let diag_start = std::time::Instant::now();
@@ -228,6 +242,12 @@ pub async fn ai_chat(
             Ok(_) => Vec::new(),
         },
         provider_type: out.as_ref().err().and_then(|e| diag_provider_type(e)),
+        profile: Some(profile.name.clone()),
+        est_tokens_system: Some(sys_tokens),
+        est_tokens_tools: Some(0),
+        est_tokens_history: Some(hist_tokens),
+        n_tools: Some(0),
+        packs: Vec::new(),
     });
     out
 }
@@ -250,7 +270,7 @@ pub struct AiChatWithToolsResult {
 }
 
 /// Max tool rounds per turn (plan item 5).
-const MAX_ROUNDS: usize = 8;
+// Round caps now come from the active model profile (shared/ai-spec/profiles.json).
 /// Per-tool timeout in seconds (plan item 1).
 const TOOL_TIMEOUT_SECS: u64 = 15;
 /// Planner + grade overview fetch calendar + assignments and easily exceed
@@ -265,7 +285,7 @@ const FINAL_NUDGE: &str = "Geef nu je beste antwoord met wat je hebt; zeg wat on
 /// Empty-content last resort (only when even the final call is blank).
 const EMPTY_FALLBACK: &str = "Ik kon geen antwoord formuleren. Probeer het opnieuw.";
 /// Provider attempts per chat call: 1 try + 2 retries (plan item 6).
-const MAX_CHAT_ATTEMPTS: u32 = 3;
+const MAX_CHAT_ATTEMPTS: u32 = 4;
 /// Max AI plan item writes per turn (plan item 5 bulk cap), counted on attempts.
 const MAX_PLAN_WRITES_PER_TURN: usize = 10;
 /// Plan-mutating tools covered by the bulk cap (run_update excluded: single
@@ -333,6 +353,24 @@ pub struct AiDiagEntry {
     /// `invalid_request_assistant_message`), when the error carried one.
     #[serde(default)]
     pub provider_type: Option<String>,
+    /// Active model profile (lite/standard/full).
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Estimated request size — metadata only, never content.
+    #[serde(default)]
+    pub est_tokens_system: Option<u64>,
+    #[serde(default)]
+    pub est_tokens_tools: Option<u64>,
+    #[serde(default)]
+    pub est_tokens_history: Option<u64>,
+    #[serde(default)]
+    pub n_tools: Option<u64>,
+    #[serde(default)]
+    pub packs: Vec<String>,
+}
+
+fn estimate_tokens_chars(s: &str) -> u64 {
+    ((s.chars().count() as f64) / 3.5).ceil() as u64
 }
 
 /// Ring capacity (matches TS DIAG_LIMIT).
@@ -574,10 +612,22 @@ async fn chat_with_retry(
         match provider.chat(config, messages, tools).await {
             Ok(r) => return Ok(r),
             Err(e) => {
+                let rate = crate::ai::rate_limit::parse(&e);
+                if let Some(ref info) = rate {
+                    let too_long =
+                        info.wait_ms.unwrap_or(0) > crate::ai::rate_limit::MAX_RATE_LIMIT_WAIT_MS;
+                    if too_long || info.kind == "tpd" || info.kind == "rpd" {
+                        return Err(crate::ai::rate_limit::RATE_LIMIT_DAILY_MESSAGE.to_string());
+                    }
+                }
                 if !provider_error_retryable(&e) || attempt >= MAX_CHAT_ATTEMPTS - 1 {
                     return Err(e);
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(retry_delay_ms(attempt))).await;
+                let delay = rate
+                    .and_then(|r| r.wait_ms)
+                    .map(|w| w + 500)
+                    .unwrap_or_else(|| retry_delay_ms(attempt));
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 attempt += 1;
             }
         }
@@ -624,10 +674,22 @@ async fn chat_stream_with_retry(
         {
             Ok(r) => return Ok(r),
             Err(e) => {
+                let rate = crate::ai::rate_limit::parse(&e);
+                if let Some(ref info) = rate {
+                    let too_long =
+                        info.wait_ms.unwrap_or(0) > crate::ai::rate_limit::MAX_RATE_LIMIT_WAIT_MS;
+                    if too_long || info.kind == "tpd" || info.kind == "rpd" {
+                        return Err(crate::ai::rate_limit::RATE_LIMIT_DAILY_MESSAGE.to_string());
+                    }
+                }
                 if !provider_error_retryable(&e) || attempt >= MAX_CHAT_ATTEMPTS - 1 {
                     return Err(e);
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(retry_delay_ms(attempt))).await;
+                let delay = rate
+                    .and_then(|r| r.wait_ms)
+                    .map(|w| w + 500)
+                    .unwrap_or_else(|| retry_delay_ms(attempt));
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                 attempt += 1;
             }
         }
@@ -636,6 +698,58 @@ async fn chat_stream_with_retry(
 
 /// Keep the system prompt plus the last few turns for one recovery retry.
 /// (Phase 5 upgrades this to a rolling summary.)
+/// Keep the system prompt plus the newest turns that fit the profile budget.
+/// Everything older is returned to the caller (for a deterministic summary).
+fn fit_history_for_request(
+    messages: &mut Vec<providers::AiMessage>,
+    budget_tokens: usize,
+) -> Vec<providers::AiMessage> {
+    let has_system = messages
+        .first()
+        .map(|m| m.role == "system")
+        .unwrap_or(false);
+    let start = if has_system { 1 } else { 0 };
+    if messages.len() <= start + 1 {
+        return Vec::new();
+    }
+    let budget_chars = budget_tokens.saturating_mul(7) / 2; // ~3.5 chars/token
+    let mut used = 0usize;
+    let mut keep_from = messages.len();
+    for i in (start..messages.len()).rev() {
+        let size = messages[i].content.chars().count() + 40;
+        if i < messages.len() - 1 && used + size > budget_chars {
+            break;
+        }
+        used += size;
+        keep_from = i;
+    }
+    messages.drain(start..keep_from).collect()
+}
+
+/// Lite profiles summarize dropped history without an LLM call.
+fn deterministic_history_summary(dropped: &[providers::AiMessage]) -> Option<String> {
+    let asks: Vec<String> = dropped
+        .iter()
+        .filter(|m| m.role == "user")
+        .rev()
+        .take(3)
+        .map(|m| {
+            let flat = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+            flat.chars().take(120).collect::<String>()
+        })
+        .filter(|s: &String| !s.is_empty())
+        .collect();
+    if asks.is_empty() {
+        return None;
+    }
+    Some(
+        format!("Gebruiker vroeg: {}", asks.join(" | "))
+            .chars()
+            .take(2000)
+            .collect(),
+    )
+}
+
 fn trim_history(messages: &mut Vec<providers::AiMessage>) {
     if messages.is_empty() {
         return;
@@ -689,6 +803,64 @@ fn dedupe_key(name: &str, args: &Value) -> String {
     format!("{}\n{}", name, canonical_json(args))
 }
 
+/// Repair sloppy model calls before dispatch (T3.7): fuzzy tool names,
+/// string→number/bool coercion, Dutch dates/times.
+fn is_write_tool_name(name: &str) -> bool {
+    name == "send_message"
+        || name == "mark_messages_read"
+        || name == "create_calendar_event"
+        || crate::ai::tools::NOTES_WRITE_TOOLS.contains(&name)
+        || PLAN_WRITE_TOOLS.contains(&name)
+        || name == "run_update_ai_schedule"
+        || name == "undo_last_ai_plan_change"
+        || name == "set_reminder"
+        || name == "cancel_reminder"
+}
+
+fn claims_change(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "toegevoegd",
+        "aangemaakt",
+        "verzonden",
+        "verstuurd",
+        "gepland",
+        "verwijderd",
+        "verplaatst",
+        "ingesteld",
+    ]
+    .iter()
+    .any(|w| t.contains(w))
+}
+
+fn promises_action(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "ik ga",
+        "ik zal",
+        "ik voeg",
+        "ik plan",
+        "zo meteen",
+        "laat me",
+    ]
+    .iter()
+    .any(|w| t.contains(w))
+        || text.trim_end().ends_with(':')
+}
+
+fn repair_tool_call_args(calls: &mut [providers::ToolCall]) {
+    let specs = crate::ai::spec::tool_specs();
+    let names: Vec<&str> = specs.iter().map(|t| t.name.as_str()).collect();
+    for call in calls {
+        if let Some(fixed) = crate::ai::args::resolve_tool_name(&call.name, &names) {
+            call.name = fixed;
+        }
+        if let Some(spec) = specs.iter().find(|s| s.name == call.name) {
+            call.arguments = crate::ai::args::repair_args(&call.arguments, &spec.parameters);
+        }
+    }
+}
+
 /// Load the AI-Geheugen prompt block when enabled; never fails the chat.
 async fn notes_prompt_for(
     notes_state: &State<'_, crate::commands::ai_notes::AiNotesState>,
@@ -721,7 +893,9 @@ pub async fn ai_chat_with_tools(
     person_id: i64,
     plan_settings: Option<Value>,
 ) -> Result<AiChatWithToolsResult, String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?.clone();
+    let mut config = state.config.lock().map_err(|e| e.to_string())?.clone();
+    let profile =
+        crate::ai::profile::pick_profile(config.provider.as_key(), &config.model, &config.ai_mode);
     // Frontend AI-Planning settings (same store as Settings); the AI replan
     // and free-slot tools respect them instead of silently using defaults.
     let plan_settings = plan_settings
@@ -742,20 +916,69 @@ pub async fn ai_chat_with_tools(
     } else if !config.ai_notes_ai_can_edit {
         tools.retain(|t| !tools::NOTES_WRITE_TOOLS.contains(&t.name.as_str()));
     }
+    // Deterministic router: only the packs this message needs are offered.
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+    let packs =
+        crate::ai::router::route_packs(&last_user, page_context.as_deref(), &[], profile.max_tools);
+    let pack_set: std::collections::HashSet<&str> = packs.iter().map(|p| p.as_str()).collect();
+    tools.retain(|t| pack_set.contains(t.pack.as_str()));
+    let pack_refs: Vec<&str> = packs.iter().map(|p| p.as_str()).collect();
+    let needs_action = packs.iter().any(|p| {
+        matches!(
+            p.as_str(),
+            "plan" | "reminders" | "messages" | "notes" | "calendar"
+        )
+    }) && regex::Regex::new(
+        r"(?i)\b(voeg|maak|zet|plan|verplaats|verwijder|stuur|herinner|noteer|schrijf|pas)\b",
+    )
+    .map(|re| re.is_match(&last_user))
+    .unwrap_or(false);
     let notes = notes_prompt_for(
         &notes_state,
         config.ai_notes_use_in_chats,
         config.ai_notes_ai_can_edit,
     )
     .await;
-    let system_prompt = crate::ai_client::build_school_context_system_prompt(
+    let system_prompt = crate::ai_client::build_school_context_system_prompt_with_profile(
         page_context.as_deref(),
         Some(&tools),
         notes.as_ref(),
+        Some(&profile),
+        Some(&pack_refs),
     );
+    let diag_est_system = estimate_tokens_chars(&system_prompt);
+    let diag_est_tools = estimate_tokens_chars(&serde_json::to_string(&tools).unwrap_or_default());
+    let diag_n_tools = tools.len() as u64;
+    let diag_packs = packs.clone();
     messages.insert(0, providers::AiMessage::simple("system", system_prompt));
 
-    // Call AI with tools (up to MAX_ROUNDS rounds of tool execution).
+    // Profile history budget: keep the system prompt + newest turns. On lite
+    // the dropped turns become a deterministic summary (no extra LLM call).
+    let dropped = fit_history_for_request(&mut messages, profile.history_tokens);
+    if profile.deterministic_summary() {
+        if let Some(summary) = deterministic_history_summary(&dropped) {
+            messages.insert(
+                1,
+                providers::AiMessage::simple(
+                    "system",
+                    format!("Samenvatting van eerdere berichten: {summary}"),
+                ),
+            );
+        }
+    }
+
+    let diag_est_history = messages
+        .iter()
+        .skip(1)
+        .map(|m| estimate_tokens_chars(&m.content))
+        .sum::<u64>();
+
+    // Call AI with tools (round cap comes from the active model profile).
     // Desktop executes sequentially: execute_tool needs &mut MagisterClient
     // and concurrent token refreshes would storm the rotating refresh token
     // (see the staleness guard in client.rs) — the web loop parallelises
@@ -770,7 +993,10 @@ pub async fn ai_chat_with_tools(
     let mut final_content = String::new();
     let mut staged_pending_actions: Vec<Value> = Vec::new();
     // Phase 3 budget: all successful tool payloads of this turn counted together.
-    let mut budget = crate::ai::budget::TurnBudget::new();
+    let mut budget = crate::ai::budget::TurnBudget::with_limits(
+        profile.turn_max_chars,
+        profile.tool_result_max_chars,
+    );
     // Dedupe: identical calls within the turn share one execution + note.
     let mut dedupe: HashMap<String, (String, bool)> = HashMap::new();
     // Compact per-turn tool trace for persistence (item 4).
@@ -782,13 +1008,15 @@ pub async fn ai_chat_with_tools(
     let mut plan_writes: usize = 0;
     let mut plan_changed = false;
     let mut tool_calls_seen = false;
+    let mut successful_writes = 0usize;
+    let mut nudges = 0usize;
     let mut budget_tripped = false;
     let mut trim_retried = false;
     let mut rounds_used: usize = 0;
 
     let mut round: usize = 0;
     let mut stopped = false;
-    while round < MAX_ROUNDS {
+    while round < profile.max_rounds {
         if cancelled() {
             stopped = true;
             break;
@@ -810,7 +1038,7 @@ pub async fn ai_chat_with_tools(
         let mut on_attempt = |_attempt: u32| {
             emit_activity(&app, "answer", None, None);
         };
-        let result = match chat_stream_with_retry(
+        let mut result = match chat_stream_with_retry(
             provider.as_ref(),
             &config,
             &current_messages,
@@ -825,6 +1053,8 @@ pub async fn ai_chat_with_tools(
             Err(e) if is_context_overflow(&e) && !trim_retried => {
                 trim_retried = true;
                 trim_history(&mut current_messages);
+                // One step leaner for the retry (same conversation).
+                config.ai_mode = crate::ai::profile::downgrade(&profile).name;
                 continue; // same round again, trimmed
             }
             Err(e) => {
@@ -844,6 +1074,12 @@ pub async fn ai_chat_with_tools(
                     tool_names: diag_tools.clone(),
                     message_shape: diag_message_shape(&current_messages),
                     provider_type: diag_provider_type(&e),
+                    profile: Some(profile.name.clone()),
+                    est_tokens_system: Some(diag_est_system),
+                    est_tokens_tools: Some(diag_est_tools),
+                    est_tokens_history: Some(diag_est_history),
+                    n_tools: Some(diag_n_tools),
+                    packs: diag_packs.clone(),
                 });
                 return Err(e);
             }
@@ -859,12 +1095,37 @@ pub async fn ai_chat_with_tools(
             final_content = result.content.clone();
         }
 
-        // If no tool calls, we're done
+        // If no tool calls, verify the reply before accepting it (T4.1/T4.2).
         if result.tool_calls.is_empty() {
+            let text = result.content.trim().to_string();
+            let claim = claims_change(&text);
+            let asks = text.ends_with('?') || text.contains("?\n");
+            let needs_write = needs_action && successful_writes == 0 && !asks;
+            let promise = promises_action(&text);
+            if nudges < 2 && (needs_write || promise || (claim && successful_writes == 0)) {
+                nudges += 1;
+                current_messages.push(providers::AiMessage::simple(
+                    "assistant",
+                    result.content.clone(),
+                ));
+                current_messages.push(providers::AiMessage::simple(
+                    "system",
+                    if claim && successful_writes == 0 {
+                        "Je claimt een wijziging, maar er is geen geslaagde schrijftool. Voer de actie nu uit met de juiste tool, of zeg eerlijk dat er niets is gewijzigd."
+                    } else {
+                        "Je hebt de actie nog niet uitgevoerd. Roep nu de juiste tool aan. Kan het niet, zeg dat in één zin."
+                    },
+                ));
+                continue;
+            }
+            if claim && successful_writes == 0 {
+                final_content = "Er is nog niets gewijzigd.".to_string();
+            }
             break;
         }
         tool_calls_seen = true;
         rounds_used = round + 1;
+        repair_tool_call_args(&mut result.tool_calls);
 
         // Add assistant message with the tool calls to history.
         // Keep the original content (even empty) — some models like DeepSeek/Claude
@@ -1006,6 +1267,9 @@ pub async fn ai_chat_with_tools(
                     },
                     Ok(tr) => tr,
                 };
+                if tool_result.success && is_write_tool_name(&tool_call.name) {
+                    successful_writes += 1;
+                }
                 if !tool_result.success {
                     log::error!(
                         "AI tool '{}' failed. Arguments: {} Error: {}",
@@ -1093,6 +1357,12 @@ pub async fn ai_chat_with_tools(
             tool_names: diag_tools.clone(),
             message_shape: Vec::new(),
             provider_type: None,
+            profile: Some(profile.name.clone()),
+            est_tokens_system: Some(diag_est_system),
+            est_tokens_tools: Some(diag_est_tools),
+            est_tokens_history: Some(diag_est_history),
+            n_tools: Some(diag_n_tools),
+            packs: diag_packs.clone(),
         });
         emit_activity(&app, "idle", None, None);
         return Ok(AiChatWithToolsResult {
@@ -1107,7 +1377,7 @@ pub async fn ai_chat_with_tools(
     // Rounds exhausted with tools pending, or a budget trip after which the
     // model went quiet without answering: one final tools-disabled call with
     // a Dutch nudge instead of a canned fallback.
-    let hit_limit = tool_calls_seen && rounds_used >= MAX_ROUNDS;
+    let hit_limit = tool_calls_seen && rounds_used >= profile.max_rounds;
     let tripped_quiet = budget_tripped && final_content.is_empty();
     if tool_calls_seen && (hit_limit || tripped_quiet) && !cancelled() {
         let mut closing = current_messages.clone();
@@ -1153,6 +1423,12 @@ pub async fn ai_chat_with_tools(
                     tool_names: diag_tools.clone(),
                     message_shape: diag_message_shape(&closing),
                     provider_type: diag_provider_type(&e),
+                    profile: Some(profile.name.clone()),
+                    est_tokens_system: Some(diag_est_system),
+                    est_tokens_tools: Some(diag_est_tools),
+                    est_tokens_history: Some(diag_est_history),
+                    n_tools: Some(diag_n_tools),
+                    packs: diag_packs.clone(),
                 });
                 return Err(e);
             }
@@ -1180,6 +1456,12 @@ pub async fn ai_chat_with_tools(
         tool_names: diag_tools,
         message_shape: Vec::new(),
         provider_type: None,
+        profile: Some(profile.name.clone()),
+        est_tokens_system: Some(diag_est_system),
+        est_tokens_tools: Some(diag_est_tools),
+        est_tokens_history: Some(diag_est_history),
+        n_tools: Some(diag_n_tools),
+        packs: diag_packs,
     });
     emit_activity(&app, "idle", None, None);
 
@@ -1240,6 +1522,16 @@ fn parse_plan_settings(v: &Value) -> crate::ai::schedule::ScheduleSettings {
             .or_else(|| v.get("planInSchoolGaps"))
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
+        max_study_minutes_per_day: v
+            .get("max_study_minutes_per_day")
+            .or_else(|| v.get("maxStudyMinutesPerDay"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(150) as u32,
+        max_study_minutes_free_day: v
+            .get("max_study_minutes_free_day")
+            .or_else(|| v.get("maxStudyMinutesFreeDay"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(240) as u32,
     }
 }
 
@@ -2739,7 +3031,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gives_up_after_3_attempts() {
+    async fn gives_up_after_four_attempts() {
         let provider = ScriptProvider {
             calls: Mutex::new(0),
             fail_first: 99,
@@ -2748,7 +3040,7 @@ mod tests {
         let config = AiConfig::default();
         let out = chat_with_retry(&provider, &config, &[], &[]).await;
         assert!(out.is_err());
-        assert_eq!(*provider.calls.lock().unwrap(), 3);
+        assert_eq!(*provider.calls.lock().unwrap(), 4);
     }
 
     #[test]
@@ -2927,6 +3219,12 @@ mod tests {
                 tool_names: vec![],
                 message_shape: Vec::new(),
                 provider_type: None,
+                profile: None,
+                est_tokens_system: None,
+                est_tokens_tools: None,
+                est_tokens_history: None,
+                n_tools: None,
+                packs: Vec::new(),
             });
         }
         let listed = get_ai_diagnostics();

@@ -1,32 +1,49 @@
 /**
- * Test/toetsweek detection parity: the TS implementation must agree with
- * `shared/ai-spec/test-signals.cases.json` (same table is covered on the
- * Rust side by `src-tauri/src/ai/test_detection.rs` tests).
- *
- * Run: node --import ./src/lib/test-hooks-register.ts src/lib/test-detection.test.ts
- * or: pnpm test
+ * Test/toetsweek detection parity: TS and Rust both run table-driven cases.
+ * Rust half: `src-tauri/src/ai/test_detection.rs` tests.
  */
 import test from "node:test";
 import assert from "node:assert";
 
-import { detectTest } from "./test-detection.ts";
-import CASES_JSON from "../../shared/ai-spec/test-signals.cases.json" with { type: "json" };
+import { detectTest, type TestDetectionInput } from "./test-detection.ts";
+import CASES_JSON from "../../shared/ai-spec/test-detection-cases.json" with { type: "json" };
+import LEGACY_CASES from "../../shared/ai-spec/test-signals.cases.json" with { type: "json" };
 
 interface CaseRow {
   name: string;
-  input: {
-    Type: number;
-    InfoType: number;
-    Opmerking: string | null;
-    Aantekening: string | null;
+  input: TestDetectionInput;
+  expected: {
+    isTest: boolean;
+    confidence: string | null;
+    source: string | null;
   };
-  expected: { isTest: boolean; source: string | null; hint: string | null };
 }
 
-test("shared case table parity", () => {
+test("shared v2 case table has at least 40 cases", () => {
   const cases = CASES_JSON as CaseRow[];
-  assert.ok(cases.length >= 5, "case table must hold the required cases");
-  for (const c of cases) {
+  assert.ok(cases.length >= 40, `only ${cases.length} cases`);
+});
+
+test("shared v2 case table parity", () => {
+  for (const c of CASES_JSON as CaseRow[]) {
+    const got = detectTest(c.input);
+    assert.strictEqual(got.isTest, c.expected.isTest, `${c.name}: isTest`);
+    assert.strictEqual(
+      got.confidence,
+      c.expected.confidence,
+      `${c.name}: confidence`,
+    );
+    assert.strictEqual(got.source, c.expected.source, `${c.name}: source`);
+  }
+});
+
+test("legacy hint/source case table still passes", () => {
+  interface LegacyCase {
+    name: string;
+    input: TestDetectionInput;
+    expected: { isTest: boolean; source: string | null; hint: string | null };
+  }
+  for (const c of LEGACY_CASES as LegacyCase[]) {
     const got = detectTest(c.input);
     assert.strictEqual(got.isTest, c.expected.isTest, `${c.name}: isTest`);
     assert.strictEqual(got.source, c.expected.source, `${c.name}: source`);
@@ -34,27 +51,17 @@ test("shared case table parity", () => {
   }
 });
 
-test("required cases present", () => {
-  const cases = CASES_JSON as CaseRow[];
-  const names = cases.map((c) => c.name);
-  assert.ok(
-    names.some((n) => /opmerking/i.test(n)),
-    "sample event via opmerking",
+test("old signal cases keep working", () => {
+  assert.strictEqual(
+    detectTest({ Type: 13, Opmerking: "Toets: BV4" }).confidence,
+    "high",
   );
-  assert.ok(
-    names.some((n) => /InfoType 2/.test(n)),
-    "infotype case",
+  assert.strictEqual(
+    detectTest({ Type: 13, Opmerking: "geen toets deze week" }).isTest,
+    false,
   );
-  assert.ok(
-    names.some((n) => /geen toets/i.test(n)),
-    "negative case",
-  );
-  assert.ok(
-    names.some((n) => /normal lesson/i.test(n)),
-    "normal lesson",
-  );
-  assert.ok(
-    names.some((n) => /personal/i.test(n)),
-    "personal event",
+  assert.strictEqual(
+    detectTest({ Type: 1, Opmerking: "Toets wiskunde" }).isTest,
+    false,
   );
 });

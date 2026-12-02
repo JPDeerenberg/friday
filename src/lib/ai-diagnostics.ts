@@ -30,6 +30,14 @@ export interface AiDiagEntry {
   messageShape?: string[];
   /** Provider machine-readable error type, when the error carried one. */
   providerType?: string;
+  /** Active model profile (lite/standard/full). */
+  profile?: string;
+  /** Estimated request size, metadata only — never content. */
+  estTokensSystem?: number;
+  estTokensTools?: number;
+  estTokensHistory?: number;
+  nTools?: number;
+  packs?: string[];
 }
 
 /** Ring capacity (plan item 12). */
@@ -79,6 +87,11 @@ export function diagnosticsText(): string {
         `${e.status} ${e.durationMs}ms` +
         (e.errorClass ? ` err=${e.errorClass}` : "") +
         (e.providerType ? ` type=${e.providerType}` : "") +
+        (e.profile ? ` profile=${e.profile}` : "") +
+        (e.estTokensSystem !== undefined
+          ? ` sys=${e.estTokensSystem} toolsTok=${e.estTokensTools ?? 0} hist=${e.estTokensHistory ?? 0} nTools=${e.nTools ?? 0}`
+          : "") +
+        (e.packs && e.packs.length > 0 ? ` packs=${e.packs.join(",")}` : "") +
         (e.messageShape && e.messageShape.length > 0
           ? ` shape=[${e.messageShape.join(",")}]`
           : "") +

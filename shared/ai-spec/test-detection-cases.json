@@ -1,0 +1,238 @@
+[
+  {
+    "name": "opmerking toets",
+    "input": { "Type": 13, "Opmerking": "Toets: BV4 schk extra tijd" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "InfoType 2",
+    "input": { "Type": 13, "InfoType": 2 },
+    "expected": { "isTest": true, "confidence": "high", "source": "infotype" }
+  },
+  {
+    "name": "InfoType 5 met aantekening",
+    "input": { "Type": 13, "InfoType": 5, "Aantekening": "H4 paragraaf 3" },
+    "expected": { "isTest": true, "confidence": "high", "source": "infotype" }
+  },
+  {
+    "name": "geen toets",
+    "input": { "Type": 13, "Opmerking": "geen toets deze week" },
+    "expected": { "isTest": false, "confidence": null, "source": null }
+  },
+  {
+    "name": "toets vervalt",
+    "input": { "Type": 13, "Opmerking": "toets vervalt" },
+    "expected": { "isTest": false, "confidence": null, "source": null }
+  },
+  {
+    "name": "normale les",
+    "input": { "Type": 13, "Opmerking": null },
+    "expected": { "isTest": false, "confidence": null, "source": null }
+  },
+  {
+    "name": "persoonlijke afspraak",
+    "input": { "Type": 1, "Opmerking": "Toets wiskunde leren" },
+    "expected": { "isTest": false, "confidence": null, "source": null }
+  },
+  {
+    "name": "aantekening proefwerk",
+    "input": { "Type": 13, "Aantekening": "Proefwerk hoofdstuk 2" },
+    "expected": {
+      "isTest": true,
+      "confidence": "high",
+      "source": "aantekening"
+    }
+  },
+  {
+    "name": "luistertoets compound",
+    "input": { "Type": 13, "Opmerking": "Luistertoets H4" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "leestoets compound",
+    "input": { "Type": 13, "Opmerking": "Leestoets Engels" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "toetsweek prefix",
+    "input": { "Type": 13, "Aantekening": "Toetsweek volgende week" },
+    "expected": {
+      "isTest": true,
+      "confidence": "high",
+      "source": "aantekening"
+    }
+  },
+  {
+    "name": "toetsstof prefix",
+    "input": { "Type": 13, "Opmerking": "Toetsstof: H1 t/m H3" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "proefwerkweek",
+    "input": { "Type": 13, "Opmerking": "Proefwerkweek" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "overhoord",
+    "input": { "Type": 13, "Aantekening": "Je wordt overhoord" },
+    "expected": {
+      "isTest": true,
+      "confidence": "high",
+      "source": "aantekening"
+    }
+  },
+  {
+    "name": "code SO3",
+    "input": { "Type": 13, "Opmerking": "SO3 Frans" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "code PW1",
+    "input": { "Type": 13, "Aantekening": "PW1" },
+    "expected": {
+      "isTest": true,
+      "confidence": "high",
+      "source": "aantekening"
+    }
+  },
+  {
+    "name": "code PTA2",
+    "input": { "Type": 13, "Opmerking": "PTA2 Nederlands" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "code SE",
+    "input": { "Type": 13, "Opmerking": "SE wiskunde" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "toetsenbord exclusion",
+    "input": { "Type": 13, "Opmerking": "Toetsenbord oefenen bij informatica" },
+    "expected": { "isTest": false, "confidence": null, "source": null }
+  },
+  {
+    "name": "toetsenborden exclusion",
+    "input": { "Type": 13, "Aantekening": "Toetsenborden schoonmaken" },
+    "expected": { "isTest": false, "confidence": null, "source": null }
+  },
+  {
+    "name": "toetsing exclusion",
+    "input": { "Type": 13, "Opmerking": "Toetsing van het project" },
+    "expected": { "isTest": false, "confidence": null, "source": null }
+  },
+  {
+    "name": "geen test",
+    "input": { "Type": 13, "Aantekening": "geen test vandaag" },
+    "expected": { "isTest": false, "confidence": null, "source": null }
+  },
+  {
+    "name": "geen quiz",
+    "input": { "Type": 13, "Opmerking": "geen quiz" },
+    "expected": { "isTest": false, "confidence": null, "source": null }
+  },
+  {
+    "name": "test exact token",
+    "input": { "Type": 13, "Aantekening": "Test chapter 4" },
+    "expected": {
+      "isTest": true,
+      "confidence": "high",
+      "source": "aantekening"
+    }
+  },
+  {
+    "name": "quiz exact token",
+    "input": { "Type": 13, "Opmerking": "Quiz over woordjes" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "schriftelijk",
+    "input": { "Type": 13, "Opmerking": "Schriftelijk examen" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "mondeling",
+    "input": { "Type": 13, "Aantekening": "Mondeling Frans" },
+    "expected": {
+      "isTest": true,
+      "confidence": "high",
+      "source": "aantekening"
+    }
+  },
+  {
+    "name": "deeltoets",
+    "input": { "Type": 13, "Opmerking": "Deeltoets H2" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "eindtoets",
+    "input": { "Type": 13, "Opmerking": "Eindtoets periode 3" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "repetitie",
+    "input": { "Type": 13, "Aantekening": "Repetitie hoofdstuk 1" },
+    "expected": {
+      "isTest": true,
+      "confidence": "high",
+      "source": "aantekening"
+    }
+  },
+  {
+    "name": "huiswerk luistertoets",
+    "input": { "Type": 13, "Inhoud": "Luistertoets H4 voorbereiden" },
+    "expected": { "isTest": true, "confidence": "medium", "source": "inhoud" }
+  },
+  {
+    "name": "omschrijving test volgende week",
+    "input": { "Type": 13, "Omschrijving": "Test volgende week over H3" },
+    "expected": {
+      "isTest": true,
+      "confidence": "medium",
+      "source": "omschrijving"
+    }
+  },
+  {
+    "name": "opdracht titel proefwerk",
+    "input": { "Type": 13, "Titel": "Proefwerk wiskunde H2" },
+    "expected": { "isTest": true, "confidence": "medium", "source": "titel" }
+  },
+  {
+    "name": "opdracht titel quiz",
+    "input": { "Type": 13, "Titel": "Quiz Engelse woordjes" },
+    "expected": { "isTest": true, "confidence": "medium", "source": "titel" }
+  },
+  {
+    "name": "lage signaalfrase leren voor",
+    "input": { "Type": 13, "Inhoud": "leren voor de toets van morgen" },
+    "expected": { "isTest": false, "confidence": "low", "source": "inhoud" }
+  },
+  {
+    "name": "lage signaalfrase oefenen voor",
+    "input": { "Type": 13, "Inhoud": "oefenen voor het examen" },
+    "expected": { "isTest": false, "confidence": "low", "source": "inhoud" }
+  },
+  {
+    "name": "lage signaalfrase voorbereiden op",
+    "input": { "Type": 13, "Opmerking": "voorbereiden op de toets" },
+    "expected": { "isTest": false, "confidence": "low", "source": "opmerking" }
+  },
+  {
+    "name": "exclusion met test erbij",
+    "input": { "Type": 13, "Opmerking": "Toetsenbord en toets" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  },
+  {
+    "name": "compound stamtoets",
+    "input": { "Type": 13, "Aantekening": "Stamtoets werkwoorden" },
+    "expected": {
+      "isTest": true,
+      "confidence": "high",
+      "source": "aantekening"
+    }
+  },
+  {
+    "name": "compound hoofdstuktoets",
+    "input": { "Type": 13, "Opmerking": "Hoofdstuktoets H5" },
+    "expected": { "isTest": true, "confidence": "high", "source": "opmerking" }
+  }
+]

@@ -21,6 +21,7 @@ import {
   abortError,
   classifyAiError,
   dedupeKey,
+  parseRateLimit,
   parseToolArgs,
   withRetry,
 } from "./ai-errors.ts";
@@ -173,11 +174,15 @@ export interface LoopDeps {
   }>;
   /** Staged-write tools run sequentially; everything else concurrently. */
   isWriteTool?: (name: string) => boolean;
+  /** Write pack active + action verb in the user message (T4.1). */
+  needsAction?: boolean;
   onBudgetAccount: (data: unknown) => { payload: unknown; budgetHit: boolean };
   /** Liveness line for the UI ("Rooster ophalen…", answer, idle). */
   onActivity?: (activity: LoopActivity) => void;
   /** Streamed text deltas, forwarded into the provider call. */
   onTextDelta?: (delta: string) => void;
+  /** Provider asked us to wait before retrying (token limit). */
+  onWait?: (ms: number) => void;
   signal?: AbortSignal;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -346,6 +351,24 @@ function failureText(
   return { text: `Fout bij ophalen van data: ${reason}`, retryable };
 }
 
+const CLAIM_RE =
+  /\b(toegevoegd|aangemaakt|verzonden|verstuurd|gepland|verwijderd|verplaatst|ingesteld)\b/i;
+const PROMISE_RE = /\b(ik ga|ik zal|ik voeg|ik plan|even|zo meteen|laat me)\b/i;
+
+/** T4.2: text that claims a change the model may not have made. */
+export function claimsChange(text: string): boolean {
+  return CLAIM_RE.test(text);
+}
+
+/** T4.1: "I'll do that now" without actually calling a tool. */
+export function promisesAction(text: string): boolean {
+  return PROMISE_RE.test(text) || /:\s*$/.test(text.trim());
+}
+
+function asksQuestion(text: string): boolean {
+  return /\?\s*$/.test(text.trim()) || /\?\n/.test(text);
+}
+
 export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
   const maxRounds = deps.maxRounds ?? MAX_ROUNDS;
   const isWrite = deps.isWriteTool ?? (() => false);
@@ -361,6 +384,8 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
   let finalContent = "";
   let roundsUsed = 0;
   let toolCallsSeen = false;
+  let successfulWrites = 0;
+  let nudges = 0;
   let budgetTripped = false;
   let trimRetried = false;
   let sanitizeRetried = false;
@@ -379,7 +404,13 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
               attempt,
               onTextDelta: deps.onTextDelta,
             }),
-          { signal: deps.signal, sleep: deps.sleep },
+          {
+            signal: deps.signal,
+            sleep: deps.sleep,
+            onRetry: (_attempt, delayMs, err) => {
+              if (parseRateLimit(String(err))) deps.onWait?.(delayMs);
+            },
+          },
         );
       } catch (err) {
         const kind = classifyAiError(err).kind;
@@ -402,7 +433,39 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
         throw err;
       }
       if (res.content) finalContent = res.content;
-      if (!res.toolCalls || res.toolCalls.length === 0) break;
+      if (!res.toolCalls || res.toolCalls.length === 0) {
+        // T4.1/T4.2: "done" is not accepted at face value. Nudge once or
+        // twice when the reply promises work, needs an action, or claims a
+        // write that never succeeded; otherwise finish.
+        const text = res.content.trim();
+        const claim = claimsChange(text);
+        const needsWrite =
+          deps.needsAction === true &&
+          successfulWrites === 0 &&
+          !asksQuestion(text);
+        const promise = promisesAction(text);
+        if (
+          nudges < 2 &&
+          (needsWrite || promise || (claim && successfulWrites === 0))
+        ) {
+          nudges += 1;
+          messages.push({ role: "assistant", content: res.content });
+          messages.push({
+            role: "system",
+            content:
+              claim && successfulWrites === 0
+                ? "Je claimt een wijziging, maar er is geen geslaagde schrijftool. Voer de actie nu uit met de juiste tool, of zeg eerlijk dat er niets is gewijzigd."
+                : "Je hebt de actie nog niet uitgevoerd. Roep nu de juiste tool aan. Kan het niet, zeg dat in één zin.",
+          });
+          continue;
+        }
+        if (claim && successfulWrites === 0) {
+          // Never show a false write claim.
+          res.content = "Er is nog niets gewijzigd.";
+          finalContent = res.content;
+        }
+        break;
+      }
       toolCallsSeen = true;
       roundsUsed = round + 1;
 
@@ -521,6 +584,7 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
           cache.set(item.key, { text, ok: false });
           return { text, ok: false };
         }
+        if (outcome.ok && isWrite(item.call.name)) successfulWrites += 1;
         if (outcome.staged !== undefined) staged.push(outcome.staged);
         const { payload, budgetHit } = deps.onBudgetAccount(outcome.data);
         if (budgetHit) budgetTripped = true;

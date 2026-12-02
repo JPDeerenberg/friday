@@ -290,18 +290,24 @@ fn recount_on(
 pub struct TurnBudget {
     used: usize,
     max: usize,
+    result_max: usize,
 }
 
 impl TurnBudget {
     pub fn new() -> Self {
-        Self {
-            used: 0,
-            max: TURN_BUDGET_MAX_CHARS,
-        }
+        Self::with_limits(TURN_BUDGET_MAX_CHARS, TOOL_RESULT_MAX_CHARS)
     }
 
     pub fn with_max(max: usize) -> Self {
-        Self { used: 0, max }
+        Self::with_limits(max, TOOL_RESULT_MAX_CHARS)
+    }
+
+    pub fn with_limits(max: usize, result_max: usize) -> Self {
+        Self {
+            used: 0,
+            max,
+            result_max,
+        }
     }
 
     pub fn used_chars(&self) -> usize {
@@ -315,7 +321,7 @@ impl TurnBudget {
     /// Limit a successful tool-result payload and count it. Returns
     /// (payload, budget_hit).
     pub fn account(&mut self, data: &Value) -> (Value, bool) {
-        let limited = limit_tool_result(data, TOOL_RESULT_MAX_CHARS);
+        let limited = limit_tool_result(data, self.result_max);
         let size = serialized_len(&limited);
         if self.used + size > self.max {
             (

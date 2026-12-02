@@ -10,15 +10,29 @@
     "tentamen",
     "examen",
     "schoolexamen",
-    "repetitie"
+    "repetitie",
+    "test",
+    "quiz",
+    "schriftelijk",
+    "mondeling",
+    "deeltoets",
+    "eindtoets",
+    "pta"
   ],
   "uppercaseOnlyTokens": ["SO", "PW", "SE"],
+  "compoundSuffixes": ["toets", "proefwerk", "overhoring", "tentamen"],
+  "compoundPrefixes": ["toets", "proefwerk", "overhoor"],
+  "codePattern": "^(SO|PW|SE|TT|PTA)\\d{0,2}$",
+  "exclusions": ["toetsenbord", "toetsenborden", "toetsing"],
   "negativePhrases": [
     "geen toets",
     "geen proefwerk",
     "geen so",
     "geen overhoring",
+    "geen test",
+    "geen quiz",
     "toets vervalt",
     "toets vervallen"
-  ]
+  ],
+  "lowSignalPhrases": ["leren voor", "oefenen voor", "voorbereiden op"]
 }

@@ -3,6 +3,7 @@
   "tools": [
     {
       "name": "get_calendar_events",
+      "pack": "calendar",
       "description": "Haal agenda-items/lessen op voor een datumbereik. Standaard is het 3-weken-venster (vorige week t/m volgende week) — laat start/eind weg als dat volstaat. Vraag alleen een ruimer bereik als de gebruiker iets daarbuiten wil weten (bijvoorbeeld een toets over 5 weken, lessen van vorige maand). Maximaal 62 dagen per keer; grote resultaten zijn gepagineerd.",
       "parameters": {
         "type": "object",
@@ -29,6 +30,7 @@
     },
     {
       "name": "get_calendar_event_detail",
+      "pack": "calendar",
       "description": "Haal de volledige details van één les/agenda-item op, inclusief de huiswerktekst. Gebruik dit als get_calendar_events huiswerk signaleert en de gebruiker hulp wil met de inhoud.",
       "parameters": {
         "type": "object",
@@ -47,6 +49,7 @@
     },
     {
       "name": "get_grades",
+      "pack": "grades",
       "description": "Haal recente cijfers op.",
       "parameters": {
         "type": "object",
@@ -62,6 +65,7 @@
     },
     {
       "name": "get_full_grade_overview",
+      "pack": "grades",
       "description": "Haal het volledige cijferoverzicht op met gemiddelden per vak. Gebruik dit als de gebruiker vraagt hoe hij/zij ervoor staat per vak, of om gemiddelden te bekijken. Eerst moet je get_schoolyears ophalen voor de juiste IDs.",
       "parameters": {
         "type": "object",
@@ -80,6 +84,7 @@
     },
     {
       "name": "get_schoolyears",
+      "pack": "grades",
       "description": "Haal schooljaren op voor deze leerling. Nodig voor get_full_grade_overview.",
       "parameters": {
         "type": "object",
@@ -89,6 +94,7 @@
     },
     {
       "name": "get_assignments",
+      "pack": "homework",
       "description": "Haal huiswerk/opdrachten op voor een datumbereik.",
       "parameters": {
         "type": "object",
@@ -107,6 +113,7 @@
     },
     {
       "name": "get_assignment_detail",
+      "pack": "homework",
       "description": "Haal de volledige details van een specifieke opdracht op, inclusief bijlagen (bestanden).",
       "parameters": {
         "type": "object",
@@ -121,6 +128,7 @@
     },
     {
       "name": "get_messages",
+      "pack": "messages",
       "description": "Haal berichten op uit een map (bijvoorbeeld 'Postvak IN', 'Verzonden items', 'Verwijderde items'). Zonder folder-parameter wordt de eerste map gebruikt (meestal Postvak IN).",
       "parameters": {
         "type": "object",
@@ -140,6 +148,7 @@
     },
     {
       "name": "get_message_content",
+      "pack": "messages",
       "description": "Haal de inhoud van een specifiek bericht op. Gebruik dit als de gebruiker wil weten wat er in een bericht staat.",
       "parameters": {
         "type": "object",
@@ -154,6 +163,7 @@
     },
     {
       "name": "send_message",
+      "pack": "messages",
       "description": "Stuur een bericht via Magister. Gebruik dit om een bericht te verzenden naar een medeleerling, docent of klas.",
       "parameters": {
         "type": "object",
@@ -190,6 +200,7 @@
     },
     {
       "name": "mark_messages_read",
+      "pack": "messages",
       "description": "Markeer een of meerdere berichten als gelezen. Geef de bericht-ID's op.",
       "parameters": {
         "type": "object",
@@ -207,6 +218,7 @@
     },
     {
       "name": "get_absences",
+      "pack": "info",
       "description": "Haal absentie/verzuim op voor een datumbereik.",
       "parameters": {
         "type": "object",
@@ -225,6 +237,7 @@
     },
     {
       "name": "get_studiewijzers",
+      "pack": "info",
       "description": "Haal studiewijzers op (studiehandleidingen per vak).",
       "parameters": {
         "type": "object",
@@ -234,6 +247,7 @@
     },
     {
       "name": "get_activities",
+      "pack": "info",
       "description": "Haal buitenschoolse activiteiten op.",
       "parameters": {
         "type": "object",
@@ -243,6 +257,7 @@
     },
     {
       "name": "get_bronnen",
+      "pack": "info",
       "description": "Haal digitale leermaterialen en bronnen op (bijvoorbeeld lesmateriaal links, websites).",
       "parameters": {
         "type": "object",
@@ -252,6 +267,7 @@
     },
     {
       "name": "get_leermiddelen",
+      "pack": "info",
       "description": "Haal digitale leermiddelen op (lesmateriaal, digitale boeken).",
       "parameters": {
         "type": "object",
@@ -261,6 +277,7 @@
     },
     {
       "name": "get_profile_info",
+      "pack": "info",
       "description": "Haal uitgebreide profielinformatie op: naam, klas, adres, opleidingsgegevens, mentor.",
       "parameters": {
         "type": "object",
@@ -269,16 +286,8 @@
       }
     },
     {
-      "name": "get_current_time",
-      "description": "Huidige datum en tijd in Nederland (Europe/Amsterdam) met weeknummer, morgen, volgende schooldag en het standaard context-venster. Roep dit aan als je twijfelt over 'vandaag'.",
-      "parameters": {
-        "type": "object",
-        "properties": {},
-        "required": []
-      }
-    },
-    {
       "name": "get_today_summary",
+      "pack": "core",
       "description": "Krijg een compleet overzicht van vandaag: rooster, cijfers, opdrachten, berichten, alle data in één keer.",
       "parameters": {
         "type": "object",
@@ -288,6 +297,7 @@
     },
     {
       "name": "read_notes",
+      "pack": "notes",
       "description": "Lees het AI-geheugen (feiten over de gebruiker). Lees opnieuw na een schrijfactie om de nieuwe revisie te zien.",
       "parameters": {
         "type": "object",
@@ -297,6 +307,7 @@
     },
     {
       "name": "append_note",
+      "pack": "notes",
       "description": "Onthoud één feit: voegt een bullet toe onder een rubriek (wordt aangemaakt als hij ontbreekt). Goedkoopste en veiligste schrijfactie — gebruik dit als het kan.",
       "parameters": {
         "type": "object",
@@ -315,6 +326,7 @@
     },
     {
       "name": "edit_note",
+      "pack": "notes",
       "description": "Werk één feit bij: exacte vervanging van oude naar nieuwe tekst. Moet precies één keer voorkomen, anders een fout.",
       "parameters": {
         "type": "object",
@@ -333,6 +345,7 @@
     },
     {
       "name": "replace_notes",
+      "pack": "notes",
       "description": "Volledige herschrijving van het AI-geheugen (bijvoorbeeld om samen te vatten bij de limiet). Geef expected_revision mee uit read_notes.",
       "parameters": {
         "type": "object",
@@ -351,6 +364,7 @@
     },
     {
       "name": "list_files",
+      "pack": "homework",
       "description": "Som bijlagen op waar de gebruiker bij kan (opdrachten, berichten, lessen). Standaard het 3-weken-venster. Roep dit aan als de gebruiker hulp wil met een opdracht, toets of bericht met bijlagen, en lees daarna zelf met read_attachment_text — vraag niet eerst om toestemming.",
       "parameters": {
         "type": "object",
@@ -377,6 +391,7 @@
     },
     {
       "name": "read_attachment_text",
+      "pack": "homework",
       "description": "Lees de tekstinhoud van een bijlage (PDF, Word .docx, tekstbestand; op desktop ook PowerPoint .pptx), per pagina van maximaal 8000 tekens. Gebruik file_id uit list_files (of een URL). Grote bestanden lees je in pagina's via offset/next_offset.",
       "parameters": {
         "type": "object",
@@ -407,6 +422,7 @@
     },
     {
       "name": "calculate_grade_scenario",
+      "pack": "grades",
       "description": "Bereken cijfer-scenario's voor een vak: benodigd cijfer voor de volgende toets om een streefcijfer te halen, voorspeld gemiddelde na een hypothetisch cijfer, minimum cijfer om te slagen, en het effect op je totale gemiddelde. Geef de huidige cijfers mee (grades: lijst van {value, weight}) óf een schoolyear_id + subject zodat de tool ze zelf ophaalt. Gebruik dit voor 'wat heb ik nodig'-vragen over cijfers.",
       "parameters": {
         "type": "object",
@@ -500,6 +516,7 @@
     },
     {
       "name": "create_calendar_event",
+      "pack": "calendar",
       "description": "Maak een persoonlijke agenda-afspraak/herinnering aan (bijvoorbeeld een studiemoment of deadline-reminder). Deze actie wordt pas uitgevoerd nadat de gebruiker deze bevestigt.",
       "parameters": {
         "type": "object",
@@ -535,6 +552,7 @@
     },
     {
       "name": "download_file",
+      "pack": "homework",
       "description": "Download een bestand van een opgegeven URL (uit de Magister API). Geeft de bestandsgrootte en het MIME-type terug. Gebruik read_attachment_text als je de inhoud van een PDF/Word/tekstbestand wilt lezen.",
       "parameters": {
         "type": "object",
@@ -549,6 +567,7 @@
     },
     {
       "name": "get_ai_schedule",
+      "pack": "plan",
       "description": "Lees de huidige AI-planning (Friday's Plan) voor een datumbereik. Bevat alleen AI-items (huiswerk-blokken, study, slaap, vrije tijd), niet de echte Magister-lessen. Standaard is het 3-weken-venster; grote resultaten zijn gepagineerd.",
       "parameters": {
         "type": "object",
@@ -575,6 +594,7 @@
     },
     {
       "name": "create_ai_schedule_item",
+      "pack": "plan",
       "description": "Voeg een item toe aan de AI-planning (huiswerk, studieblok, pauze, eigen item). Alleen voor AI-planning, nooit voor de echte Magister-agenda.",
       "parameters": {
         "type": "object",
@@ -632,6 +652,7 @@
     },
     {
       "name": "update_ai_schedule_item",
+      "pack": "plan",
       "description": "Werk een bestaand AI-planning item bij (verplaatsen, urgentie/duratie wijzigen).",
       "parameters": {
         "type": "object",
@@ -682,6 +703,7 @@
     },
     {
       "name": "complete_ai_schedule_item",
+      "pack": "plan",
       "description": "Markeer een AI-planning item als voltooid.",
       "parameters": {
         "type": "object",
@@ -696,6 +718,7 @@
     },
     {
       "name": "dismiss_ai_schedule_item",
+      "pack": "plan",
       "description": "Negeer/wijs een AI-planning item af (uitsluiten van volgende herplanning). Anders dan verwijderen: dismissed items blijven bestaan maar worden uitgesloten van replans.",
       "parameters": {
         "type": "object",
@@ -710,6 +733,7 @@
     },
     {
       "name": "set_homework_duration",
+      "pack": "homework",
       "description": "Stel de geschatte duur in voor een huiswerkopdracht. Gebruik dit wanneer een opdracht geen estimated_minutes heeft — toont een UI voor duur+urgentie en onthoudt het voor volgende planningen. Nooit zelf een duur gissen als deze ontbreekt.",
       "parameters": {
         "type": "object",
@@ -738,6 +762,7 @@
     },
     {
       "name": "run_update_ai_schedule",
+      "pack": "plan",
       "description": "Trigger 'Update AI Schedule' — herplan deze week + volgende week op basis van echte lessen, open opdrachten en bestaande planning. Zelfde als de handmatige knop.",
       "parameters": {
         "type": "object",
@@ -747,6 +772,7 @@
     },
     {
       "name": "delete_ai_schedule_item",
+      "pack": "plan",
       "description": "Verwijder een AI-planning item definitief. Anders dan dismiss: het item is weg en telt nergens meer mee.",
       "parameters": {
         "type": "object",
@@ -761,6 +787,7 @@
     },
     {
       "name": "move_ai_schedule_item",
+      "pack": "plan",
       "description": "Verplaats een AI-planning item naar een nieuw starttijdstip (de duur blijft gelijk). Controleert overlap en stelt vrije plekken voor bij conflict.",
       "parameters": {
         "type": "object",
@@ -779,6 +806,7 @@
     },
     {
       "name": "get_plan_settings",
+      "pack": "plan",
       "description": "Lees de AI-planning instellingen (slaaptijden, blokkades, reistijd-buffer) zodat je ze kunt uitleggen en respecteren bij het plannen.",
       "parameters": {
         "type": "object",
@@ -788,6 +816,7 @@
     },
     {
       "name": "get_free_slots",
+      "pack": "plan",
       "description": "Zoek vrije plekken om huiswerk of studieblokken te plannen (lessen, slaap en blokkades al afgetrokken). Gebruik dit in plaats van te gissen waar ruimte is.",
       "parameters": {
         "type": "object",
@@ -810,6 +839,7 @@
     },
     {
       "name": "undo_last_ai_plan_change",
+      "pack": "plan",
       "description": "Maak de laatste AI-planwijziging ongedaan (aanmaken, wijzigen, verplaatsen, voltooien, afwijzen of verwijderen).",
       "parameters": {
         "type": "object",

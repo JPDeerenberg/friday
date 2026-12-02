@@ -113,6 +113,7 @@ test("latest fit spreads work across days", () => {
   const plan = generatePlan({
     windowStartDay: start,
     windowEndDay: end,
+    todayDay: start,
     lessons: [],
     lockedItems: [],
     assignments: [
@@ -167,6 +168,7 @@ test("generate_plan creates review when no estimate", () => {
   const plan = generatePlan({
     windowStartDay: Math.floor(D(2026, 9, 8) / 86_400_000),
     windowEndDay: Math.floor(D(2026, 9, 14) / 86_400_000),
+    todayDay: Math.floor(D(2026, 9, 8) / 86_400_000),
     lessons: [],
     lockedItems: [],
     assignments: [
@@ -197,6 +199,7 @@ test("generate_plan splits long assignment across days without overlap", () => {
   const plan = generatePlan({
     windowStartDay: Math.floor(D(2026, 9, 8) / 86_400_000),
     windowEndDay: Math.floor(D(2026, 9, 9) / 86_400_000),
+    todayDay: Math.floor(D(2026, 9, 8) / 86_400_000),
     lessons: [],
     lockedItems: [],
     assignments: [
@@ -526,6 +529,8 @@ test("plan item ids are deterministic per input", () => {
   const base = {
     windowStartDay: Math.floor(D(2026, 9, 8) / 86_400_000),
     windowEndDay: Math.floor(D(2026, 9, 9) / 86_400_000),
+    todayDay: Math.floor(D(2026, 9, 8) / 86_400_000),
+    nowIso: "2026-09-08T08:00:00",
     lessons: [] as PlanLesson[],
     lockedItems: [] as PlanItem[],
     assignments: [
