@@ -96,10 +96,16 @@ impl AiProvider for GeminiProvider {
             })
             .collect();
 
+        let profile = crate::ai::profile::pick_profile(
+            config.provider.as_key(),
+            &config.model,
+            &config.ai_mode,
+        );
         let mut request_body = serde_json::json!({
             "contents": contents,
             "generationConfig": {
-                "maxOutputTokens": 8192,
+                "maxOutputTokens": profile.max_tokens,
+                "temperature": profile.temperature,
             }
         });
 

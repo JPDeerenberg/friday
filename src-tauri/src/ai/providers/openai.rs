@@ -98,10 +98,13 @@ fn build_request_body(
         }
     }
 
+    let profile =
+        crate::ai::profile::pick_profile(config.provider.as_key(), &config.model, &config.ai_mode);
     let mut request_body = serde_json::json!({
         "model": config.model,
         "messages": chat_messages,
-        "max_tokens": 8192,
+        "max_tokens": profile.max_tokens,
+        "temperature": profile.temperature,
     });
 
     // Add tools if available
@@ -109,6 +112,9 @@ fn build_request_body(
         let tool_defs: Vec<Value> = tools.iter().map(|t| t.to_openai_tool()).collect();
         request_body["tools"] = serde_json::Value::Array(tool_defs);
         request_body["tool_choice"] = serde_json::Value::String("auto".to_string());
+        if let Some(parallel) = profile.parallel_tool_calls {
+            request_body["parallel_tool_calls"] = serde_json::Value::Bool(parallel);
+        }
     }
     if stream {
         request_body["stream"] = serde_json::Value::Bool(true);
@@ -458,6 +464,7 @@ mod tests {
             has_api_key: true,
             ai_notes_ai_can_edit: true,
             ai_notes_use_in_chats: true,
+            ai_mode: "auto".to_string(),
         }
     }
 

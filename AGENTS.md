@@ -160,7 +160,18 @@ Rules:
 
 Plugins (`.opencode/plugins/`, auto-loaded hooks, no prompt incantation needed): `env-protection.js` (blocks secret-file reads), `pnpm-guard.js` (blocks npm/yarn).
 
-## 10. Tooling — formatter & GitHub CLI
+## 10. AI architecture (profiles, packs, router, loop)
+
+- **Profiles** live in `shared/ai-spec/profiles.json`: `lite` (Groq/8B, 4k input target, 2k history, 1.5k result / 6k turn caps, 1024 max tokens), `standard` (10k target, 8k history, 4k/16k, 2048), `full` (today's 24k history, 6k/24k, 8192). `ai-profile.ts` ↔ `ai/profile.rs`; auto picks lite for Groq and `(1b|3b|7b|8b|mini|small|flash-lite|gemma)` models; the user can override in Settings → AI-modus.
+- **Tool packs**: every tool in `tools.json` carries a `pack` (`core`, `calendar`, `homework`, `tests`, `grades`, `messages`, `plan`, `notes`, `reminders`, `info`). `shared/ai-spec/router.json` holds the Dutch keyword rules; `ai-router.ts` ↔ `ai/router.rs` select packs deterministically (no LLM call), always keep `core`, and trim whole packs to the profile's tool cap. Update both sides and `router-cases.json` when adding a tool.
+- **Prompt** `prompt.nl.md` is CORE + optional `PACK_*` sections. `full` keeps the `{{TOOL_LIST}}` block; `packs`/`core` rely on tool schemas and send only the selected packs (`core` = plan + tests). `ai-spec.ts` ↔ `ai/spec.rs` render the same section order.
+- **Budgets**: `ai-budget.ts` ↔ `ai/budget.rs` take per-profile result/turn caps; `fitHistoryForRequest` uses the profile history budget; lite summarizes dropped turns deterministically (no extra LLM call).
+- **Loop checks** (`ai-loop.ts` ↔ `commands/ai.rs`): no-tool replies are verified before accepting "done" — promises or missing write actions trigger up to two nudges; false write claims are replaced with "Er is nog niets gewijzigd."; identical calls reuse the cached result; profiles set max rounds (12/12, lite 8). Argument repair (`ai-args.ts` ↔ `ai/args.rs`) runs before dispatch: scalar coercion, Dutch dates/times, fuzzy tool names (distance ≤ 2).
+- **Rate limits** (`ai-errors.ts` ↔ `ai/rate_limit.rs`): parse Groq/OpenAI 429 text (`TPM/TPD/RPM/RPD`, limit/used/requested, “try again in 35s / 1m3.5s”), wait up to 90 s with a Dutch status line, and stop with the daily-limit message for TPD/RPD or longer waits. Shared scrubbed fixtures: `rate-limit-cases.json`. Do not log or show raw provider text to users.
+- **Planner** (`web-planner.ts` ↔ `ai/schedule.rs`): test detection scans 35 days and reads lesson notes + homework text + assignment titles with confidence high/medium/low; placement balances across days under a 150/240-minute daily cap instead of earliest/latest-fit. Shared cases: `test-detection-cases.json`; settings accept `maxStudyMinutesPerDay` / `maxStudyMinutesFreeDay`.
+- When changing any of these, run `pnpm test` (parity, router, args, budget) and `cd src-tauri && cargo test --lib` (profile, router, args, test_detection, schedule).
+
+## 11. Tooling — formatter & GitHub CLI
 
 - **Formatter:** OpenCode auto-formats edited files (`"formatter": true` in global `opencode.jsonc`). Frontend = prettier 3 + `prettier-plugin-svelte` (devDeps, `.prettierrc`); Rust = `rustfmt`/`cargo fmt`. Existing files predate prettier — don't bulk-reformat; formatting applies to new edits. Check with `pnpm exec prettier --check .` and `cargo fmt --check`.
 - **`gh` CLI** (`~/.local/bin/gh`, no sudo install): authenticated agent access to issues, PRs, and Actions. Prefer `gh` over inventing URLs:

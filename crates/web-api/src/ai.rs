@@ -57,6 +57,25 @@ pub struct ChatRequest {
     /// back to a single-shot response wrapped in the same events.
     #[serde(default)]
     pub stream: bool,
+    /// Requested output cap; clamped to 256..=8192 (profile-controlled).
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    /// Sampling temperature; clamped to 0..=1.5. Default 0.3.
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    /// `false` forces sequential tool calls; omitted keeps provider default.
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
+}
+
+impl ChatRequest {
+    fn max_tokens(&self) -> u32 {
+        self.max_tokens.unwrap_or(8192).clamp(256, 8192)
+    }
+
+    fn temperature(&self) -> f64 {
+        self.temperature.unwrap_or(0.3).clamp(0.0, 1.5)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -542,14 +561,20 @@ pub async fn chat(http: &reqwest::Client, mut req: ChatRequest) -> Result<ChatRe
     // Authorization/header below — request bodies are never logged.
     let http_req = match &target {
         Target::OpenAI { url, key } => {
+            let max_tokens = req.max_tokens();
+            let temperature = req.temperature();
             let mut body = serde_json::json!({
                 "model": req.model,
                 "messages": openai_messages(&req.messages),
-                "max_tokens": 8192,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
             });
             if !openai_tools.is_empty() {
                 body["tools"] = serde_json::Value::Array(openai_tools);
                 body["tool_choice"] = serde_json::Value::String("auto".to_string());
+                if let Some(parallel) = req.parallel_tool_calls {
+                    body["parallel_tool_calls"] = serde_json::Value::Bool(parallel);
+                }
             }
             http
                 .post(url)
@@ -559,9 +584,12 @@ pub async fn chat(http: &reqwest::Client, mut req: ChatRequest) -> Result<ChatRe
         }
         Target::Anthropic { key } => {
             let (system, rest) = anthropic_messages(&req.messages);
+            let max_tokens = req.max_tokens();
+            let temperature = req.temperature();
             let mut body = serde_json::json!({
                 "model": req.model,
-                "max_tokens": 8192,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
                 "messages": rest,
             });
             if !system.is_empty() {
@@ -590,9 +618,14 @@ pub async fn chat(http: &reqwest::Client, mut req: ChatRequest) -> Result<ChatRe
         }
         Target::Gemini { url, key } => {
             let (system, contents) = gemini_contents(&req.messages);
+            let max_tokens = req.max_tokens();
+            let temperature = req.temperature();
             let mut body = serde_json::json!({
                 "contents": contents,
-                "generationConfig": { "maxOutputTokens": 8192 },
+                "generationConfig": {
+                    "maxOutputTokens": max_tokens,
+                    "temperature": temperature,
+                },
             });
             if !system.is_empty() {
                 body["systemInstruction"] = serde_json::json!({ "parts": [{"text": system.join("\n\n")}] });
@@ -951,15 +984,21 @@ pub async fn chat_stream(
             })
         })
         .collect();
+    let max_tokens = req.max_tokens();
+    let temperature = req.temperature();
     let mut body = serde_json::json!({
         "model": req.model,
         "messages": openai_messages(&req.messages),
-        "max_tokens": 8192,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
         "stream": true,
     });
     if !openai_tools.is_empty() {
         body["tools"] = serde_json::Value::Array(openai_tools);
         body["tool_choice"] = serde_json::Value::String("auto".to_string());
+        if let Some(parallel) = req.parallel_tool_calls {
+            body["parallel_tool_calls"] = serde_json::Value::Bool(parallel);
+        }
     }
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
     let mut resp = http

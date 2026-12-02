@@ -16,7 +16,7 @@ test("system prompt carries real date and no-hallucination rule", () => {
   const p = buildWebSystemPrompt(undefined, true);
   assert.ok(p.includes("NU:"), "NOW block");
   assert.ok(p.includes(today), "real date, not a placeholder");
-  assert.ok(p.includes("no hallucineren"), "grounding rule");
+  assert.ok(p.includes("Verzin niets"), "grounding rule");
 });
 
 test("tool-enabled prompt lists web tools, including schedule tools", () => {
@@ -29,7 +29,6 @@ test("tool-enabled prompt lists web tools, including schedule tools", () => {
     "calculate_grade_scenario",
     "send_message",
     "get_today_summary",
-    "get_current_time",
     "get_ai_schedule",
     "create_ai_schedule_item",
     "list_files",

@@ -31,6 +31,9 @@ export interface ScheduleSettings {
   blockedTimes: Array<{ day: string; start: string; end: string }>;
   afterSchoolBufferMin: number;
   planInSchoolGaps: boolean;
+  /** Daily study cap (T5.4); defaults 150 school day / 240 free day. */
+  maxStudyMinutesPerDay?: number;
+  maxStudyMinutesFreeDay?: number;
 }
 
 export interface AssignmentInput {
@@ -494,7 +497,8 @@ export function extractUpcomingTests(
   windowStartDay: number,
   windowEndDay: number,
 ): TestInput[] {
-  const horizon = windowEndDay + 7;
+  // Scan five weeks ahead; placement still uses the planning window.
+  const horizon = windowEndDay + 28;
   const out: TestInput[] = [];
   for (const ev of lessons) {
     const detection = detectTest({
@@ -502,6 +506,8 @@ export function extractUpcomingTests(
       InfoType: ev.info_type,
       Opmerking: ev.opmerking ?? null,
       Aantekening: ev.aantekening ?? null,
+      Inhoud: ev.inhoud ?? null,
+      Omschrijving: ev.omschrijving ?? null,
     });
     if (!detection.isTest) continue;
     if (ev.status === 4 || ev.status === 5) continue;
@@ -632,34 +638,49 @@ function infoTypeLabel(t: number): string {
   return "Toets";
 }
 
-/** Earliest slot that fits. Mutates freeSlots. */
-function takeSlot(
-  freeSlots: FreeSlot[],
-  minutes: number,
-): [number, number] | null {
-  const idx = freeSlots.findIndex((s) => s.end - s.start >= minutes * MIN);
-  if (idx < 0) return null;
-  return consumeFront(freeSlots, idx, minutes);
+function dayCapMinutes(day: number, settings: ScheduleSettings): number {
+  const weekday = new Date(day * DAY_MS).getUTCDay();
+  const free = weekday === 0 || weekday === 6;
+  return free
+    ? (settings.maxStudyMinutesFreeDay ?? 240)
+    : (settings.maxStudyMinutesPerDay ?? 150);
 }
 
-/** Latest-fit placement ending no later than latestEnd. Mutates freeSlots. */
-function takeLatestSlot(
+/**
+ * T5.4 balancer: among eligible days, take the least-loaded day, tie-break
+ * closest to the ideal day. Never exceeds the daily cap.
+ */
+function balancedSlot(
   freeSlots: FreeSlot[],
   minutes: number,
-  latestEnd: number,
-  onlyBeforeDay: number | null,
+  earliestDay: number,
+  latestDay: number,
+  idealDay: number,
+  loads: Map<number, number>,
+  settings: ScheduleSettings,
 ): [number, number] | null {
-  let best: number | null = null;
+  let bestIdx = -1;
+  let bestScore = Number.POSITIVE_INFINITY;
   for (let idx = 0; idx < freeSlots.length; idx++) {
-    const s = freeSlots[idx];
-    if (s.end - s.start < minutes * MIN) continue;
-    if (onlyBeforeDay != null && dayKey(s.start) >= onlyBeforeDay) continue;
-    const endLimit = Math.min(s.end, latestEnd);
-    if (endLimit - s.start < minutes * MIN) continue;
-    if (best == null || s.start > freeSlots[best].start) best = idx;
+    const slot = freeSlots[idx];
+    if (slot.end - slot.start < minutes * MIN) continue;
+    const d = dayKey(slot.start);
+    if (d < earliestDay || d > latestDay) continue;
+    const used = loads.get(d) ?? 0;
+    if (used + minutes > dayCapMinutes(d, settings)) continue;
+    const score = used + Math.abs(d - idealDay) * 10;
+    if (score < bestScore) {
+      bestScore = score;
+      bestIdx = idx;
+    }
   }
-  if (best == null) return null;
-  return consumeFront(freeSlots, best, minutes);
+  if (bestIdx < 0) return null;
+  const placed = consumeFront(freeSlots, bestIdx, minutes);
+  if (placed) {
+    const d = dayKey(placed[0]);
+    loads.set(d, (loads.get(d) ?? 0) + minutes);
+  }
+  return placed;
 }
 
 function consumeFront(
@@ -727,6 +748,7 @@ export function generatePlan(input: GeneratePlanInput): PlanItem[] {
   const todayDay = input.todayDay ?? dayKey(wallNow());
   const nowIso = input.nowIso ?? localNowIso();
   const result: PlanItem[] = [];
+  const loads = new Map<number, number>();
 
   const freeSlots = computeFreeSlots(
     windowStartDay,
@@ -784,7 +806,15 @@ export function generatePlan(input: GeneratePlanInput): PlanItem[] {
 
     if (est == null) {
       const reviewMinutes = 15;
-      const placed = takeSlot(freeSlots, reviewMinutes);
+      const placed = balancedSlot(
+        freeSlots,
+        reviewMinutes,
+        todayDay,
+        Math.min(dayKey(deadline), windowEndDay),
+        todayDay + 1,
+        loads,
+        settings,
+      );
       if (placed) {
         const [start, end] = placed;
         if (!overlapsPlanned(result, start, end)) {
@@ -820,20 +850,28 @@ export function generatePlan(input: GeneratePlanInput): PlanItem[] {
     const chunkSize = est > 60 ? 60 : est;
     const placements: Array<[number, number, number]> = [];
     let remaining = est;
-    let latest = deadline;
-    let prevDay: number | null = null;
     while (remaining > 0) {
       const thisChunk = Math.min(remaining, chunkSize);
-      const placed =
-        (prevDay != null
-          ? takeLatestSlot(freeSlots, thisChunk, latest, prevDay)
-          : null) ?? takeLatestSlot(freeSlots, thisChunk, latest, null);
+      const deadlineDay = dayKey(deadline);
+      const idealDay = Math.max(todayDay, deadlineDay - 1);
+      const placed = balancedSlot(
+        freeSlots,
+        thisChunk,
+        todayDay,
+        Math.min(deadlineDay, windowEndDay),
+        idealDay,
+        loads,
+        settings,
+      );
       if (!placed) break;
       const [start, end] = placed;
+      if (end > deadline) {
+        freeSlots.push({ start, end });
+        freeSlots.sort((a, b) => a.start - b.start);
+        break;
+      }
       placements.push([start, end, thisChunk]);
       remaining -= thisChunk;
-      latest = start;
-      prevDay = dayKey(start);
     }
     if (placements.length === 0) continue;
     placements.sort((a, b) => a[0] - b[0]);
@@ -880,17 +918,17 @@ export function generatePlan(input: GeneratePlanInput): PlanItem[] {
     const placed: Array<[number, number, number]> = [];
     for (let sIdx = 0; sIdx < sessions; sIdx++) {
       const minutes = 45;
-      const latestEnd = test.start - sIdx * DAY_MS;
-      let slot: [number, number] | null = null;
-      if (sIdx === 0) {
-        slot = takeLatestSlot(freeSlots, minutes, latestEnd, null);
-      } else {
-        const prevDay = placed.length > 0 ? dayKey(placed[0][0]) : null;
-        slot =
-          (prevDay != null
-            ? takeLatestSlot(freeSlots, minutes, latestEnd, prevDay)
-            : null) ?? takeLatestSlot(freeSlots, minutes, latestEnd, null);
-      }
+      const testDay = dayKey(test.start);
+      const ideal = Math.max(todayDay, testDay - (sIdx + 1) * 2);
+      const slot = balancedSlot(
+        freeSlots,
+        minutes,
+        todayDay,
+        testDay - 1,
+        ideal,
+        loads,
+        settings,
+      );
       if (!slot) break;
       const [start, end] = slot;
       if (end > test.start || overlapsPlanned(result, start, end)) {
@@ -952,7 +990,16 @@ export function generatePlan(input: GeneratePlanInput): PlanItem[] {
     const vak = hw.vak ?? "Algemeen";
     const est =
       (hw.vak ? subjectAverageMinutes(existingItems, hw.vak) : null) ?? 30;
-    const placed = takeSlot(freeSlots, est);
+    const lessonDay = dayKey(hw.les_start);
+    const placed = balancedSlot(
+      freeSlots,
+      est,
+      Math.max(todayDay, lessonDay),
+      Math.min(windowEndDay, lessonDay + 6),
+      lessonDay + 1,
+      loads,
+      settings,
+    );
     if (!placed) continue;
     const [start, end] = placed;
     if (overlapsPlanned(result, start, end)) {
