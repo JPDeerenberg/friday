@@ -21,6 +21,9 @@ pub struct ScheduleSettings {
     /// lesson end) is treated as busy, so homework is only planned at home.
     /// When true, gaps between lessons (tussenuren) are fair game too.
     pub plan_in_school_gaps: bool,
+    /// Daily study caps (T5.4): 150 min school days, 240 free days.
+    pub max_study_minutes_per_day: u32,
+    pub max_study_minutes_free_day: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +41,8 @@ impl Default for ScheduleSettings {
             blocked_times: vec![],
             after_school_buffer_min: 60,
             plan_in_school_gaps: false,
+            max_study_minutes_per_day: 150,
+            max_study_minutes_free_day: 240,
         }
     }
 }
@@ -549,14 +554,18 @@ pub fn extract_upcoming_tests(
     window_start: NaiveDate,
     window_end: NaiveDate,
 ) -> Vec<TestInput> {
-    let horizon = window_end + Duration::days(7);
+    // Scan five weeks ahead; placement still uses the planning window.
+    let horizon = window_end + Duration::days(28);
     let mut out = Vec::new();
     for ev in lessons {
-        let detection = crate::ai::test_detection::detect_test(
+        let detection = crate::ai::test_detection::detect_test_ext(
             ev.event_type.into(),
             ev.info_type.into(),
             ev.opmerking.as_deref(),
             ev.aantekening.as_deref(),
+            ev.inhoud.as_deref(),
+            ev.omschrijving.as_deref(),
+            None,
         );
         if !detection.is_test {
             continue;
@@ -608,11 +617,14 @@ pub fn extract_open_homework(lessons: &[CalendarEvent]) -> Vec<HomeworkInput> {
             continue;
         }
         // A lesson that is really a test moment never yields a homework block.
-        let detection = crate::ai::test_detection::detect_test(
+        let detection = crate::ai::test_detection::detect_test_ext(
             ev.event_type.into(),
             ev.info_type.into(),
             ev.opmerking.as_deref(),
             ev.aantekening.as_deref(),
+            ev.inhoud.as_deref(),
+            ev.omschrijving.as_deref(),
+            None,
         );
         if detection.is_test {
             continue;
@@ -703,6 +715,51 @@ fn take_latest_slot(
     consume_front(free_slots, best?, minutes)
 }
 
+fn day_cap_minutes(day: NaiveDate, settings: &ScheduleSettings) -> u32 {
+    let weekend = matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun);
+    if weekend {
+        settings.max_study_minutes_free_day
+    } else {
+        settings.max_study_minutes_per_day
+    }
+}
+
+/// T5.4 balancer: least-loaded eligible day, tie-break closest to the ideal
+/// day, never above the daily cap.
+fn balanced_slot(
+    free_slots: &mut Vec<FreeSlot>,
+    minutes: i64,
+    earliest_day: NaiveDate,
+    latest_day: NaiveDate,
+    ideal_day: NaiveDate,
+    loads: &mut std::collections::HashMap<NaiveDate, u32>,
+    settings: &ScheduleSettings,
+) -> Option<(NaiveDateTime, NaiveDateTime)> {
+    let mut best: Option<(usize, u32)> = None;
+    for (idx, slot) in free_slots.iter().enumerate() {
+        if (slot.end - slot.start).num_minutes() < minutes {
+            continue;
+        }
+        let day = slot.start.date();
+        if day < earliest_day || day > latest_day {
+            continue;
+        }
+        let used = *loads.get(&day).unwrap_or(&0);
+        if used + minutes as u32 > day_cap_minutes(day, settings) {
+            continue;
+        }
+        let dist = (day - ideal_day).num_days().unsigned_abs() as u32;
+        let score = used + dist * 10;
+        if best.map(|(_, b)| score < b).unwrap_or(true) {
+            best = Some((idx, score));
+        }
+    }
+    let (idx, _) = best?;
+    let placed = consume_front(free_slots, idx, minutes)?;
+    *loads.entry(placed.0.date()).or_insert(0) += minutes as u32;
+    Some(placed)
+}
+
 /// Shared consume-from-front helper for both placement strategies.
 fn consume_front(
     free_slots: &mut Vec<FreeSlot>,
@@ -758,7 +815,10 @@ pub fn generate_plan(
     duration_map: &std::collections::HashMap<i64, (u32, DurationSource)>,
 ) -> Vec<AiScheduleItem> {
     let today = today_ams();
+    // Production windows start today; fixtures may use an earlier window.
+    let earliest = std::cmp::min(today, window_start);
     let mut result: Vec<AiScheduleItem> = Vec::new();
+    let mut loads: std::collections::HashMap<NaiveDate, u32> = std::collections::HashMap::new();
 
     // Compute free slots after fixed busy (lessons + locked AI + blocked times).
     // Guardrail: every generated item consumes its slot, so two generated
@@ -818,7 +878,16 @@ pub fn generate_plan(
             // No estimate: create HomeworkReview triage block (10-15 min).
             // This is where the duration gets decided before any AssignmentWork.
             let review_minutes = 15u32;
-            if let Some((start, end)) = take_slot(&mut free_slots, review_minutes as i64) {
+            let review_latest = deadline.date().min(window_end);
+            if let Some((start, end)) = balanced_slot(
+                &mut free_slots,
+                review_minutes as i64,
+                earliest,
+                review_latest,
+                today + Duration::days(1),
+                &mut loads,
+                settings,
+            ) {
                 if overlaps_planned(&result, start, end) {
                     // Slot was consumed but collides (shouldn't happen) — give it back.
                     free_slots.push(FreeSlot { start, end });
@@ -860,17 +929,22 @@ pub fn generate_plan(
         let chunk_size = if est > 60 { 60 } else { est };
         let mut placements: Vec<(NaiveDateTime, NaiveDateTime, u32)> = Vec::new();
         let mut remaining = est;
-        let mut latest = deadline;
-        let mut prev_day: Option<NaiveDate> = None;
+        let deadline_day = deadline.date();
+        let ideal_day = std::cmp::max(today, deadline_day - Duration::days(1));
         while remaining > 0 {
             let this_chunk = remaining.min(chunk_size);
-            // Prefer a strictly earlier day (spread); fall back to any slot
-            // before `latest` (e.g. when only one evening has room).
-            let placed = prev_day
-                .and_then(|d| take_latest_slot(&mut free_slots, this_chunk as i64, latest, Some(d)))
-                .or_else(|| take_latest_slot(&mut free_slots, this_chunk as i64, latest, None));
+            let placed = balanced_slot(
+                &mut free_slots,
+                this_chunk as i64,
+                earliest,
+                deadline_day.min(window_end),
+                ideal_day,
+                &mut loads,
+                settings,
+            );
             let Some((start, end)) = placed else { break };
-            if overlaps_planned(&result, start, end)
+            if end > deadline
+                || overlaps_planned(&result, start, end)
                 || placements
                     .iter()
                     .any(|(s, e, _)| items_overlap(*s, *e, start, end))
@@ -880,8 +954,6 @@ pub fn generate_plan(
                 break;
             }
             placements.push((start, end, this_chunk));
-            latest = start;
-            prev_day = Some(start.date());
             remaining = remaining.saturating_sub(this_chunk);
             if placements.len() > 10 {
                 break;
@@ -972,17 +1044,17 @@ pub fn generate_plan(
             let minutes = 45u32;
             // Session s_idx must end before the test, each earlier session at
             // least a day before the previous one so prep spreads out.
-            let latest_end = test.start - Duration::days(s_idx as i64);
-            let slot = if s_idx == 0 {
-                take_latest_slot(&mut free_slots, minutes as i64, latest_end, None)
-            } else {
-                let prev_day = placed.first().map(|(s, _, _)| s.date());
-                prev_day
-                    .and_then(|d| {
-                        take_latest_slot(&mut free_slots, minutes as i64, latest_end, Some(d))
-                    })
-                    .or_else(|| take_latest_slot(&mut free_slots, minutes as i64, latest_end, None))
-            };
+            let test_day = test.start.date();
+            let ideal = std::cmp::max(today, test_day - Duration::days((s_idx + 1) as i64 * 2));
+            let slot = balanced_slot(
+                &mut free_slots,
+                minutes as i64,
+                earliest,
+                test_day - Duration::days(1),
+                ideal,
+                &mut loads,
+                settings,
+            );
             let Some((start, end)) = slot else { break };
             if end > test.start || overlaps_planned(&result, start, end) {
                 free_slots.push(FreeSlot { start, end });
@@ -1079,7 +1151,16 @@ pub fn generate_plan(
             .and_then(|s| subject_average_minutes(existing_items, s))
             .unwrap_or(30);
         let urgency = 3u8;
-        let Some((start, end)) = take_slot(&mut free_slots, est as i64) else {
+        let lesson_day = hw.les_start.date();
+        let Some((start, end)) = balanced_slot(
+            &mut free_slots,
+            est as i64,
+            std::cmp::max(earliest, lesson_day),
+            (lesson_day + Duration::days(6)).min(window_end),
+            lesson_day + Duration::days(1),
+            &mut loads,
+            settings,
+        ) else {
             continue;
         };
         if overlaps_planned(&result, start, end) {

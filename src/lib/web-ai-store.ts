@@ -9,6 +9,7 @@
 
 import { openDB, type IDBPDatabase } from "idb";
 import type { AiConfig, AiProviderType } from "./ai.ts";
+import type { AiMode } from "./ai-profile.ts";
 
 const DB_NAME = "friday-ai";
 const STORE_NAME = "config";
@@ -22,6 +23,7 @@ export interface WebAiStoredConfig {
   useDataAccess: boolean;
   notesAiCanEdit: boolean;
   notesUseInChats: boolean;
+  aiMode: AiMode;
   apiKey: string;
 }
 
@@ -47,6 +49,7 @@ export const DEFAULT_WEB_AI: WebAiStoredConfig = {
   useDataAccess: true,
   notesAiCanEdit: true,
   notesUseInChats: true,
+  aiMode: "auto",
   apiKey: "",
 };
 
@@ -103,6 +106,7 @@ export function toPublicConfig(stored: WebAiStoredConfig): AiConfig {
     enabled: stored.enabled,
     provider: stored.provider,
     use_data_access: stored.useDataAccess,
+    ai_mode: stored.aiMode ?? "auto",
     has_api_key: stored.apiKey.trim().length > 0,
     ai_notes_ai_can_edit: stored.notesAiCanEdit ?? true,
     ai_notes_use_in_chats: stored.notesUseInChats ?? true,

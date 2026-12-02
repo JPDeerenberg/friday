@@ -842,6 +842,8 @@ pub async fn update_ai_schedule(
         after_school_buffer_min: after_school_buffer_min
             .unwrap_or(defaults.after_school_buffer_min),
         plan_in_school_gaps: plan_in_school_gaps.unwrap_or(defaults.plan_in_school_gaps),
+        max_study_minutes_per_day: defaults.max_study_minutes_per_day,
+        max_study_minutes_free_day: defaults.max_study_minutes_free_day,
     };
     let client_clone = (*client).clone();
     perform_update_inner(&state, client_clone, person_id, settings).await

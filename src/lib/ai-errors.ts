@@ -39,8 +39,73 @@ const RETRYABLE_STATUS = new Set([408, 429, 502, 503, 504]);
 /** Never retried (except context_too_long, which gets one trim + retry). */
 const FATAL_STATUS = new Set([400, 401, 403, 404]);
 
-/** Max provider attempts per chat call: 1 try + 2 retries. */
-export const MAX_CHAT_ATTEMPTS = 3;
+/** Max provider attempts per chat call: 1 try + 3 token-limit waits. */
+export const MAX_CHAT_ATTEMPTS = 4;
+
+/** Longest automatic wait; longer/day limits stop with a clear message. */
+export const MAX_RATE_LIMIT_WAIT_MS = 90_000;
+export const RATE_LIMIT_DAILY_MESSAGE =
+  "Je dagelijkse limiet bij deze provider is bereikt. Probeer het later opnieuw of kies een ander model in de AI-instellingen.";
+
+export type RateLimitKind = "tpm" | "tpd" | "rpm" | "rpd" | "unknown";
+
+export interface RateLimitInfo {
+  kind: RateLimitKind;
+  limit?: number;
+  used?: number;
+  requested?: number;
+  waitMs?: number;
+}
+
+/** Parse "try again in 34.98s / 1m3.5s / 850ms / 2m / 6h12m". */
+export function parseWaitMs(text: string): number | undefined {
+  const m = /try again in\s+([0-9hms.\s]+)/i.exec(text);
+  if (!m) return undefined;
+  let total = 0;
+  let found = false;
+  for (const part of m[1].matchAll(/(\d+(?:\.\d+)?)(ms|h|m|s)/gi)) {
+    const n = Number(part[1]);
+    const unit = part[2].toLowerCase();
+    if (!Number.isFinite(n)) continue;
+    found = true;
+    total +=
+      unit === "ms"
+        ? n
+        : unit === "s"
+          ? n * 1000
+          : unit === "m"
+            ? n * 60_000
+            : n * 3_600_000;
+  }
+  return found ? Math.round(total) : undefined;
+}
+
+/** Extract provider limit metadata from Groq/OpenAI-style 429 text. */
+export function parseRateLimit(text: string): RateLimitInfo | null {
+  if (
+    !/rate limit|tokens per (minute|day)|requests per (minute|day)|429/i.test(
+      text,
+    )
+  ) {
+    return null;
+  }
+  let kind: RateLimitKind = "unknown";
+  if (/tokens per minute|\(TPM\)/i.test(text)) kind = "tpm";
+  else if (/tokens per day|\(TPD\)/i.test(text)) kind = "tpd";
+  else if (/requests per minute|\(RPM\)/i.test(text)) kind = "rpm";
+  else if (/requests per day|\(RPD\)/i.test(text)) kind = "rpd";
+  const num = (re: RegExp): number | undefined => {
+    const m = re.exec(text);
+    return m ? Number(m[1]) : undefined;
+  };
+  return {
+    kind,
+    limit: num(/limit[:\s]+(\d+)/i),
+    used: num(/used[:\s]+(\d+)/i),
+    requested: num(/requested[:\s]+(\d+)/i),
+    waitMs: parseWaitMs(text),
+  };
+}
 
 function statusOf(err: unknown): number | null {
   if (typeof err === "object" && err !== null) {
@@ -240,7 +305,7 @@ export function retryDelayMs(attempt: number, retryAfterMs?: number): number {
     retryAfterMs !== undefined &&
     Number.isFinite(retryAfterMs)
   ) {
-    return Math.min(15000, Math.max(delay, retryAfterMs));
+    return Math.min(MAX_RATE_LIMIT_WAIT_MS, Math.max(delay, retryAfterMs));
   }
   return delay;
 }
@@ -302,7 +367,16 @@ export async function withRetry<T>(
         attempt >= MAX_CHAT_ATTEMPTS - 1
       )
         throw err;
-      const delay = retryDelayMs(attempt, retryAfterOf(err));
+      const rate = parseRateLimit(errorText(err));
+      if (
+        rate &&
+        ((rate.waitMs ?? 0) > MAX_RATE_LIMIT_WAIT_MS ||
+          rate.kind === "tpd" ||
+          rate.kind === "rpd")
+      ) {
+        throw new Error(RATE_LIMIT_DAILY_MESSAGE);
+      }
+      const delay = retryDelayMs(attempt, retryAfterOf(err) ?? rate?.waitMs);
       opts?.onRetry?.(attempt, delay, err);
       if (opts?.sleep) await opts.sleep(delay);
       else await sleepMs(delay, opts?.signal);

@@ -1,0 +1,114 @@
+{
+  "version": 1,
+  "screenPacks": {
+    "ai-schedule": ["plan", "tests", "homework"],
+    "grades": ["grades"]
+  },
+  "rules": [
+    {
+      "pack": "grades",
+      "patterns": [
+        "\\bcijfer",
+        "\\bgemiddelde",
+        "\\bpunten",
+        "\\bslagen",
+        "\\bvoldoende",
+        "\\bonvoldoende",
+        "\\brapport",
+        "\\bse\\b"
+      ]
+    },
+    {
+      "pack": "calendar",
+      "patterns": [
+        "\\brooster",
+        "\\bles\\b",
+        "\\blessen",
+        "\\buitval",
+        "\\blokaal",
+        "\\bagenda",
+        "\\bvandaag",
+        "\\bmorgen",
+        "\\bdeze week"
+      ]
+    },
+    {
+      "pack": "homework",
+      "patterns": [
+        "\\bhuiswerk",
+        "\\bopdracht",
+        "\\binleveren",
+        "\\bdeadline",
+        "\\bbijlage",
+        "\\bbestand"
+      ]
+    },
+    {
+      "pack": "tests",
+      "patterns": [
+        "\\btoets",
+        "\\bproefwerk",
+        "\\boverhoring",
+        "\\btentamen",
+        "\\brepetitie",
+        "\\bexamen",
+        "\\bso\\b",
+        "\\bpw\\b",
+        "\\bleren voor"
+      ]
+    },
+    {
+      "pack": "messages",
+      "patterns": [
+        "\\bbericht",
+        "\\bmail",
+        "\\bstuur",
+        "\\bmentor",
+        "\\bdocent"
+      ]
+    },
+    {
+      "pack": "plan",
+      "patterns": [
+        "\\bplan",
+        "\\bplanning",
+        "\\binplannen",
+        "\\bstudieblok",
+        "\\bverplaats",
+        "\\bherplan",
+        "\\bvrije tijd",
+        "\\bververs"
+      ]
+    },
+    {
+      "pack": "notes",
+      "patterns": ["\\bonthoud", "\\bnotitie", "\\bnoteer"]
+    },
+    {
+      "pack": "reminders",
+      "patterns": [
+        "\\bherinner",
+        "\\bherinnering",
+        "\\blaat me weten",
+        "\\bvertel me (om|over)",
+        "\\bmeld me",
+        "\\bom \\d{1,2}[:.]\\d{2}"
+      ]
+    },
+    {
+      "pack": "info",
+      "patterns": [
+        "\\babsentie",
+        "\\bverzuim",
+        "\\bstudiewijzer",
+        "\\bactiviteit",
+        "\\bbronnen",
+        "\\bleermiddel",
+        "\\bprofiel"
+      ]
+    }
+  ],
+  "defaultPacks": ["core", "calendar", "homework", "plan"],
+  "maxPacks": 5,
+  "stickyTurns": 2
+}
