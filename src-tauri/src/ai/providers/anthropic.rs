@@ -90,9 +90,15 @@ impl AiProvider for AnthropicProvider {
             })
             .collect();
 
+        let profile = crate::ai::profile::pick_profile(
+            config.provider.as_key(),
+            &config.model,
+            &config.ai_mode,
+        );
         let mut request_body = serde_json::json!({
             "model": config.model,
-            "max_tokens": 8192,
+            "max_tokens": profile.max_tokens,
+            "temperature": profile.temperature,
             "messages": non_system_messages,
         });
 

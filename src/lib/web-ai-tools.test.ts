@@ -190,7 +190,6 @@ test("web tool set includes schedule tools (Phase 7 parity), keeps writes", () =
     "get_bronnen",
     "get_leermiddelen",
     "get_profile_info",
-    "get_current_time",
     "get_today_summary",
     "read_notes",
     "append_note",
@@ -203,7 +202,7 @@ test("web tool set includes schedule tools (Phase 7 parity), keeps writes", () =
   ]) {
     assert.ok(names.includes(needed), `missing tool: ${needed}`);
   }
-  assert.strictEqual(names.length, 40);
+  assert.strictEqual(names.length, 39);
 });
 
 // ─── Executors (fake Tier-A) ───────────────────────────────────────────────

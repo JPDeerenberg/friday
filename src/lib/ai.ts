@@ -24,7 +24,15 @@ import {
   renderPrompt,
   renderToolList,
 } from "./ai-spec.ts";
-import { TurnBudget } from "./ai-budget.ts";
+import { TurnBudget, estimateTokens } from "./ai-budget.ts";
+import { routePacks } from "./ai-router.ts";
+import { repairToolArgs, resolveToolName, toolRepairHint } from "./ai-args.ts";
+import {
+  downgrade,
+  pickProfile,
+  type AiMode,
+  type AiProfile,
+} from "./ai-profile.ts";
 import {
   runToolLoop,
   type LoopActivity,
@@ -60,6 +68,8 @@ export interface AiConfig {
   enabled: boolean;
   provider: AiProviderType;
   use_data_access: boolean;
+  /** User override for the model profile; "auto" follows provider/model. */
+  ai_mode: AiMode;
   /** True when an API key is stored (the key itself is never sent to the frontend). */
   has_api_key: boolean;
   /** Whether the AI may edit AI-Geheugen notes (default on, switch in Settings). */
@@ -106,6 +116,8 @@ export interface PendingActionInfo {
 export interface AiChatHooks {
   onTextDelta?: (delta: string) => void;
   onActivity?: (activity: LoopActivity) => void;
+  /** User-facing one-liner from the loop (e.g. auto-downgrade notice). */
+  onNotice?: (text: string) => void;
 }
 
 /** Result of a tools-enabled AI chat. */
@@ -127,6 +139,7 @@ export const DEFAULT_AI_CONFIG: AiConfig = {
   enabled: false,
   provider: "openai",
   use_data_access: true,
+  ai_mode: "auto",
   has_api_key: false,
   ai_notes_ai_can_edit: true,
   ai_notes_use_in_chats: true,
@@ -222,6 +235,7 @@ export async function setAiConfig(
   useDataAccess?: boolean,
   notesAiCanEdit?: boolean,
   notesUseInChats?: boolean,
+  aiMode?: AiMode,
 ): Promise<void> {
   if (isWeb()) {
     // Empty key keeps the stored one (Settings shows an empty field even
@@ -235,6 +249,7 @@ export async function setAiConfig(
       useDataAccess: useDataAccess ?? true,
       notesAiCanEdit: notesAiCanEdit ?? true,
       notesUseInChats: notesUseInChats ?? true,
+      aiMode: aiMode ?? "auto",
     });
     return;
   }
@@ -247,6 +262,7 @@ export async function setAiConfig(
     useDataAccess: useDataAccess ?? true,
     aiNotesAiCanEdit: notesAiCanEdit ?? true,
     aiNotesUseInChats: notesUseInChats ?? true,
+    aiMode: aiMode ?? "auto",
   });
 }
 
@@ -359,11 +375,13 @@ export async function aiChat(
 ): Promise<string> {
   if (isWeb()) {
     const cfg = await requireWebAi();
+    const profile = pickProfile(cfg.provider, cfg.model, cfg.aiMode);
     const { prompt: notes } = await notesPromptFor(
       cfg.notesUseInChats,
       cfg.notesAiCanEdit,
     );
     const diagStart = Date.now();
+    const systemPrompt = buildWebSystemPrompt(pageContext, false, notes);
     try {
       const out = await webBackend().aiProxyStreamChat(
         {
@@ -371,13 +389,10 @@ export async function aiChat(
           baseUrl: cfg.baseUrl,
           model: cfg.model,
           apiKey: cfg.apiKey,
-          messages: [
-            {
-              role: "system",
-              content: buildWebSystemPrompt(pageContext, false, notes),
-            },
-            ...messages,
-          ],
+          maxTokens: profile.maxTokens,
+          temperature: profile.temperature,
+          parallelToolCalls: profile.parallelToolCalls,
+          messages: [{ role: "system", content: systemPrompt }, ...messages],
           tools: [],
         },
         {
@@ -391,6 +406,14 @@ export async function aiChat(
         op: "chat",
         status: "ok",
         durationMs: Date.now() - diagStart,
+        profile: profile.name,
+        estTokensSystem: estimateTokens(systemPrompt),
+        estTokensTools: 0,
+        estTokensHistory: estimateTokens(
+          messages.map((m) => m.content).join("\n"),
+        ),
+        nTools: 0,
+        packs: [],
       });
       return out.content;
     } catch (e) {
@@ -405,6 +428,13 @@ export async function aiChat(
         // 4xx shape logging: roles + counts only, never content/keys.
         messageShape: ["system", ...messages.map((m) => shapeOfMessage(m))],
         providerType: providerTypeOf(e),
+        profile: profile.name,
+        estTokensSystem: estimateTokens(systemPrompt),
+        estTokensHistory: estimateTokens(
+          messages.map((m) => m.content).join("\n"),
+        ),
+        nTools: 0,
+        packs: [],
       });
       throw e;
     }
@@ -669,6 +699,8 @@ export function buildWebSystemPrompt(
   toolsEnabled: boolean,
   notes?: NotesPrompt | null,
   toolDefs?: Array<{ name: string; description: string }>,
+  profile?: AiProfile,
+  packs?: string[],
 ): string {
   // NOW block is rebuilt on every call so "vandaag" is never stale.
   const sections = getPromptSections();
@@ -687,6 +719,8 @@ export function buildWebSystemPrompt(
       : null,
     context: pageContext || null,
     toolList: list,
+    promptMode: profile?.prompt,
+    packs,
   });
 }
 
@@ -704,6 +738,7 @@ async function webChatWithToolsLoop(
   hooks?: AiChatHooks,
 ): Promise<AiChatWithToolsResult> {
   const cfg = await requireWebAi();
+  let profile = pickProfile(cfg.provider, cfg.model, cfg.aiMode);
   const tokens = await loadWebSession();
   if (!tokens) throw new Error("Niet ingelogd.");
   const be = webBackend();
@@ -714,50 +749,116 @@ async function webChatWithToolsLoop(
     apiKey: cfg.apiKey,
   };
   const notes = await notesPromptFor(cfg.notesUseInChats, cfg.notesAiCanEdit);
-  const tools = WEB_TOOL_DEFS.filter(
-    (t) => notes.enabled || !NOTES_TOOLS.includes(t.name),
-  )
+  const lastUser =
+    [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+  const packs = routePacks(lastUser, pageContext, [], profile.maxTools);
+  const packSet = new Set<string>(packs);
+  const tools = WEB_TOOL_DEFS.filter((t) => packSet.has(t.pack))
+    .filter((t) => notes.enabled || !NOTES_TOOLS.includes(t.name))
     .filter((t) => notes.writable || !NOTES_WRITE_TOOLS.includes(t.name))
     .map((t) => ({
       name: t.name,
+      pack: t.pack,
       description: t.description as string,
       parameters: t.parameters,
     }));
   // Phase 3 budget: all successful tool payloads of this turn counted together.
-  const budget = new TurnBudget();
+  const budget = new TurnBudget(
+    profile.turnMaxChars,
+    profile.toolResultMaxChars,
+  );
   // Bulk cap + undo chip (plan item 5).
   let planWrites = 0;
   let planChanged = false;
   // Diagnostics (item 12): per-turn metadata only.
   const diagStart = Date.now();
   const diagTools: string[] = [];
+  const systemPrompt = buildWebSystemPrompt(
+    pageContext,
+    true,
+    notes.prompt,
+    tools.map((t) => ({
+      name: t.name,
+      description: t.description as string,
+    })),
+    profile,
+    packs,
+  );
+  const diagPacks = packs;
+  const needsAction =
+    packs.some((p) =>
+      ["plan", "reminders", "messages", "notes", "calendar"].includes(p),
+    ) &&
+    /\b(voeg|maak|zet|plan|verplaats|verwijder|stuur|herinner|noteer|schrijf|pas)\b/i.test(
+      lastUser,
+    );
+  const diagMeta = {
+    profile: profile.name,
+    estTokensSystem: estimateTokens(systemPrompt),
+    estTokensTools: estimateTokens(JSON.stringify(tools)),
+    estTokensHistory: estimateTokens(messages.map((m) => m.content).join("\n")),
+    nTools: tools.length,
+    packs: diagPacks,
+  };
 
   const out = await runToolLoop({
-    systemPrompt: buildWebSystemPrompt(
-      pageContext,
-      true,
-      notes.prompt,
-      tools.map((t) => ({
-        name: t.name,
-        description: t.description as string,
-      })),
-    ),
+    systemPrompt,
     initialMessages: messages.map((m) => ({
       role: m.role,
       content: m.content,
     })),
     chat: async (msgs, opts) => {
-      const res = await be.aiProxyStreamChat(
-        { ...proxyBase, messages: msgs, tools: opts.toolsEnabled ? tools : [] },
-        {
-          signal: opts.signal,
-          onText: (delta) => opts.onTextDelta?.(delta),
-        },
-      );
-      return { content: res.content ?? "", toolCalls: res.toolCalls ?? [] };
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const res = await be.aiProxyStreamChat(
+            {
+              ...proxyBase,
+              messages: msgs,
+              tools: opts.toolsEnabled ? tools : [],
+              maxTokens: profile.maxTokens,
+              temperature: profile.temperature,
+              parallelToolCalls: profile.parallelToolCalls,
+            },
+            {
+              signal: opts.signal,
+              onText: (delta) => opts.onTextDelta?.(delta),
+            },
+          );
+          return { content: res.content ?? "", toolCalls: res.toolCalls ?? [] };
+        } catch (e) {
+          const info = classifyAiError(e);
+          const text = `${info.message} ${info.detail ?? ""} ${String(e)}`;
+          const oversize =
+            info.kind === "context_too_long" ||
+            (info.kind === "rate_limited" &&
+              /token|tpm|per minuut|per minute|too large/i.test(text));
+          if (!oversize || profile.name === "lite" || attempt > 0) throw e;
+          profile = downgrade(profile);
+          hooks?.onNotice?.(
+            "Ik schakel over naar zuinige modus omdat dit model weinig ruimte heeft.",
+          );
+        }
+      }
     },
     executeTool: async (name, args) => {
-      if (!diagTools.includes(name)) diagTools.push(name);
+      // Repair sloppy small-model calls before dispatch (T3.7).
+      const resolved = resolveToolName(
+        name,
+        WEB_TOOL_DEFS.map((t) => t.name),
+      );
+      if (!resolved) {
+        const error = toolRepairHint(
+          name,
+          "deze tool bestaat niet. Kies een tool uit de lijst.",
+        );
+        return { ok: false, data: { error, hint: error }, error };
+      }
+      const def = WEB_TOOL_DEFS.find((t) => t.name === resolved.name);
+      const repaired = repairToolArgs(args, def?.parameters);
+      name = resolved.name;
+      args = repaired.args;
+      if (!resolved.corrected && !diagTools.includes(name))
+        diagTools.push(name);
       // Bulk cap: max 10 AI plan item writes per turn, counted on attempts.
       if (PLAN_WRITE_TOOLS.includes(name)) {
         if (planWrites >= MAX_PLAN_WRITES_PER_TURN) {
@@ -802,6 +903,12 @@ async function webChatWithToolsLoop(
     onBudgetAccount: (data) => budget.account(data),
     onActivity: (activity) => hooks?.onActivity?.(activity),
     onTextDelta: (delta) => hooks?.onTextDelta?.(delta),
+    onWait: (ms) =>
+      hooks?.onNotice?.(
+        `Wachten op het tokenlimiet van de provider (${Math.max(1, Math.round(ms / 1000))} s)…`,
+      ),
+    maxRounds: profile.maxRounds,
+    needsAction,
     signal,
   }).then(
     (out) => {
@@ -812,6 +919,7 @@ async function webChatWithToolsLoop(
         status: out.stopped ? "stopped" : "ok",
         durationMs: Date.now() - diagStart,
         toolNames: diagTools,
+        ...diagMeta,
       });
       return out;
     },
@@ -828,6 +936,7 @@ async function webChatWithToolsLoop(
         // 4xx shape logging: roles + counts only, never content/keys.
         messageShape: ["system", ...messages.map((m) => shapeOfMessage(m))],
         providerType: providerTypeOf(e),
+        ...diagMeta,
       });
       throw e;
     },
