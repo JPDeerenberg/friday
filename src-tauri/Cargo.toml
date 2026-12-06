@@ -78,7 +78,7 @@ tauri-plugin-deep-link = "2"
 # ignores debug_assertions for dep selection, hence the explicit feature.)
 tauri-plugin-mcp-bridge = { version = "0.13", optional = true }
 jni = "0.21.1"
-dirs = "6"
+dirs = "7"
 async-trait = "0.1"
 # Attachment text extraction for the AI `read_attachment_text` tool.
 # pdf-extract is pure-Rust (MIT), pulls in lopdf/cff-parser/postscript.
