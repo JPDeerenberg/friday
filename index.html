@@ -10,10 +10,12 @@
       for self-hosted deploys). Deliberately moderate: SvelteKit's boot
       needs inline scripts, and connect-src stays broad because self-hosters
       point the app at their own backend URL. Still blocks objects/frames
-      and restricts where images, media and workers may load from. -->
+      and restricts where images, media and workers may load from. Remote
+      images are excluded on purpose: sanitize.ts turns them into links so a
+      message or AI reply cannot leak data via a tracking pixel. -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' https: wss:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' https: wss:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; frame-src 'none'; form-action 'self'"
     />
     <!-- iOS home-screen app -->
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -21,8 +23,44 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Friday" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-    <title>Magister Agenda</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Friday: open-source Magister-app voor rooster, cijfers en meer</title>
+    <meta
+      name="description"
+      content="Friday is een gratis, open-source Magister-app met je rooster, cijfers als kaarten, berichten, huiswerk, Wrapped, XP en vrienden. Voor Android, Windows, Linux en web."
+    />
+    <link rel="canonical" href="https://fridayapp.nl/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://fridayapp.nl/" />
+    <meta property="og:title" content="Friday: open-source Magister-app" />
+    <meta
+      property="og:description"
+      content="Rooster, cijfers als kaarten, berichten, huiswerk, Wrapped, XP en vrienden. Gratis en open source, voor Android, Windows, Linux en web."
+    />
+    <meta property="og:locale" content="nl_NL" />
+    <meta property="og:image" content="https://fridayapp.nl/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Friday: open-source Magister-app" />
+    <meta
+      name="twitter:description"
+      content="Rooster, cijfers als kaarten, berichten, huiswerk, Wrapped, XP en vrienden. Gratis en open source."
+    />
+    <meta name="twitter:image" content="https://fridayapp.nl/og.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Friday",
+        "applicationCategory": "EducationalApplication",
+        "operatingSystem": "Android, Windows, Linux, Web",
+        "url": "https://fridayapp.nl/",
+        "description": "Gratis, open-source Magister-app met rooster, cijfers als kaarten, berichten, huiswerk, Wrapped, XP en vrienden.",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" },
+        "license": "https://opensource.org/licenses/MIT"
+      }
+    </script>
     <!-- Apply the saved background mode before first paint (no dark flash in light mode). -->
     <script>
       (function () {
@@ -43,52 +81,53 @@
         } catch (e) {}
       })();
     </script>
-    <link href="/_app/immutable/entry/start.DK-XEclS.js" rel="modulepreload">
+    <link href="/_app/immutable/entry/start.CfrL9MJY.js" rel="modulepreload">
 		<link href="/_app/immutable/entry/payload.DSmR2FwN.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/DclECHGd.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/DQ2Bjj4p.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/DGKacHS1.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/PC6yLPfd.js" rel="modulepreload">
-		<link href="/_app/immutable/entry/app.DO7obQwa.js" rel="modulepreload">
-		<link href="/_app/immutable/nodes/0.CyiEiEfs.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/6l2gDi0e.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CK5P-BWL.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/-iaejX3Z.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CXjYS4bb.js" rel="modulepreload">
+		<link href="/_app/immutable/entry/app.Ce9zJWWj.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BYAFSiW6.js" rel="modulepreload">
+		<link href="/_app/immutable/nodes/0.e0v13gIm.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/Bvme8USw.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/BCiCTKAo.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/MPrMs46H.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/hTByFGMt.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/CSJHDbL1.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/e4oSqX0_.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/Cie_T7aC.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/VohD7Xvu.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/DT8Gf-5r.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/BgGAQeVD.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/FCQfZimH.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/Bv11puF9.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CFkUohBE.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DJW_mxsW.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/Dft4BlGd.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/CmR7Vllz.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/DYIlnFfX.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/DGy5UDQj.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/JL6c08u0.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/DFZgUU1I.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/B4v85bNc.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/D1V9beIl.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/BI9CnZub.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CsOhj6Vy.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/D-EH670v.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BS1P2Ugg.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DAvYKJVS.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CbWHu-2c.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DfHVkd8J.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/Cs6bS9tc.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/TmF9aaAV.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/3MjRNv53.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CTS894rX.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/C0WrKiJd.js" rel="modulepreload">
 		
-		<link href="/_app/immutable/assets/Logo.CDm79zIM.css" rel="stylesheet">
+		<link href="/_app/immutable/assets/Button.Z6vyR-Md.css" rel="stylesheet">
 		<link href="/_app/immutable/assets/IconButton.DmFLQhwa.css" rel="stylesheet">
-		<link href="/_app/immutable/assets/0.CSTe_87B.css" rel="stylesheet">
+		<link href="/_app/immutable/assets/0.DKULggCg.css" rel="stylesheet">
   </head>
   <body data-sveltekit-preload-data="hover" class="bg-gray-950 text-gray-100 font-sans">
     <div style="display: contents">
 			<script>
 				{
-					__sveltekit_mibskw = {
+					__sveltekit_1bpavrr = {
 						base: "",
-						version: "1796233861706"
+						version: "1796553130974"
 					};
 
 					const element = document.currentScript.parentElement;
 
-					import("/_app/immutable/entry/start.DK-XEclS.js").then(async (kit) => {
-						kit.init(__sveltekit_mibskw);
-						const app = await import("/_app/immutable/entry/app.DO7obQwa.js");
+					import("/_app/immutable/entry/start.CfrL9MJY.js").then(async (kit) => {
+						kit.init(__sveltekit_1bpavrr);
+						const app = await import("/_app/immutable/entry/app.Ce9zJWWj.js");
 						kit.start(app, element);
 					});
 
