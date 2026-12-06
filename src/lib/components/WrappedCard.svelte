@@ -6,6 +6,7 @@
    */
   import { untrack } from "svelte";
   import Icon from "#lib/components/Icon.svelte";
+  import { effectsTier } from "#lib/effects-tier.ts";
   import { personId, userSettings } from "#lib/stores.ts";
   import {
     gradePeek,
@@ -24,6 +25,7 @@
 
   let grades = $state<Grade[]>([]);
   let loading = $state(true);
+  const fxLite = $derived($effectsTier !== "full");
 
   const revealEnabled = $derived($userSettings.gradeReveal !== false);
   const visible = $derived(
@@ -99,6 +101,7 @@
 <button
   type="button"
   class="wrapped"
+  class:lite={fxLite}
   onclick={onopen}
   aria-label={ariaLabel}
   aria-busy={loading}
@@ -176,6 +179,7 @@
     display: block;
     width: 100%;
     overflow: hidden;
+    contain: layout paint style;
     padding: clamp(1.1rem, 3.5vw, 1.75rem);
     text-align: left;
     font-family: inherit;
@@ -254,7 +258,7 @@
     position: absolute;
     border-radius: 9999px;
     opacity: 0.6;
-    filter: blur(34px);
+    filter: blur(24px);
     mix-blend-mode: screen;
   }
   .aurora.a {
@@ -520,5 +524,21 @@
     .cta-arrow {
       transition: none;
     }
+  }
+
+  /* Lite tier: keep the poster, drop the blurred/blended ambient layers. */
+  .wrapped.lite .aurora {
+    filter: none;
+    mix-blend-mode: normal;
+    animation: none;
+    opacity: 0.45;
+  }
+  .wrapped.lite .shimmer,
+  .wrapped.lite .spark {
+    animation: none;
+  }
+  .wrapped.lite .shimmer {
+    opacity: 0.15;
+    transform: translateX(0);
   }
 </style>

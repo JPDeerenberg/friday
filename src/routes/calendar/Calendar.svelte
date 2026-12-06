@@ -238,6 +238,16 @@
     }
   }
 
+  /**
+   * Stable key for a day row. Real appointments use Magister's Id plus Start
+   * (the same appointment can show up on more than one day); the synthetic
+   * break/now rows already carry their own unique string id.
+   */
+  function dayItemKey(item: DayItem): string {
+    if ("Id" in item) return `${item.Id}:${item.Start}`;
+    return item.id;
+  }
+
   const dayAppointments = $derived.by((): DayItem[] => {
     let filtered = appointments.filter((a) => {
       if (!a.Start) return false;
@@ -303,7 +313,7 @@
           if (diffMin > 0 && diffMin < 240) {
             // Only show breaks shorter than 4 hours
             withBreaks.push({
-              id: `break-${i}`,
+              id: `break-${prev.Einde}-${current.Start}`,
               displayType: "break",
               Duration: diffMin,
               Start: prev.Einde,
@@ -1638,7 +1648,7 @@
         : ''} mt-2 flex justify-between gap-1 overflow-x-auto no-scrollbar"
       style="touch-action: pan-y;"
     >
-      {#each weekData as { date, isToday, isSelected, hasTest, hasHomework }}
+      {#each weekData as { date, isToday, isSelected, hasTest, hasHomework } (date.getTime())}
         <button
           onclick={() => {
             selectedDate = new Date(date);
@@ -1785,7 +1795,7 @@
                 wk {isoWeekNumber(weekViewDays[0].date)}
               </span>
             </div>
-            {#each weekViewDays as day}
+            {#each weekViewDays as day (day.date.getTime())}
               <button
                 onclick={() => {
                   selectedDate = new Date(day.date);
@@ -1862,7 +1872,7 @@
             </div>
 
             <!-- Day columns -->
-            {#each weekViewDays as day}
+            {#each weekViewDays as day (day.date.getTime())}
               <div class="week-col relative border-l border-surface-800/30">
                 <!-- Hour grid lines -->
                 {#each grid.hours as h}
@@ -1897,7 +1907,7 @@
                 {/if}
 
                 <!-- Appointments -->
-                {#each day.apps as app}
+                {#each day.apps as app (`${day.date.getTime()}:${app.Id}:${app.Start}`)}
                   <button
                     onclick={() => openDetail(app)}
                     class="week-appt border transition-all active:scale-[0.98] hover:brightness-125 cursor-pointer {app.InfoType ===
@@ -1993,7 +2003,7 @@
         </div>
       </div>
     {:else}
-      {#each dayAppointments as app, i}
+      {#each dayAppointments as app, i (dayItemKey(app))}
         {#if app.displayType === "break"}
           <div
             class="flex items-center gap-3 px-4 py-1 opacity-40 group hover:opacity-100 transition-opacity"

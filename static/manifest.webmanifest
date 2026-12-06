@@ -1,14 +1,67 @@
 {
+  "id": "/",
   "name": "Friday — Magister Agenda",
   "short_name": "Friday",
-  "description": "Agenda, cijfers, berichten en opdrachten voor Magister.",
+  "description": "Gratis, open-source Magister-app met rooster, cijfers als kaarten, berichten, huiswerk, Wrapped, XP en vrienden.",
   "lang": "nl",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone"],
   "orientation": "portrait",
+  "categories": ["education", "productivity"],
   "theme_color": "#131022",
   "background_color": "#131022",
+  "shortcuts": [
+    {
+      "name": "Cijfers",
+      "short_name": "Cijfers",
+      "description": "Bekijk je cijfers als kaarten",
+      "url": "./?page=grades",
+      "icons": [
+        {
+          "src": "./pwa-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "Agenda",
+      "short_name": "Agenda",
+      "description": "Bekijk je rooster",
+      "url": "./?page=calendar",
+      "icons": [
+        {
+          "src": "./pwa-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "Berichten",
+      "short_name": "Berichten",
+      "description": "Lees je Magister-berichten",
+      "url": "./?page=messages",
+      "icons": [
+        {
+          "src": "./pwa-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "Opdrachten",
+      "short_name": "Opdrachten",
+      "description": "Bekijk je huiswerk en opdrachten",
+      "url": "./?page=assignments",
+      "icons": [
+        {
+          "src": "./pwa-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    }
+  ],
   "icons": [
     {
       "src": "./pwa-192.png",
@@ -27,6 +80,22 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "https://fridayapp.nl/screenshots/dashboard-mobile.webp",
+      "sizes": "540x960",
+      "type": "image/webp",
+      "form_factor": "narrow",
+      "label": "Dashboard met rooster en cijfers"
+    },
+    {
+      "src": "https://fridayapp.nl/screenshots/dashboard-desktop.webp",
+      "sizes": "720x450",
+      "type": "image/webp",
+      "form_factor": "wide",
+      "label": "Dashboard op desktop"
     }
   ]
 }

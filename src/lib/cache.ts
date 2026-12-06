@@ -18,7 +18,9 @@
  *   // Na 5 min: returns cached data, maar start background refresh
  */
 
-import { openDB, type IDBPDatabase } from 'idb';
+import { openDB, type IDBPDatabase } from "idb";
+import { withLiveFirst } from "./offline.ts";
+import { isDemoMode } from "./demo-mode.ts";
 
 // How long a *failed* background refresh backs off before the next read
 // of that key is allowed to retry it. Without this, a key that fails once
@@ -30,8 +32,8 @@ const FAILED_REFRESH_BACKOFF_MS = 60 * 1000;
 // refresh instead of each firing their own.
 const inFlightRefreshes = new Map<string, Promise<void>>();
 
-const DB_NAME = 'friday-cache';
-const STORE_NAME = 'cache';
+const DB_NAME = "friday-cache";
+const STORE_NAME = "cache";
 const DB_VERSION = 1;
 
 interface CacheEntry<T> {
@@ -64,8 +66,11 @@ export async function cacheGet<T>(
   key: string,
   fetcher: () => Promise<T>,
   ttlMs: number = 5 * 60 * 1000, // default 5 minutes
-  options?: { skipCache?: boolean }
+  options?: { skipCache?: boolean },
 ): Promise<T> {
+  // Demo: the fixtures are already in memory; no real IndexedDB cache is
+  // read or written (and a reload intentionally starts fresh).
+  if (isDemoMode()) return fetcher();
   const cached = await getFromCache<T>(key);
 
   // If cache hit and not expired, return immediately
@@ -76,15 +81,20 @@ export async function cacheGet<T>(
   // If cache hit but expired, return stale data and refresh in background
   if (cached && !options?.skipCache) {
     if (!inFlightRefreshes.has(key)) {
-      const p = refreshCache(key, fetcher, ttlMs).finally(() => inFlightRefreshes.delete(key));
+      const p = refreshCache(key, fetcher, ttlMs).finally(() =>
+        inFlightRefreshes.delete(key),
+      );
       inFlightRefreshes.set(key, p);
     }
     return cached.data;
   }
 
-  // No cache at all — fetch and wait
+  // No cache at all — fetch and wait. A forced refresh (skipCache) also
+  // forces live-first so it never resolves with a stored offline copy.
   try {
-    const data = await fetcher();
+    const data = options?.skipCache
+      ? await withLiveFirst(fetcher)
+      : await fetcher();
     await setCache(key, data, ttlMs);
     return data;
   } catch (e) {
@@ -103,7 +113,7 @@ export async function cacheGet<T>(
 export async function cacheRefresh<T>(
   key: string,
   fetcher: () => Promise<T>,
-  ttlMs: number = 5 * 60 * 1000
+  ttlMs: number = 5 * 60 * 1000,
 ): Promise<T> {
   const data = await cacheGet(key, fetcher, ttlMs, { skipCache: true });
   return data;
@@ -113,6 +123,7 @@ export async function cacheRefresh<T>(
  * Clear a specific cache entry.
  */
 export async function cacheClear(key: string): Promise<void> {
+  if (isDemoMode()) return;
   try {
     const db = await getDb();
     await db.delete(STORE_NAME, key);
@@ -125,11 +136,12 @@ export async function cacheClear(key: string): Promise<void> {
  * Clear all Friday cache entries.
  */
 export async function cacheClearAll(): Promise<void> {
+  if (isDemoMode()) return;
   try {
     const db = await getDb();
     await db.clear(STORE_NAME);
   } catch (e) {
-    console.warn('[Cache] Failed to clear all:', e);
+    console.warn("[Cache] Failed to clear all:", e);
   }
 }
 
@@ -139,7 +151,7 @@ async function getFromCache<T>(key: string): Promise<CacheEntry<T> | null> {
   try {
     const db = await getDb();
     const entry: CacheEntry<T> | undefined = await db.get(STORE_NAME, key);
-    if (!entry || typeof entry.timestamp !== 'number') return null;
+    if (!entry || typeof entry.timestamp !== "number") return null;
     return entry;
   } catch (e) {
     console.warn(`[Cache] Failed to read "${key}":`, e);
@@ -161,9 +173,13 @@ function isExpired(entry: CacheEntry<any>): boolean {
   return Date.now() - entry.timestamp > entry.ttl;
 }
 
-async function refreshCache<T>(key: string, fetcher: () => Promise<T>, ttlMs: number): Promise<void> {
+async function refreshCache<T>(
+  key: string,
+  fetcher: () => Promise<T>,
+  ttlMs: number,
+): Promise<void> {
   try {
-    const data = await fetcher();
+    const data = await withLiveFirst(fetcher);
     await setCache(key, data, ttlMs);
   } catch (e) {
     console.warn(`[Cache] Background refresh failed for "${key}":`, e);

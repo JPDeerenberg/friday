@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop",
+  "description": "Desktop-only notifications, tray and start-at-login. Android must not see these permissions.",
+  "platforms": ["linux", "windows", "macOS"],
+  "windows": ["main"],
+  "permissions": [
+    "notification:default",
+    "autostart:default",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-unminimize"
+  ]
+}

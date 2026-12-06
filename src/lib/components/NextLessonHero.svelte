@@ -7,6 +7,7 @@
    */
   import { onMount } from "svelte";
   import { currentPage } from "#lib/stores.ts";
+  import { effectsTier } from "#lib/effects-tier.ts";
   import { formatTeacherName } from "#lib/api.ts";
   import { formatTime } from "#lib/format.ts";
   import Icon from "#lib/components/Icon.svelte";
@@ -27,6 +28,7 @@
 
   const next = $derived(pickNextLesson(events, now));
   const theme = $derived(next ? subjectTheme(next.subject) : null);
+  const fxLite = $derived($effectsTier !== "full");
   const startText = $derived(next ? describeStart(next, now) : "");
   const tag = $derived(
     !next
@@ -43,11 +45,12 @@
 </script>
 
 {#if loading && !next}
-  <div class="hero skeleton" aria-hidden="true"></div>
+  <div class="hero skeleton" class:lite={fxLite} aria-hidden="true"></div>
 {:else if next && theme}
   <button
     type="button"
     class="hero"
+    class:lite={fxLite}
     style="--hue: {theme.hue}"
     onclick={() => currentPage.set("calendar")}
     aria-label="{tag}: {next.subject}, lokaal {next.room ??
@@ -77,7 +80,7 @@
     </span>
   </button>
 {:else}
-  <div class="hero empty">
+  <div class="hero empty" class:lite={fxLite}>
     <span class="subject">Geen lessen meer gepland</span>
     <span class="teacher">Geniet ervan!</span>
   </div>
@@ -91,6 +94,8 @@
     flex-direction: column;
     gap: 0.35rem;
     overflow: hidden;
+    contain: layout paint style;
+    isolation: isolate;
     border-radius: var(--radius-m3-xl-inc);
     padding: 1.25rem 1.4rem 1.2rem;
     text-align: left;
@@ -236,5 +241,17 @@
     .hero {
       transition: none;
     }
+  }
+  /* Lite: same soft blob from a radial gradient, no 50px offscreen blur. */
+  .hero.lite .glow {
+    filter: none;
+    background: radial-gradient(
+      circle,
+      hsl(var(--hue, 270) 80% 60% / 0.3),
+      transparent 68%
+    );
+  }
+  .hero.lite.skeleton {
+    animation: none;
   }
 </style>

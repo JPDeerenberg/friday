@@ -34,6 +34,7 @@
     type CatalogStatus,
   } from "#lib/card-catalog.ts";
   import { gradeRevealState, toggleShowcase } from "#lib/grade-reveal.ts";
+  import { effectsTier } from "#lib/effects-tier.ts";
   import { quests, seedCardXpOnce } from "#lib/quests-store.ts";
 
   let {
@@ -56,6 +57,7 @@
 
   const openedSet = $derived(new Set($gradeRevealState.opened));
   const tally = $derived($gradeRevealState.tally);
+  const fxLite = $derived(lite || $effectsTier !== "full");
   // Levels are per school year ("seizoen"), so a student with one more year of
   // history is not unreachably far ahead. All-time XP lives on as the career rank.
   const seasons = $derived(seasonsOf(cards));
@@ -179,7 +181,7 @@
   }
 </script>
 
-<div class="space-y-6 keep-dark">
+<div class="space-y-6 keep-dark" class:lite={fxLite}>
   <!-- ======= level + stats ======= -->
   <section class="hero glass-ish rounded-3xl p-5 space-y-4">
     <div class="flex items-center justify-between gap-3">
@@ -419,7 +421,7 @@
       {/if}
     {:else}
       <div class="tabs no-scrollbar" role="tablist">
-        {#each bySubject as [name, list]}
+        {#each bySubject as [name, list] (name)}
           {@const done = list.filter((c) => openedSet.has(c.id)).length}
           <button
             type="button"
@@ -510,6 +512,7 @@
   {@const d = detail}
   <div
     class="detail"
+    class:lite={fxLite}
     role="dialog"
     aria-modal="true"
     aria-label="Kaart {d.subject} {d.value}"
@@ -599,13 +602,27 @@
     overflow: hidden;
   }
   .xpbar i {
+    position: relative;
     display: block;
     height: 100%;
     border-radius: inherit;
+    overflow: hidden;
     background: linear-gradient(90deg, #a78bfa, #f0abfc, #fde68a);
-    background-size: 200% 100%;
-    animation: slide 4s linear infinite;
     transition: width 0.8s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  /* `background-position` sweep -> oversized shine layer moved by transform */
+  .xpbar i::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      100deg,
+      transparent 32%,
+      rgba(255, 255, 255, 0.55) 50%,
+      transparent 68%
+    );
+    transform: translate3d(-110%, 0, 0);
+    animation: slide 4s linear infinite;
   }
   .chip {
     display: inline-flex;
@@ -740,6 +757,9 @@
     font-variant-numeric: tabular-nums;
   }
   .setbadge {
+    position: relative;
+    overflow: hidden;
+    isolation: isolate;
     margin-left: auto;
     padding: 0.2rem 0.7rem;
     border-radius: 99px;
@@ -747,7 +767,19 @@
     font-weight: 800;
     color: #1b1033;
     background: linear-gradient(110deg, #fde68a, #f0abfc, #93c5fd, #fde68a);
-    background-size: 250% 100%;
+  }
+  .setbadge::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: linear-gradient(
+      100deg,
+      transparent 32%,
+      rgba(255, 255, 255, 0.65) 50%,
+      transparent 68%
+    );
+    transform: translate3d(-110%, 0, 0);
     animation: slide 3s linear infinite;
   }
   .grid {
@@ -759,6 +791,8 @@
   .tile {
     position: relative;
     border-radius: 0.8rem;
+    contain: layout style;
+    isolation: isolate;
     transition: transform 0.15s;
   }
   .tile:active {
@@ -894,8 +928,12 @@
   }
 
   @keyframes slide {
-    to {
-      background-position: -200% 0;
+    0% {
+      transform: translate3d(-110%, 0, 0);
+    }
+    60%,
+    100% {
+      transform: translate3d(110%, 0, 0);
     }
   }
   @keyframes wiggle {
@@ -917,12 +955,30 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .xpbar i,
-    .setbadge,
+    .xpbar i::after,
+    .setbadge::after,
     .packicon,
     .tap {
       animation: none;
     }
+  }
+
+  /* Lite tier: no backdrop blur, no infinite sweeps. */
+  .lite .xpbar i::after,
+  .lite .setbadge::after,
+  .lite .packicon,
+  .lite .tap {
+    animation: none;
+  }
+  .lite .backdrop {
+    backdrop-filter: none;
+  }
+  .detail.lite .backdrop {
+    backdrop-filter: none;
+    background: rgba(4, 3, 10, 0.94);
+  }
+  .lite .packbtn:hover {
+    filter: none;
   }
 
   .seasons {

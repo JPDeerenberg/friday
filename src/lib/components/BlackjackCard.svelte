@@ -7,6 +7,7 @@
   import { onDestroy, onMount, untrack } from "svelte";
   import { get } from "svelte/store";
   import Icon from "#lib/components/Icon.svelte";
+  import { effectsTier, markEffectsJanky } from "#lib/effects-tier.ts";
   import { FxEngine } from "#lib/fx.ts";
   import {
     quests,
@@ -44,16 +45,30 @@
   let flashTone = $state<"gold" | "red" | "blue" | null>(null);
   let flashKey = $state(0);
   let shake = $state<"win" | "loss" | null>(null);
+  let balanceEl: HTMLSpanElement | undefined = $state();
+  let walletEl: HTMLSpanElement | undefined = $state();
+  /**
+   * Reactive only for the initial markup of the table; the count-up writes
+   * `textContent` through the refs at ~30 Hz instead of re-rendering.
+   */
   let shownWallet = $state(get(quests).xp);
   let fxCtx: FxEngine | undefined;
   let fxTimers: number[] = [];
   let walletRaf = 0;
+  let visible = true;
   const reduced =
     typeof window !== "undefined" &&
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   /** Deterministic indices; the CSS spreads the coins across the table. */
   const coinRain = Array.from({ length: 18 }, (_, i) => i);
+  const fxLite = $derived($effectsTier !== "full");
+
+  function paintWallet(value: number): void {
+    if (!balanceEl) shownWallet = value;
+    if (balanceEl) balanceEl.textContent = `${value} XP`;
+    if (walletEl) walletEl.textContent = `${value} XP`;
+  }
 
   /** Whole XP within the wallet: at least 1, never negative. */
   function clampBet(value: number, max: number): number {
@@ -95,13 +110,27 @@
     const from = untrack(() => shownWallet);
     if (from === target) return;
     cancelAnimationFrame(walletRaf);
+    if (!visible) {
+      shownWallet = target;
+      paintWallet(target);
+      return;
+    }
     const started = performance.now();
     const duration = 480;
+    let lastPaint = 0;
     const step = (now: number) => {
       const p = Math.min(1, (now - started) / duration);
       const eased = 1 - Math.pow(1 - p, 3);
-      shownWallet = Math.round(from + (target - from) * eased);
+      // ~30 Hz: text layout is the expensive part, not the easing.
+      if (p >= 1 || now - lastPaint >= 33) {
+        lastPaint = now;
+        paintWallet(Math.round(from + (target - from) * eased));
+      }
       if (p < 1) walletRaf = requestAnimationFrame(step);
+      else {
+        shownWallet = target;
+        paintWallet(target);
+      }
     };
     walletRaf = requestAnimationFrame(step);
     return () => cancelAnimationFrame(walletRaf);
@@ -111,6 +140,7 @@
   $effect(() => {
     if (!open || reduced || !fxCanvas) return;
     const engine = new FxEngine(fxCanvas);
+    engine.onDegrade = () => markEffectsJanky();
     fxCtx = engine;
     return () => {
       if (fxCtx === engine) fxCtx = undefined;
@@ -121,6 +151,7 @@
   onDestroy(() => {
     clearFxTimers();
     cancelAnimationFrame(walletRaf);
+    document.removeEventListener("visibilitychange", onVisibility);
   });
 
   onMount(() => {
@@ -129,7 +160,18 @@
       hand = saved;
       shoe = saved.shoe;
     }
+    document.addEventListener("visibilitychange", onVisibility);
   });
+
+  function onVisibility(): void {
+    visible = document.visibilityState !== "hidden";
+    if (visible) return;
+    // Stop the count-up while backgrounded; rAF is paused anyway, but the
+    // table should show the final wallet when it comes back.
+    cancelAnimationFrame(walletRaf);
+    shownWallet = get(quests).xp;
+    paintWallet(get(quests).xp);
+  }
 
   function clearFxTimers(): void {
     fxTimers.forEach((id) => window.clearTimeout(id));
@@ -441,10 +483,12 @@
   }}
 />
 
-<section class="bj" aria-label="Blackjack">
+<section class="bj" class:lite={fxLite} aria-label="Blackjack">
   <div class="head">
     <h2><Icon name="gamepad" size={18} /> Blackjack</h2>
-    <span class="balance tabular-nums">{shownWallet} XP</span>
+    <span class="balance tabular-nums" bind:this={balanceEl}
+      >{shownWallet} XP</span
+    >
   </div>
   <p class="blurb">
     Waag een paar XP, versla de dealer en win er meer. Verlies je? Dan gaat er
@@ -460,6 +504,7 @@
     class="play"
     onclick={() => {
       open = true;
+      shownWallet = get(quests).xp;
       hand = get(activeHand);
       if (hand) shoe = hand.shoe;
     }}
@@ -470,11 +515,12 @@
 </section>
 
 {#if open}
-  <div class="overlay">
+  <div class="overlay" class:lite={fxLite}>
     <button type="button" class="backdrop" aria-label="Sluiten" onclick={close}
     ></button>
     <div
       class="table"
+      class:lite={fxLite}
       class:win={hand?.result === "win"}
       class:loss={hand?.result === "lose"}
       class:push={hand?.result === "push"}
@@ -505,7 +551,8 @@
       <header>
         <h3><Icon name="gamepad" size={18} /> Blackjack</h3>
         <span class="wallet tabular-nums"
-          ><Icon name="coin" size={14} /> {shownWallet} XP</span
+          ><Icon name="coin" size={14} />
+          <span bind:this={walletEl}>{shownWallet} XP</span></span
         >
         <button type="button" class="x" onclick={close} aria-label="Sluiten">
           <Icon name="x-circle" size={20} />
@@ -896,6 +943,9 @@
     display: flex;
     flex-direction: column;
     gap: 0.8rem;
+    /* Layout/paint containment keeps the pulsing glow inside the table and
+       stops the felt/canvas from invalidating the page behind the modal. */
+    contain: layout paint style;
     transition:
       border-color 0.3s ease,
       box-shadow 0.3s ease;
@@ -923,7 +973,25 @@
   }
   .table.jackpot {
     border-color: rgb(253 230 138 / 0.85);
-    animation: jackpot-border 1.3s ease-in-out infinite alternate;
+    box-shadow:
+      0 0 0 1px rgb(253 230 138 / 0.18),
+      0 0 90px -28px rgb(251 191 36 / 0.85),
+      0 30px 80px -20px rgb(0 0 0 / 0.8);
+  }
+  /* Static border/shadow; the pulse is an inset overlay whose opacity runs on
+     the compositor instead of animating box-shadow */
+  .table.jackpot::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    border-radius: inherit;
+    pointer-events: none;
+    box-shadow:
+      inset 0 0 0 1px rgb(253 230 138 / 0.45),
+      inset 0 0 45px rgb(251 191 36 / 0.2);
+    opacity: 0.25;
+    animation: jackpot-glow 1.3s ease-in-out infinite alternate;
   }
   header {
     display: flex;
@@ -1054,6 +1122,7 @@
     perspective: 900px;
   }
   .card {
+    position: relative;
     width: 3.2rem;
     height: 4.5rem;
     border-radius: 0.55rem;
@@ -1067,18 +1136,47 @@
     font-weight: 900;
     box-shadow: 0 6px 16px -8px rgb(0 0 0 / 0.8);
     transform-origin: center bottom;
+    /* Layout containment only: paint would clip the blur ghost and the own
+       card shadow, which are part of the deal animation. */
+    contain: layout style;
+    isolation: isolate;
     animation: deal-in 0.5s cubic-bezier(0.2, 0.9, 0.3, 1.18) both;
     animation-delay: calc(var(--i, 0) * 45ms);
     transition:
       transform 0.18s ease,
       box-shadow 0.18s ease;
-    will-change: transform, opacity;
+  }
+  /* Blur-in without animating `filter`: a static pre-blurred copy fades out
+     while the sharp card fades/scales in. */
+  .card::before {
+    content: "";
+    position: absolute;
+    inset: -2px;
+    z-index: -1;
+    border-radius: inherit;
+    background: inherit;
+    filter: blur(6px);
+    opacity: 0;
+    pointer-events: none;
+    animation: card-soft-in 0.5s cubic-bezier(0.2, 0.9, 0.3, 1.18) both;
+    animation-delay: calc(var(--i, 0) * 45ms);
   }
   .cards.dealer .card {
     animation-name: deal-in-dealer;
   }
   .cards.dealer .card.reveal {
     animation: card-reveal 0.44s cubic-bezier(0.2, 0.9, 0.25, 1.15) both;
+  }
+  .cards.dealer .card.reveal::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: #fff;
+    opacity: 0;
+    pointer-events: none;
+    animation: card-bright 0.44s cubic-bezier(0.2, 0.9, 0.25, 1.15) both;
   }
   .cards.player .card {
     animation-name: deal-in-player;
@@ -1129,6 +1227,8 @@
   .outcome {
     position: relative;
     overflow: hidden;
+    isolation: isolate;
+    contain: layout paint style;
     display: grid;
     justify-items: center;
     gap: 0.04rem;
@@ -1249,8 +1349,11 @@
     background: linear-gradient(180deg, #fff7d6 8%, #fbbf24 58%, #f59e0b);
     -webkit-background-clip: text;
     background-clip: text;
-    filter: drop-shadow(0 2px 0 rgb(120 53 15 / 0.55))
-      drop-shadow(0 0 14px rgb(251 191 36 / 0.65));
+    /* text-shadow instead of drop-shadow: the title still slams in with a
+       transform, so the glow must not re-raster every frame. */
+    text-shadow:
+      0 2px 0 rgb(120 53 15 / 0.55),
+      0 0 14px rgb(251 191 36 / 0.65);
     animation: jackpot-slam 0.82s cubic-bezier(0.16, 1.4, 0.3, 1) both;
   }
   .outcome-xp {
@@ -1287,8 +1390,9 @@
     position: absolute;
     top: -1.5rem;
     left: calc(4% + (var(--i) * 5.2%));
+    border-radius: 9999px;
     color: #fbbf24;
-    filter: drop-shadow(0 0 7px rgb(251 191 36 / 0.8));
+    box-shadow: 0 0 7px rgb(251 191 36 / 0.8);
     animation: coin-fall 1.65s cubic-bezier(0.2, 0.7, 0.4, 1) both;
     animation-delay: calc(var(--i) * 55ms);
   }
@@ -1533,20 +1637,12 @@
       transform: translateX(130%);
     }
   }
-  @keyframes jackpot-border {
+  @keyframes jackpot-glow {
     from {
-      border-color: rgb(253 230 138 / 0.45);
-      box-shadow:
-        0 0 0 1px rgb(253 230 138 / 0.1),
-        0 0 60px -30px rgb(251 191 36 / 0.65),
-        0 30px 80px -20px rgb(0 0 0 / 0.8);
+      opacity: 0.25;
     }
     to {
-      border-color: rgb(253 230 138 / 0.95);
-      box-shadow:
-        0 0 0 1px rgb(253 230 138 / 0.3),
-        0 0 110px -24px rgb(251 191 36 / 1),
-        0 30px 80px -20px rgb(0 0 0 / 0.8);
+      opacity: 1;
     }
   }
   @keyframes felt-sheen {
@@ -1562,7 +1658,6 @@
       opacity: 0;
       transform: translate3d(0, -2.4rem, 0) rotateY(-88deg) rotate(-14deg)
         scale(0.68);
-      filter: blur(4px);
     }
     55% {
       opacity: 1;
@@ -1570,7 +1665,6 @@
     100% {
       opacity: 1;
       transform: none;
-      filter: none;
     }
   }
   @keyframes deal-in-player {
@@ -1578,7 +1672,6 @@
       opacity: 0;
       transform: translate3d(0, 2.2rem, 0) rotateY(88deg) rotate(12deg)
         scale(0.68);
-      filter: blur(4px);
     }
     55% {
       opacity: 1;
@@ -1586,48 +1679,59 @@
     100% {
       opacity: 1;
       transform: none;
-      filter: none;
     }
   }
   @keyframes card-reveal {
     0% {
       opacity: 0.35;
       transform: rotateY(88deg) scale(0.94);
-      filter: brightness(1.6) blur(2px);
     }
     100% {
       opacity: 1;
       transform: none;
-      filter: none;
     }
   }
   @keyframes deal-in {
     0% {
       opacity: 0;
       transform: translate3d(0, -1.6rem, 0) rotateY(-70deg) scale(0.7);
-      filter: blur(4px);
     }
     100% {
       opacity: 1;
       transform: none;
-      filter: none;
+    }
+  }
+  @keyframes card-soft-in {
+    0% {
+      opacity: 0.85;
+    }
+    55% {
+      opacity: 0.25;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+  @keyframes card-bright {
+    0% {
+      opacity: 0.75;
+    }
+    100% {
+      opacity: 0;
     }
   }
   @keyframes outcome-in {
     0% {
       opacity: 0;
       transform: translateY(12px) scale(0.72);
-      filter: blur(7px);
     }
     60% {
       opacity: 1;
       transform: translateY(-1px) scale(1.03);
-      filter: none;
     }
     100% {
       opacity: 1;
       transform: none;
-      filter: none;
     }
   }
   @keyframes outcome-title-in {
@@ -1648,12 +1752,10 @@
     0% {
       opacity: 0;
       transform: scale(2.8) rotate(-8deg);
-      filter: blur(8px);
     }
     48% {
       opacity: 1;
       transform: scale(0.9) rotate(1.5deg);
-      filter: none;
     }
     72% {
       transform: scale(1.06) rotate(-0.5deg);
@@ -1661,7 +1763,6 @@
     100% {
       opacity: 1;
       transform: none;
-      filter: none;
     }
   }
   @keyframes loss-slam {
@@ -1776,6 +1877,55 @@
       transform: translate3d(-2px, 1px, 0) rotate(-0.2deg);
     }
   }
+  /* ---------- lite tier (slow phone / future "Minder effecten") ---------- */
+  .bj.lite::before {
+    animation: none;
+    opacity: 0.45;
+  }
+  .bj.lite .play:hover {
+    filter: none;
+    box-shadow: none;
+  }
+  .overlay.lite {
+    background: rgb(0 0 0 / 0.8);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .table.lite {
+    transition: none;
+  }
+  .table.lite .card::before,
+  .table.lite .card::after,
+  .table.lite .felt::before,
+  .table.lite .outcome.jackpot::before,
+  .table.lite .outcome.jackpot::after,
+  .table.lite .coin-rain,
+  .table.lite.jackpot::after {
+    display: none;
+  }
+  .table.lite .card {
+    transition: transform 0.18s ease;
+  }
+  .table.lite .card:hover {
+    box-shadow: 0 6px 16px -8px rgb(0 0 0 / 0.8);
+  }
+  .table.lite .outcome-title {
+    text-shadow: none;
+  }
+  .table.lite .play,
+  .table.lite .deal,
+  .table.lite .actions button,
+  .table.lite .chip,
+  .table.lite .step {
+    transition: transform 0.15s ease;
+  }
+  .table.lite .play:hover,
+  .table.lite .deal:hover,
+  .table.lite .actions button:hover:not(:disabled) {
+    filter: none;
+    box-shadow: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .bj::before,
     .fx,
@@ -1788,6 +1938,7 @@
     .outcome-title,
     .outcome.jackpot::before,
     .outcome.jackpot::after,
+    .table.jackpot::after,
     .outcome-xp,
     .felt,
     .table,

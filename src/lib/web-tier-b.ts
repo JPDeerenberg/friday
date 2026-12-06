@@ -903,28 +903,69 @@ export function assignmentsPath(
  * Every assignment in the range, raw, page by page. Stops at a short page or when
  * a page brings nothing new (a server that ignores `skip` would otherwise repeat
  * the first page forever).
+ *
+ * E4.4: a failure on page k is not fatal. Pages 1..k-1 are returned with
+ * `complete: false` and `nextSkip` pointing at the first missing page, so the
+ * sync can store them without pruning and resume there next run. Only a
+ * failure on the very first page throws (there is nothing to show).
  */
+export interface AssignmentItemsResult {
+  items: Assignment[];
+  /** False when a later page failed; `items` is only pages 1..k-1. */
+  complete: boolean;
+  /** Number of pages that were fetched. */
+  pages: number;
+  /** Skip of the first missing page (resume point; 0-based page size). */
+  nextSkip: number;
+  /** Error of the failing page, for logging/diagnostics. */
+  error?: unknown;
+}
+
+export interface AssignmentFetchOptions {
+  /** Resume at this skip (first missing page of an earlier partial run). */
+  skip?: number;
+}
+
 export async function webFetchAssignmentItems(
   be: TierA,
   tokens: SessionTokens,
   personId: number,
   start: string,
   end: string,
-): Promise<Assignment[]> {
+  opts: AssignmentFetchOptions = {},
+): Promise<AssignmentItemsResult> {
   const all: Assignment[] = [];
   const seen = new Set<number>();
-  for (let page = 0; page < ASSIGNMENTS_MAX_PAGES; page++) {
-    const data = await be.magister<{
-      Items?: Assignment[];
-      items?: Assignment[];
-    }>(
-      tokens,
-      "GET",
-      assignmentsPath(personId, start, end, page * ASSIGNMENTS_PAGE),
-    );
+  const firstSkip = Math.max(0, Math.floor(opts.skip ?? 0));
+  let pages = 0;
+  for (
+    let skip = firstSkip;
+    skip < ASSIGNMENTS_MAX_PAGES * ASSIGNMENTS_PAGE;
+    skip += ASSIGNMENTS_PAGE
+  ) {
+    let data: { Items?: Assignment[]; items?: Assignment[] };
+    try {
+      data = await be.magister<{
+        Items?: Assignment[];
+        items?: Assignment[];
+      }>(tokens, "GET", assignmentsPath(personId, start, end, skip));
+    } catch (error) {
+      if (pages === 0) throw error;
+      return { items: all, complete: false, pages, nextSkip: skip, error };
+    }
+    pages++;
     const items = data?.Items ?? data?.items;
-    if (!Array.isArray(items))
-      throw new Error("onverwacht antwoord voor opdrachten");
+    if (!Array.isArray(items)) {
+      const error = new Error("onverwacht antwoord voor opdrachten");
+      if (pages === 1) throw error;
+      return {
+        items: all,
+        complete: false,
+        pages,
+        nextSkip: skip,
+        error,
+      };
+    }
     let added = 0;
     for (const item of items) {
       const id = (item as { Id?: number }).Id;
@@ -934,9 +975,16 @@ export async function webFetchAssignmentItems(
         added++;
       }
     }
-    if (items.length < ASSIGNMENTS_PAGE || added === 0) break;
+    if (items.length < ASSIGNMENTS_PAGE || added === 0) {
+      return {
+        items: all,
+        complete: true,
+        pages,
+        nextSkip: skip + items.length,
+      };
+    }
   }
-  return all;
+  return { items: all, complete: true, pages, nextSkip: all.length };
 }
 
 export async function webGetAssignments(
@@ -946,9 +994,14 @@ export async function webGetAssignments(
   start: string,
   end: string,
 ): Promise<Assignment[]> {
-  return (await webFetchAssignmentItems(be, tokens, personId, start, end)).map(
-    sanitizeAssignment,
+  const result = await webFetchAssignmentItems(
+    be,
+    tokens,
+    personId,
+    start,
+    end,
   );
+  return result.items.map(sanitizeAssignment);
 }
 
 export async function webGetAssignmentDetail(
@@ -1240,7 +1293,8 @@ export async function webExportAllData(
     ),
     settle("cijfers", gradesChain),
     settle("opdrachten", async () => ({
-      Items: await webFetchAssignmentItems(be, tokens, personId, start, end),
+      Items: (await webFetchAssignmentItems(be, tokens, personId, start, end))
+        .items,
     })),
     settle("berichten", messagesChain),
     settle("afwezigheid", () =>

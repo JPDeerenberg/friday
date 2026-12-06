@@ -6,6 +6,7 @@
   import Logo from '#lib/components/Logo.svelte';
 
   import { webBackend, saveWebSession, webRequest, webRequestBytes, bytesToBase64 } from '#lib/web-session.ts';
+  import { enterDemo } from '#lib/demo-mode.ts';
 
   let loading = $state(false);
   let error = $state('');
@@ -33,6 +34,25 @@
   // Web build (no Tauri runtime): password-form login against web-api.
   // Desktop/Android keep the OAuth system-browser flow below, untouched.
   const isTauri = typeof window !== 'undefined' && !!(window as any).__TAURI__;
+
+  /** Turn provider/server errors into a Dutch next step. */
+  function friendlyLoginError(e: any): string {
+    const raw = e?.withRef?.() ?? e?.message ?? e?.toString?.() ?? '';
+    const text = String(raw);
+    if (/\b429\b|te veel|too many|rate.?limit/i.test(text)) {
+      return 'Te veel inlogpogingen. Wacht een minuut en probeer het opnieuw.';
+    }
+    if (/school|niet gevonden|\b404\b/i.test(text)) {
+      return 'Deze school is niet gevonden. Controleer de schoolnaam.';
+    }
+    if (/wachtwoord|ongeldig|invalid|unauthorized|\b401\b/i.test(text)) {
+      return 'Gebruikersnaam of wachtwoord is niet juist.';
+    }
+    if (/bereikbaar|unavailable|\b50[234]\b|timeout|netwerk|network/i.test(text)) {
+      return 'Magister of de server is even niet bereikbaar. Probeer het over een minuut opnieuw.';
+    }
+    return text || 'Inloggen mislukt.';
+  }
   let school = $state('');
   let username = $state('');
   let password = $state('');
@@ -42,8 +62,7 @@
     if (!school.trim() || !username.trim() || !password) {
       error = 'Vul school, gebruikersnaam en wachtwoord in.';
       return;
-    }
-    loading = true;
+    }    loading = true;
     error = '';
     startLoginTimer();
     try {
@@ -63,8 +82,7 @@
         profilePicture.set(pic ? bytesToBase64(pic) : null);
       } catch (_) {}
     } catch (e: any) {
-      const base = e?.withRef?.() ?? e?.message ?? e?.toString() ?? 'Inloggen mislukt';
-      error = base;
+      error = friendlyLoginError(e);
       loading = false;
     } finally {
       stopLoginTimer();
@@ -104,7 +122,7 @@
       // Stay in the loading state until +layout.svelte flips `isLoggedIn`
       // or `loginError` in response to the redirect.
     } catch (e: any) {
-      error = e?.toString() ?? 'Inloggen mislukt';
+      error = friendlyLoginError(e);
       loading = false;
     }
   }
@@ -125,7 +143,7 @@
         profilePicture.set(pic);
       } catch (_) {}
     } catch (e: any) {
-      error = e?.toString() ?? 'Handmatige login mislukt. Zorg dat je de volledige "m6loapp://" link kopieert.';
+      error = friendlyLoginError(e);
     }
   }
 </script>
@@ -198,8 +216,21 @@
             Inloggen
           </Button>
           <p class="text-xs text-gray-600 text-center leading-relaxed">
-            Je wachtwoord wordt alleen gebruikt om één keer in te loggen en wordt nergens opgeslagen.
+            {#if isTauri}
+              Je logt in via de beveiligde Magister-loginpagina. Je wachtwoord komt niet bij Friday terecht.
+            {:else}
+              Je wachtwoord gaat één keer via onze server naar Magister en wordt niet opgeslagen.
+            {/if}
           </p>
+          <div class="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs text-gray-500">
+            <a href="https://fridayapp.nl/welkom/" class="hover:text-gray-300">Wat is Friday?</a>
+            <a href="https://github.com/JPDeerenberg/friday" class="hover:text-gray-300" rel="noopener noreferrer">GitHub</a>
+            <a
+              href="https://github.com/JPDeerenberg/friday/blob/main/docs/PRIVACY.md"
+              class="hover:text-gray-300"
+              rel="noopener noreferrer"
+            >Privacy &amp; veiligheid</a>
+          </div>
         {:else}
           <div class="text-center space-y-4 py-4">
             <div class="w-12 h-12 border-4 border-primary-500 border-t-transparent rounded-full animate-spin mx-auto"></div>
@@ -257,6 +288,13 @@
         </div>
       {/if}
     </div>
+
+    <Button variant="tonal" onclick={enterDemo} class="w-full mt-3">
+      Bekijk demo
+    </Button>
+    <p class="text-center text-xs text-gray-600 mt-2">
+      Probeer Friday met fictieve data, zonder Magister-account.
+    </p>
 
     <p class="text-center text-xs text-gray-600 mt-6">
       Je gegevens worden lokaal opgeslagen op dit apparaat.

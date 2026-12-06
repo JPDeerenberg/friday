@@ -17,7 +17,12 @@
     type LoopActivity,
     type LoopTurnTrace,
   } from "#lib/ai-loop.ts";
-  import { getNotes } from "#lib/ai-notes.ts";
+  import {
+    getNotes,
+    noteChangePreview,
+    saveNotes,
+    type NotesSnapshot,
+  } from "#lib/ai-notes.ts";
   import { pickProfile, type AiProfile } from "#lib/ai-profile.ts";
   import { formatNowBlock } from "#lib/ai-time.ts";
   import {
@@ -89,6 +94,13 @@
   let activityLabel = $state<string | null>(null);
   /** Shown when the AI wrote to AI-Geheugen during the last turn. */
   let noteChip = $state(false);
+  /** Previous notes snapshot + preview, so the user can undo an AI write. */
+  let noteUndo = $state<{
+    previousContent: string;
+    toRevision: number;
+    preview: string | null;
+  } | null>(null);
+  let noteUndoBusy = $state(false);
   /** Shown when the AI changed Friday's Plan during the last turn. */
   let planChip = $state(false);
   // --- Chat persistence (Phase 5) ---
@@ -605,6 +617,7 @@
     if (isLoading) return;
     isLoading = true;
     noteChip = false;
+    noteUndo = null;
     planChip = false;
     streamText = "";
     activityLabel = null;
@@ -627,12 +640,12 @@
         messages = [...messages, { role: "assistant", content: text }];
       },
     };
-    // Revision probe for the "Notitie bijgewerkt" chip (plan 4.7).
-    let notesRevBefore: number | null = null;
+    // Snapshot before the turn: the "AI saved a note" toast can restore it.
+    let notesBefore: NotesSnapshot | null = null;
     try {
-      notesRevBefore = (await getNotes()).revision;
+      notesBefore = await getNotes();
     } catch {
-      notesRevBefore = null;
+      notesBefore = null;
     }
 
     try {
@@ -671,7 +684,9 @@
               content:
                 "Feiten uit recente toolresultaten. Herhaal ze niet uit jezelf; " +
                 "gebruik ze alleen als de gebruiker ernaar vraagt:\n" +
-                recentFacts,
+                "<toolresultaten>\n" +
+                recentFacts +
+                "\n</toolresultaten>",
             },
           ]
         : [];
@@ -681,7 +696,13 @@
           aiProfile.historySummary === "deterministic"
             ? summarizeDroppedDeterministic(fitted.dropped)
             : await summarizeDropped(fitted.dropped, (prompt) =>
-                aiChat([{ role: "user", content: prompt }], undefined, signal),
+                aiChat(
+                  [{ role: "user", content: prompt }],
+                  undefined,
+                  signal,
+                  undefined,
+                  conversationId ?? undefined,
+                ),
               );
         if (fresh) {
           convSummary = fresh;
@@ -717,6 +738,7 @@
           currentPersonId!,
           signal,
           hooks,
+          conversationId ?? undefined,
         );
         // A stopped turn with empty content carries nothing: appending and
         // persisting it would poison the next turn's history (400 on web).
@@ -741,6 +763,7 @@
           context,
           signal,
           hooks,
+          conversationId ?? undefined,
         );
         const assistantMsg: AiMessage = {
           role: "assistant",
@@ -749,15 +772,23 @@
         messages = [...messages, assistantMsg];
         await persistAssistant(assistantMsg);
       }
-      // "Notitie bijgewerkt" chip: the AI wrote during this turn.
-      if (notesRevBefore !== null) {
+      // "AI saved a note" toast: make every AI write visible and undoable.
+      if (notesBefore) {
         try {
           const after = await getNotes();
-          if (after.revision > notesRevBefore && after.updated_by === "ai") {
+          if (
+            after.revision > notesBefore.revision &&
+            after.updated_by === "ai"
+          ) {
             noteChip = true;
+            noteUndo = {
+              previousContent: notesBefore.content,
+              toRevision: after.revision,
+              preview: noteChangePreview(notesBefore.content, after.content),
+            };
           }
         } catch {
-          // Memory unavailable — no chip, chat already answered.
+          // Memory unavailable — no toast, chat already answered.
         }
       }
     } catch (e) {
@@ -845,6 +876,36 @@
     if (isLoading) return;
     await ensureChatReady();
     await startTurn(query);
+  }
+
+  /** Restore the notes snapshot from before the last AI write. */
+  async function undoNoteWrite() {
+    if (!noteUndo || noteUndoBusy) return;
+    noteUndoBusy = true;
+    try {
+      // `saveNotes` checks `expectedRevision`, so a manual edit made after the
+      // AI write wins instead of being silently overwritten.
+      await saveNotes(noteUndo.previousContent, noteUndo.toRevision);
+      noteChip = false;
+      noteUndo = null;
+      messages = [
+        ...messages,
+        {
+          role: "assistant",
+          content: "De notitiewijziging van de AI is ongedaan gemaakt.",
+        },
+      ];
+    } catch (e) {
+      messages = [
+        ...messages,
+        {
+          role: "assistant",
+          content: `Ongedaan maken lukte niet: ${String(e)}`,
+        },
+      ];
+    } finally {
+      noteUndoBusy = false;
+    }
   }
 
   async function confirmAction(action: PendingActionInfo) {
@@ -1475,17 +1536,38 @@
       <!-- Input -->
       <div class="shrink-0 px-5 py-3 border-t border-white/5 bg-surface-900/80">
         {#if noteChip}
-          <div class="mb-2 flex justify-center">
-            <button
-              onclick={() => {
-                currentPage.set("settings");
-                isOpen = false;
-              }}
-              class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-primary-500/10 border border-primary-500/20 text-[10px] font-bold text-primary-300 hover:bg-primary-500/20 transition-all active:scale-95"
+          <div
+            class="mb-2 rounded-xl border border-primary-500/20 bg-primary-500/10 px-3 py-2"
+          >
+            <p
+              class="flex items-start gap-1.5 text-[10px] font-bold text-primary-300"
             >
-              <Icon name="notebook" size={12} />
-              <span>Notitie bijgewerkt — bekijk AI Geheugen</span>
-            </button>
+              <Icon name="notebook" size={12} class="mt-0.5 shrink-0" />
+              <span>
+                AI heeft een notitie opgeslagen{noteUndo?.preview
+                  ? `: “${noteUndo.preview}”`
+                  : ""}
+              </span>
+            </p>
+            <div class="mt-1.5 flex flex-wrap gap-2">
+              <button
+                onclick={undoNoteWrite}
+                disabled={noteUndoBusy || !noteUndo}
+                class="flex items-center gap-1 rounded-lg bg-primary-500/20 px-2.5 py-1 text-[10px] font-bold text-primary-200 transition-all hover:bg-primary-500/30 active:scale-95 disabled:opacity-50"
+              >
+                <Icon name="undo" size={11} />
+                <span>{noteUndoBusy ? "Bezig…" : "Ongedaan maken"}</span>
+              </button>
+              <button
+                onclick={() => {
+                  currentPage.set("settings");
+                  isOpen = false;
+                }}
+                class="rounded-lg px-2.5 py-1 text-[10px] font-bold text-gray-400 transition-all hover:bg-surface-800 hover:text-gray-200 active:scale-95"
+              >
+                Bekijk AI Geheugen
+              </button>
+            </div>
           </div>
         {/if}
         {#if planChip}

@@ -6,6 +6,7 @@
    */
   import { untrack } from "svelte";
   import Icon from "#lib/components/Icon.svelte";
+  import { effectsTier } from "#lib/effects-tier.ts";
   import { personId } from "#lib/stores.ts";
   import { formatDate, getAbsences, getSchoolyears } from "#lib/api.ts";
   import { cacheGet, cacheRefresh } from "#lib/cache.ts";
@@ -21,6 +22,7 @@
   let failed = $state(false);
   // Ignore the answer of a load that a newer retry has overtaken.
   let loadToken = 0;
+  const fxLite = $derived($effectsTier !== "full");
 
   $effect(() => {
     const pid = $personId;
@@ -84,7 +86,7 @@
   }
 </script>
 
-<section class="card" aria-labelledby="absence-stats-title">
+<section class="card" class:lite={fxLite} aria-labelledby="absence-stats-title">
   <div class="head">
     <div class="titles">
       <p class="eyebrow"><Icon name="calendar" size={13} /> Schooljaar</p>
@@ -156,6 +158,8 @@
   .card {
     position: relative;
     overflow: hidden;
+    isolation: isolate;
+    contain: layout paint style;
     color: white;
     border-radius: 1.5rem;
     padding: clamp(1.1rem, 3.5vw, 1.5rem);
@@ -405,5 +409,21 @@
     .fallback button {
       transition: none;
     }
+  }
+  /* Lite tier: 40px backdrop blur is the most expensive paint in this card. */
+  .card.lite {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background:
+      radial-gradient(
+        70% 90% at 100% 0%,
+        rgb(56 189 248 / 0.07),
+        transparent 65%
+      ),
+      color-mix(in oklch, var(--color-surface-900), transparent 12%);
+  }
+  .card.lite .sk-feature,
+  .card.lite .sk-grid i {
+    animation: none;
   }
 </style>

@@ -120,9 +120,15 @@ pub fn trigger_test_notification(app: AppHandle) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        log::debug!("Test notification triggered (Desktop)");
+        use tauri_plugin_notification::NotificationExt;
+        app.notification()
+            .builder()
+            .title("Test Notificatie")
+            .body("Dit is een test van het Friday meldingen systeem!")
+            .show()
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(())
@@ -163,7 +169,7 @@ pub fn show_notification(
                             return;
                         }
                     };
-                    
+
                     // Create JStrings
                     let jni_title = match env.new_string(&title) {
                         Ok(s) => s,
@@ -181,7 +187,7 @@ pub fn show_notification(
                         Ok(s) => s,
                         Err(_) => return,
                     };
-                    
+
                     // Call the static method showNotification
                     let res = env.call_static_method(
                         &class,
@@ -206,13 +212,14 @@ pub fn show_notification(
         }).map_err(|e| e.to_string())?;
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        log::debug!(
-            "Notification triggered (Desktop): {:?} - {}",
-            notification_type,
-            title
-        );
+        use tauri_plugin_notification::NotificationExt;
+        let mut builder = app.notification().builder().title(title).body(message);
+        if let Some(extra) = extra {
+            builder = builder.extra("friday", extra);
+        }
+        builder.show().map_err(|e| e.to_string())?;
     }
 
     Ok(())
@@ -1063,4 +1070,212 @@ pub fn set_sync_interval(app: AppHandle, seconds: i64) -> Result<String, String>
         "set_sync_interval({}) is only supported on Android",
         clamped
     ))
+}
+
+/// Read a small JSON object from disk (missing/unreadable/non-object → None).
+fn read_json_object(path: &std::path::Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value.is_object().then_some(value)
+}
+
+#[cfg(target_os = "android")]
+fn android_sync_health(app: &AppHandle) -> Option<String> {
+    use jni::objects::JString;
+
+    let window = app
+        .get_webview_window("main")
+        .or_else(|| app.webview_windows().values().next().cloned())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    window
+        .with_webview(move |webview| {
+            #[cfg(target_os = "android")]
+            {
+                let _ = webview.jni_handle().exec(move |env, activity, _webview| {
+                    let res = env.call_method(
+                        &activity,
+                        "getSyncHealthJson",
+                        "()Ljava/lang/String;",
+                        &[],
+                    );
+
+                    let mut result = String::new();
+                    if let Ok(jni::objects::JValueGen::Object(obj)) = res {
+                        if !obj.is_null() {
+                            let value: Option<String> = {
+                                let jstring = unsafe {
+                                    JString::from_raw(obj.into_raw() as jni::sys::jstring)
+                                };
+                                env.get_string(&jstring).ok().map(|s| s.into())
+                            };
+                            if let Some(s) = value {
+                                result = s;
+                            }
+                        }
+                    } else if let Err(_) = res {
+                        if let Ok(true) = env.exception_check() {
+                            let _ = env.exception_clear();
+                        }
+                    }
+                    let _ = tx.send(result);
+                });
+            }
+        })
+        .ok()?;
+
+    rx.recv().ok()
+}
+
+/// Health snapshot for the "Meldingen komen te laat?" card (E1f).
+///
+/// Merges three cheap sources and never touches the keyring (this runs on the
+/// UI/WebView thread): Android permission/arming state from
+/// `MainActivity.getSyncHealthJson()`, the `:sync` process' own
+/// `sync_health.json`, and `tokens.json` metadata (mtime + expires_at only).
+#[tauri::command]
+pub fn get_sync_health(app: AppHandle) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    use serde_json::Value;
+    use tauri::Manager;
+
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+
+    let mut out = json!({
+        "supported": false,
+        "platform": std::env::consts::OS,
+        "canScheduleExactAlarms": Value::Null,
+        "ignoringBatteryOptimizations": Value::Null,
+        "postNotificationsGranted": Value::Null,
+        "dndAccessGranted": Value::Null,
+        "syncIntervalMinutes": Value::Null,
+        "nextAlarmAt": Value::Null,
+        "nightSleepEnabled": false,
+        "nightSleepStart": 22,
+        "nightSleepEnd": 7,
+        "lastSuccessAt": Value::Null,
+        "lastAttemptAt": Value::Null,
+        "lastError": Value::Null,
+        "consecutiveFailures": 0,
+        "lastNotifyAt": Value::Null,
+        "tokenExpiresAt": Value::Null,
+        "tokensJsonMtime": Value::Null,
+    });
+
+    #[cfg(target_os = "android")]
+    {
+        if let Some(raw) = android_sync_health(&app) {
+            if let Ok(kotlin) = serde_json::from_str::<Value>(&raw) {
+                if let (Some(dst), Some(src)) = (out.as_object_mut(), kotlin.as_object()) {
+                    for (key, value) in src {
+                        dst.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // SyncStateManager (Kotlin) writes to context.filesDir = app_data_dir/files.
+    // Keep the app_data_dir root as a fallback for older layouts.
+    let health = read_json_object(&data_dir.join("files").join("sync_health.json"))
+        .or_else(|| read_json_object(&data_dir.join("sync_health.json")));
+    if let Some(health) = health {
+        if let (Some(dst), Some(src)) = (out.as_object_mut(), health.as_object()) {
+            for key in [
+                "lastSuccessAt",
+                "lastAttemptAt",
+                "lastError",
+                "consecutiveFailures",
+                "lastNotifyAt",
+            ] {
+                if let Some(value) = src.get(key) {
+                    dst.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+    }
+
+    // tokens.json holds metadata only (no secrets). Read mtime + expiry, not the
+    // keyring: this command runs while the UI is visible.
+    let token_path = data_dir.join("tokens.json");
+    let mtime = token_path
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    out["tokensJsonMtime"] = json!(mtime);
+    let expires_at = read_json_object(&token_path).and_then(|v| {
+        v.get("expires_at")
+            .and_then(|e| e.as_str())
+            .map(|s| s.to_string())
+    });
+    out["tokenExpiresAt"] = json!(expires_at);
+
+    Ok(out)
+}
+
+/// Open the exact-alarm access screen (E1f card button). Android only.
+#[tauri::command]
+pub fn open_exact_alarm_settings(app: AppHandle) -> Result<(), String> {
+    let _ = &app;
+    #[cfg(target_os = "android")]
+    {
+        let window = app
+            .get_webview_window("main")
+            .or_else(|| app.webview_windows().values().next().cloned())
+            .ok_or_else(|| "No active window found".to_string())?;
+
+        window
+            .with_webview(move |webview| {
+                #[cfg(target_os = "android")]
+                {
+                    let _ = webview.jni_handle().exec(move |env, activity, _webview| {
+                        let res = env.call_method(&activity, "openExactAlarmSettings", "()V", &[]);
+                        if let Err(_) = res {
+                            if let Ok(true) = env.exception_check() {
+                                let _ = env.exception_clear();
+                            }
+                        }
+                    });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Open the battery-optimisation request/list screen (E1f card button). Android only.
+#[tauri::command]
+pub fn open_battery_optimization_settings(app: AppHandle) -> Result<(), String> {
+    let _ = &app;
+    #[cfg(target_os = "android")]
+    {
+        let window = app
+            .get_webview_window("main")
+            .or_else(|| app.webview_windows().values().next().cloned())
+            .ok_or_else(|| "No active window found".to_string())?;
+
+        window
+            .with_webview(move |webview| {
+                #[cfg(target_os = "android")]
+                {
+                    let _ = webview.jni_handle().exec(move |env, activity, _webview| {
+                        let res = env.call_method(
+                            &activity,
+                            "openBatteryOptimizationSettings",
+                            "()V",
+                            &[],
+                        );
+                        if let Err(_) = res {
+                            if let Ok(true) = env.exception_check() {
+                                let _ = env.exception_clear();
+                            }
+                        }
+                    });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }

@@ -8,6 +8,7 @@
  */
 
 import { openDB, type IDBPDatabase } from "idb";
+import { isDemoMode } from "./demo-mode.ts";
 import type { AiConfig, AiProviderType } from "./ai.ts";
 import type { AiMode } from "./ai-profile.ts";
 
@@ -56,6 +57,17 @@ export const DEFAULT_WEB_AI: WebAiStoredConfig = {
 /** Load stored config. The key is returned ONLY to in-memory callers that
  * forward it straight into the next fetch — never render or log it. */
 export async function loadWebAiConfig(): Promise<WebAiStoredConfig> {
+  // Scripted demo assistant: a visibly fake config, never a stored key.
+  if (isDemoMode()) {
+    return {
+      ...DEFAULT_WEB_AI,
+      provider: "openai_compatible",
+      baseUrl: "https://demo.invalid/v1",
+      model: "friday-demo-1",
+      enabled: true,
+      apiKey: "demo-key-not-real",
+    };
+  }
   try {
     const db = await getDb();
     const stored = (await db.get(STORE_NAME, CONFIG_KEY)) as
@@ -74,6 +86,7 @@ export async function loadWebAiConfig(): Promise<WebAiStoredConfig> {
 export async function saveWebAiConfig(
   partial: Partial<WebAiStoredConfig>,
 ): Promise<void> {
+  if (isDemoMode()) return;
   const current = await loadWebAiConfig();
   // Empty key field means "keep the stored one" (matches the Settings form,
   // which shows an empty field even when a key is stored).
@@ -89,6 +102,7 @@ export async function saveWebAiConfig(
 }
 
 export async function clearWebAiConfig(): Promise<void> {
+  if (isDemoMode()) return;
   try {
     const db = await getDb();
     await db.delete(STORE_NAME, CONFIG_KEY);

@@ -14,6 +14,14 @@
  * - Tier C (auth/AI/export): dedicated methods below.
  */
 
+import {
+  isWebServerDown,
+  noteWebServerFailure,
+  noteWebServerSuccess,
+  probeServerHealth,
+} from "./web-circuit.ts";
+import { demoSessionTokens, isDemoMode } from "./demo-mode.ts";
+
 // Tokens live in the browser (IndexedDB via cache.ts patterns). The backend
 // never sees them except as a per-request Authorization header.
 export interface SessionTokens {
@@ -96,6 +104,10 @@ function retryAfterMs(res: Response): number | undefined {
 export const SERVER_STARTING_MESSAGE =
   "De server wordt opgestart, even geduld…";
 
+/** Dutch message when the circuit breaker says the API is unreachable. */
+export const SERVER_UNREACHABLE_MESSAGE =
+  "Server niet bereikbaar. Probeer het over een minuut opnieuw.";
+
 /** 502/503/504 from the API origin, or no response at all (status 0). */
 export function isServerStartingStatus(status: number): boolean {
   return status === 0 || status === 502 || status === 503 || status === 504;
@@ -105,8 +117,76 @@ export function isServerStartingError(e: unknown): boolean {
   return e instanceof WebApiError && isServerStartingStatus(e.status);
 }
 
+/**
+ * Faal meteen (Dutch 503) wanneer de breaker open staat. Schrijfacties
+ * gebruiken dit zodat niets stil in een wachtrij belandt; leesacties vallen
+ * in `withOffline` terug op hun bewaarde kopie.
+ */
+export function assertServerOnline(): void {
+  if (isWebServerDown()) {
+    throw new WebApiError(503, SERVER_UNREACHABLE_MESSAGE);
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function timeoutSignal(ms: number): AbortSignal | undefined {
+  try {
+    return typeof AbortSignal !== "undefined" && "timeout" in AbortSignal
+      ? AbortSignal.timeout(ms)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Every web-api fetch goes through here so the circuit breaker sees one
+ * failure per attempt. A 401/429 (or any non-5xx response) proves the server
+ * is reachable and resets the failure count; only network errors, timeouts and
+ * status 0/502/503/504 count as failures. External aborts (user pressed stop)
+ * are never counted.
+ */
+async function apiFetch(
+  input: Parameters<typeof fetch>[0],
+  init: RequestInit = {},
+  opts: { timeoutMs?: number | null; bypassBreaker?: boolean } = {},
+): Promise<Response> {
+  // Login is an explicit user action and keeps its own cold-start retries;
+  // every other call fails fast while the breaker is open.
+  if (!opts.bypassBreaker) assertServerOnline();
+  const external = init.signal ?? undefined;
+  // Only the short JSON calls get a timeout; uploads/downloads and the AI
+  // stream keep their old no-total-timeout behavior.
+  const timeout =
+    external || !opts.timeoutMs ? undefined : timeoutSignal(opts.timeoutMs);
+  try {
+    const res = await fetch(input, { ...init, signal: external ?? timeout });
+    if (isServerStartingStatus(res.status)) {
+      noteWebServerFailure(
+        new WebApiError(res.status, SERVER_UNREACHABLE_MESSAGE),
+      );
+    } else {
+      noteWebServerSuccess();
+    }
+    return res;
+  } catch (e) {
+    // A user/provider abort says nothing about server reachability.
+    if (!external?.aborted) noteWebServerFailure(e);
+    throw e;
+  }
+}
+
+/** `GET <base>/health`, without auth and without the cold-start retry loop. */
+export function apiHealthUrl(): string {
+  return `${apiBase().replace(/\/$/, "")}/health`;
+}
+
+/** Probeer de API-origin; sluit de breaker bij een bereikbare server. */
+export function probeWebServerHealth(): Promise<boolean> {
+  return probeServerHealth(apiHealthUrl());
 }
 
 /** Backoff steps (~3-5 s) totalling ~60 s of sleep; with request time on top
@@ -125,10 +205,23 @@ export async function withServerStartingRetry<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
+    // Open breaker: do not keep hammering a sleeping instance. Reads fall back
+    // to their saved copy; login/refresh keep their own semantics (the caller
+    // gets a clear Dutch 503 and can retry when the user asks).
+    assertServerOnline();
     try {
       return await fn();
     } catch (e) {
       if (!isServerStartingError(e)) throw e;
+      // Two consecutive connectivity failures trip the breaker inside
+      // `apiFetch`; stop the cold-start loop immediately.
+      if (isWebServerDown()) {
+        throw new WebApiError(
+          503,
+          SERVER_UNREACHABLE_MESSAGE,
+          e instanceof WebApiError ? e.ref : undefined,
+        );
+      }
       const wait = COLD_START_DELAYS_MS.at(attempt);
       if (wait === undefined) {
         if (e instanceof WebApiError && e.message !== SERVER_STARTING_MESSAGE)
@@ -280,15 +373,21 @@ export class WebBackend implements Backend {
     for (let attempt = 0; ; attempt++) {
       let res: Response;
       try {
-        res = await fetch(`${this.base}/auth/login`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ school, username, password }),
-        });
-      } catch {
+        res = await apiFetch(
+          `${this.base}/auth/login`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ school, username, password }),
+          },
+          { timeoutMs: 30_000, bypassBreaker: true },
+        );
+      } catch (e) {
         const wait = COLD_START_DELAYS_MS.at(attempt);
         if (wait === undefined)
-          throw new WebApiError(0, SERVER_STARTING_MESSAGE);
+          throw e instanceof WebApiError
+            ? new WebApiError(0, SERVER_STARTING_MESSAGE)
+            : e;
         await sleep(wait);
         continue;
       }
@@ -325,12 +424,16 @@ export class WebBackend implements Backend {
   ): Promise<Uint8Array | null> {
     let res: Response;
     try {
-      res = await fetch(`${this.base}/magister/${path.replace(/^\//, "")}`, {
-        headers: {
-          Authorization: `Bearer ${tokens.accessToken}`,
-          "X-Magister-Endpoint": tokens.apiEndpoint,
+      res = await apiFetch(
+        `${this.base}/magister/${path.replace(/^\//, "")}`,
+        {
+          headers: {
+            Authorization: `Bearer ${tokens.accessToken}`,
+            "X-Magister-Endpoint": tokens.apiEndpoint,
+          },
         },
-      });
+        { timeoutMs: null },
+      );
     } catch {
       // No response at all: waking free-tier instance or offline. The
       // caller (web-session) retries these with backoff.
@@ -355,7 +458,7 @@ export class WebBackend implements Backend {
   ): Promise<T> {
     let res: Response;
     try {
-      res = await fetch(`${this.base}/ai/${op}`, {
+      res = await apiFetch(`${this.base}/ai/${op}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -392,7 +495,7 @@ export class WebBackend implements Backend {
   }> {
     let res: Response;
     try {
-      res = await fetch(`${this.base}/ai/chat`, {
+      res = await apiFetch(`${this.base}/ai/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -483,16 +586,20 @@ export class WebBackend implements Backend {
   ): Promise<T> {
     let res: Response;
     try {
-      res = await fetch(`${this.base}/magister/${path.replace(/^\//, "")}`, {
-        method,
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          Authorization: `Bearer ${tokens.accessToken}`,
-          "X-Magister-Endpoint": tokens.apiEndpoint,
+      res = await apiFetch(
+        `${this.base}/magister/${path.replace(/^\//, "")}`,
+        {
+          method,
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            Authorization: `Bearer ${tokens.accessToken}`,
+            "X-Magister-Endpoint": tokens.apiEndpoint,
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
         },
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
+        { timeoutMs: 30_000 },
+      );
     } catch {
       // No response at all: waking free-tier instance or offline. The
       // caller (web-session) retries these with backoff.
@@ -527,15 +634,19 @@ export class WebBackend implements Backend {
   ): Promise<T> {
     let res: Response;
     try {
-      res = await fetch(`${this.base}/magister/${path.replace(/^\//, "")}`, {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          Authorization: `Bearer ${tokens.accessToken}`,
-          "X-Magister-Endpoint": tokens.apiEndpoint,
+      res = await apiFetch(
+        `${this.base}/magister/${path.replace(/^\//, "")}`,
+        {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            Authorization: `Bearer ${tokens.accessToken}`,
+            "X-Magister-Endpoint": tokens.apiEndpoint,
+          },
+          body: form,
         },
-        body: form,
-      });
+        { timeoutMs: null },
+      );
     } catch {
       throw new WebApiError(0, SERVER_STARTING_MESSAGE);
     }
@@ -560,14 +671,18 @@ export class WebBackend implements Backend {
   async refresh(tokens: SessionTokens): Promise<SessionTokens> {
     let res: Response;
     try {
-      res = await fetch(`${this.base}/auth/refresh`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          refreshToken: tokens.refreshToken,
-          apiEndpoint: tokens.apiEndpoint,
-        }),
-      });
+      res = await apiFetch(
+        `${this.base}/auth/refresh`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            refreshToken: tokens.refreshToken,
+            apiEndpoint: tokens.apiEndpoint,
+          }),
+        },
+        { timeoutMs: 30_000 },
+      );
     } catch {
       // No response at all: waking free-tier instance or offline. The
       // caller (web-session) retries these with backoff. (A 502/503/504
@@ -588,19 +703,96 @@ export class WebBackend implements Backend {
   async logout(tokens: SessionTokens): Promise<void> {
     // Stateless server: nothing to invalidate. Best-effort notify only.
     try {
-      await fetch(`${this.base}/auth/logout`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refreshToken: tokens.refreshToken }),
-      });
+      await apiFetch(
+        `${this.base}/auth/logout`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refreshToken: tokens.refreshToken }),
+        },
+        { timeoutMs: 10_000 },
+      );
     } catch {
       // Logout must succeed locally even when offline.
     }
   }
 }
 
+/**
+ * Demo backend (D6): the third implementation of the backend contract.
+ *
+ * It extends `WebBackend` so it structurally satisfies every caller, but all
+ * Magister/AI methods answer from the lazy-loaded fixture chunk. No method ever
+ * reaches `fetch` or the web-api; tokens are fake and only drive the same code
+ * path as the web build. The fixture import is dynamic so normal app starts
+ * never load the demo chunk.
+ */
+export class DemoBackend extends WebBackend {
+  override readonly kind = "web" as const;
+
+  override async login(): Promise<PasswordLoginResult> {
+    return { tokens: demoSessionTokens(), accountId: "demo-account" };
+  }
+
+  override async magister<T>(
+    _tokens: SessionTokens,
+    method: MagisterMethod,
+    path: string,
+    body?: unknown,
+  ): Promise<T> {
+    const { demoMagister } = await import("./demo/fixtures.ts");
+    return demoMagister<T>(method, path, body);
+  }
+
+  override async magisterBytes(): Promise<Uint8Array | null> {
+    // No fake photos: the profile avatar shows the initial instead.
+    return null;
+  }
+
+  override async magisterForm<T>(
+    _tokens: SessionTokens,
+    path: string,
+    _form: FormData,
+  ): Promise<T> {
+    const { demoMagister } = await import("./demo/fixtures.ts");
+    return demoMagister<T>("POST", path);
+  }
+
+  override async aiProxy<T>(op: string, body: unknown): Promise<T> {
+    const { demoAiProxy } = await import("./demo/fixtures.ts");
+    return demoAiProxy(op, body) as T;
+  }
+
+  override async aiProxyStreamChat(
+    body: unknown,
+    opts: {
+      signal?: AbortSignal;
+      onText: (delta: string) => void;
+    },
+  ): Promise<{
+    content: string;
+    toolCalls: Array<{ id: string; name: string; arguments: unknown }>;
+  }> {
+    const { demoAiAnswerFor } = await import("./demo/fixtures.ts");
+    if (opts.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const content = demoAiAnswerFor(body);
+    // Plain scripted answer: no tools, no key, no network.
+    opts.onText(content);
+    return { content, toolCalls: [] };
+  }
+
+  override async refresh(tokens: SessionTokens): Promise<SessionTokens> {
+    return tokens;
+  }
+
+  override async logout(): Promise<void> {
+    // Stateless demo: nothing to invalidate.
+  }
+}
+
 /** Feature-detect the Tauri runtime (same check +layout.svelte already uses). */
 export function currentBackend(): Backend {
+  if (isDemoMode()) return new DemoBackend();
   if (
     typeof window !== "undefined" &&
     (window as unknown as { __TAURI__?: unknown }).__TAURI__

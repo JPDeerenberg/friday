@@ -436,6 +436,56 @@ test("second overflow still throws", async () => {
   await assert.rejects(runToolLoop(out), /maximum context/);
 });
 
+test("token limit (413) trims history and retries once", async () => {
+  const many: LoopChatMessage[] = [{ role: "system", content: "s" }];
+  for (let i = 0; i < 10; i++)
+    many.push({ role: "user", content: `vraag ${i}` });
+  const seenLengths: number[] = [];
+  const out = await baseDeps({
+    initialMessages: many,
+    chat: async (msgs) => {
+      seenLengths.push(msgs.length);
+      if (seenLengths.length === 1)
+        throw new StatusError(
+          413,
+          "AI-fout (413): Request too large for model openai/gpt-oss-120b",
+        );
+      return { content: "klaar", toolCalls: [] };
+    },
+  });
+  const r = await runToolLoop(out);
+  assert.strictEqual(r.content, "klaar");
+  assert.ok(seenLengths[1] < seenLengths[0], "history trimmed before retry");
+});
+
+test("assistant replay keeps the provider thought signature", async () => {
+  const seen: LoopChatMessage[][] = [];
+  const out = await baseDeps({
+    chat: async (msgs) => {
+      seen.push(structuredClone(msgs));
+      if (msgs.some((m) => m.role === "tool"))
+        return { content: "klaar", toolCalls: [] };
+      return {
+        content: "",
+        toolCalls: [
+          {
+            id: "fc_0",
+            name: "get_grades",
+            arguments: {},
+            thoughtSignature: "sig-abc",
+          },
+        ],
+      };
+    },
+    executeTool: async () => ({ ok: true as const, data: { grades: [] } }),
+  });
+  const r = await runToolLoop(out);
+  assert.strictEqual(r.content, "klaar");
+  const assistant = seen[1].find((m) => m.role === "assistant");
+  assert.ok(assistant?.tool_calls);
+  assert.strictEqual(assistant.tool_calls[0].thoughtSignature, "sig-abc");
+});
+
 test("trimHistory keeps system + tail", () => {
   const msgs: LoopChatMessage[] = [{ role: "system", content: "s" }];
   for (let i = 0; i < 6; i++) msgs.push({ role: "user", content: `${i}` });

@@ -81,6 +81,14 @@
 </div>
 
 <style>
+  /* Untrusted Magister HTML: paint containment keeps absolutely positioned
+     content inside this block, isolation blocks blend/mix blending with the
+     app chrome and overflow clips anything that still tries to escape. */
+  .magister-content {
+    contain: paint;
+    isolation: isolate;
+    overflow: hidden;
+  }
   .magister-content :global(b), .magister-content :global(strong) {
     color: white;
     font-weight: 800;

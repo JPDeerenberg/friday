@@ -520,7 +520,7 @@
             Laden...
           </p>
         {:else}
-          {#each folders as folder}
+          {#each folders as folder (folder.id)}
             <button
               onclick={() => selectFolder(folder)}
               class="w-full flex items-center justify-between px-3 py-2.5 rounded-m3-md text-label-medium transition-all {selectedFolder?.id ===
@@ -641,7 +641,7 @@
         <div
           class="md:hidden flex gap-1.5 overflow-x-auto no-scrollbar px-4 py-2 border-b border-surface-700/20 bg-surface-900/40 shrink-0"
         >
-          {#each folders as folder}
+          {#each folders as folder (folder.id)}
             <button
               onclick={() => selectFolder(folder)}
               class="flex items-center gap-1.5 px-3 py-1.5 rounded-m3-sm text-label-medium whitespace-nowrap shrink-0 transition-all {selectedFolder?.id ===
@@ -767,7 +767,7 @@
             <p class="text-gray-600 text-body-medium">Geen berichten</p>
           </div>
         {:else}
-          {#each filteredMessages() as msg}
+          {#each filteredMessages() as msg (msg.id)}
             <button
               onclick={() => openMessage(msg)}
               class="w-full text-left px-4 py-3.5 border-b border-surface-800/40 transition-all active:bg-surface-800/50 group {selectedMessage?.id ===

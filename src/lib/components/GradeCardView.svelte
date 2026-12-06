@@ -16,6 +16,7 @@
     type CardData,
   } from "#lib/cards.ts";
   import Icon from "#lib/components/Icon.svelte";
+  import { effectsTier } from "#lib/effects-tier.ts";
   import { tilt } from "#lib/tilt.ts";
 
   let {
@@ -48,6 +49,11 @@
   const meta = $derived(RARITY_META[card.rarity]);
   const shapes = $derived(artShapes(card.seed, card.rarity));
   const mini = $derived(scale < 8);
+  // Single source of truth: the caller's `lite` hint plus the shared effects
+  // tier. `off` (OS reduced motion / future "Minder effecten") also stops the
+  // ambient loops. Nothing changes while the tier is `full`.
+  const fxLite = $derived(lite || $effectsTier !== "full");
+  const fxCalm = $derived(calm || mini || $effectsTier === "off");
 
   // Deterministic decoration that only depends on the seed.
   const sparkles = $derived.by(() => {
@@ -113,18 +119,18 @@
 
 <div
   class="card r-{card.rarity} {className}"
-  class:calm={calm || mini}
-  class:lite
+  class:calm={fxCalm}
+  class:lite={fxLite}
   class:shiny={card.shiny}
   class:down={faceDown}
   class:flip-anim={animateFlip}
   class:celebrate
   style="font-size:{scale}px; --h:{card.hue}; --c1:{meta.color}; --c2:{meta.color2};"
-  use:tilt={{ enabled: tiltOn && !calm }}
+  use:tilt={{ enabled: tiltOn && !fxCalm }}
   role="img"
   aria-label={label}
 >
-  <div class="tiltwrap" class:tilting={tiltOn && !calm}>
+  <div class="tiltwrap" class:tilting={tiltOn && !fxCalm}>
     <div class="inner">
       <!-- ============ FRONT ============ -->
       <div class="face front">
@@ -296,6 +302,9 @@
     width: 16em;
     height: 22.4em;
     perspective: 70em;
+    /* Layout containment only: paint containment would clip the card glow. */
+    contain: layout style;
+    isolation: isolate;
     -webkit-tap-highlight-color: transparent;
     user-select: none;
   }
@@ -305,9 +314,8 @@
     transform-style: preserve-3d;
     transform: rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg));
   }
-  .tiltwrap.tilting {
-    will-change: transform;
-  }
+  /* No permanent `will-change` on `.tilting`: the animated transform already
+     promotes the layer, and the class stays on for the whole revealed card. */
   .inner {
     position: absolute;
     inset: 0;
@@ -328,6 +336,7 @@
     backface-visibility: hidden;
     -webkit-backface-visibility: hidden;
     isolation: isolate;
+    contain: layout paint style;
     /*
      * WebKitGTK (the Linux desktop webview) ignores `backface-visibility` here:
      * because the flip lives in a flattened 3D context, the back face keeps
@@ -381,6 +390,7 @@
     z-index: 0;
     overflow: hidden;
     border-radius: inherit;
+    contain: layout paint style;
     pointer-events: none;
   }
   .halo {
@@ -461,7 +471,7 @@
   }
   .bolt {
     stroke-dasharray: 6 4;
-    filter: drop-shadow(0 0 3px var(--c1));
+    stroke-width: 3;
     animation: bolt 1.3s steps(2, end) infinite;
   }
   .tex,
@@ -813,6 +823,19 @@
   }
   .r-episch .frame,
   .r-legendarisch .frame {
+    background-size: 200% 200%;
+  }
+  /* `background-position` animation re-rasters the gradient every frame. A
+     static oversized copy moved with `transform` stays on the compositor. */
+  .r-episch .frame::before,
+  .r-legendarisch .frame::before {
+    content: "";
+    position: absolute;
+    inset: -60%;
+    border-radius: inherit;
+    background: inherit;
+    background-size: 200% 200%;
+    pointer-events: none;
     animation: frame-shift 4s linear infinite;
   }
   .r-episch .tex {
@@ -897,7 +920,6 @@
       #f093fb,
       #ff5f6d
     );
-    animation: hue-spin 6s linear infinite;
   }
   .r-speciaal .holo,
   .r-zeldzaam .holo,
@@ -962,7 +984,8 @@
     animation: glitch-art 3.4s steps(1, end) infinite;
   }
 
-  /* shiny: rainbow sparkle layer + a holo edge */
+  /* Shiny: rainbow sparkle layer + a holo edge. The hue cycle is a static
+     hue-rotated copy cross-fading on opacity, not an animated filter. */
   .shiny .frame {
     background: conic-gradient(
       from 0deg,
@@ -972,7 +995,21 @@
       #fff,
       var(--c1)
     );
-    animation: hue-spin 5s linear infinite;
+  }
+  .r-mythisch .frame::before,
+  .shiny .frame::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: inherit;
+    filter: hue-rotate(160deg) saturate(1.15);
+    opacity: 0;
+    pointer-events: none;
+    animation: hue-crossfade 6s linear infinite;
+  }
+  .shiny .frame::before {
+    animation-duration: 5s;
   }
   .sparkles {
     position: absolute;
@@ -995,7 +1032,6 @@
       0% 50%,
       38% 38%
     );
-    filter: drop-shadow(0 0 0.3em #fff);
     animation: twinkle 2.4s ease-in-out infinite;
   }
 
@@ -1027,6 +1063,16 @@
   .lite .grain {
     display: none;
   }
+  /* Animated pseudo layers (pan / hue / flash / holo sweep) are the first
+     thing to go on a slow phone; the static card design stays intact. */
+  .lite .frame::before,
+  .lite .frame::after,
+  .lite .holo::after,
+  .calm .frame::before,
+  .calm .frame::after,
+  .calm .holo::after {
+    display: none;
+  }
 
   /* ---------- reveal celebration (one-shot) ---------- */
   .celebrate .value {
@@ -1035,10 +1081,29 @@
   .celebrate .halo {
     animation: halo-pop 1s ease-out both;
   }
-  .celebrate .holo {
+  .celebrate .holo::after {
+    content: "";
+    position: absolute;
+    inset: -35%;
+    background: linear-gradient(
+      115deg,
+      transparent 38%,
+      rgba(255, 255, 255, 0.5) 48%,
+      rgba(120, 255, 255, 0.32) 52%,
+      transparent 62%
+    );
+    opacity: 0;
+    pointer-events: none;
     animation: holo-sweep 1.1s ease-out both;
   }
-  .celebrate .frame {
+  .celebrate .frame::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: #fff;
+    opacity: 0;
+    pointer-events: none;
     animation: frame-flash 0.85s ease-out both;
   }
 
@@ -1067,8 +1132,11 @@
     }
   }
   @keyframes frame-shift {
-    to {
-      background-position: 200% 200%;
+    0% {
+      transform: translate3d(-16%, -16%, 0);
+    }
+    100% {
+      transform: translate3d(16%, 16%, 0);
     }
   }
   @keyframes spin-rays {
@@ -1084,9 +1152,13 @@
       transform: translate(6%, 5%) scale(1.15);
     }
   }
-  @keyframes hue-spin {
-    to {
-      filter: hue-rotate(360deg);
+  @keyframes hue-crossfade {
+    0%,
+    100% {
+      opacity: 0;
+    }
+    50% {
+      opacity: 1;
     }
   }
   @keyframes twinkle {
@@ -1114,12 +1186,10 @@
     0% {
       transform: scale(1.45) translateY(-0.06em);
       opacity: 0;
-      filter: blur(0.05em);
     }
     55% {
       transform: scale(0.97) translateY(0);
       opacity: 1;
-      filter: blur(0);
     }
     100% {
       transform: scale(1);
@@ -1142,26 +1212,26 @@
   }
   @keyframes holo-sweep {
     0% {
-      background-position: 0% 0%;
+      transform: translate3d(-40%, 0, 0);
       opacity: 0;
     }
     30% {
       opacity: 0.95;
     }
     100% {
-      background-position: 100% 100%;
-      opacity: 0.42;
+      transform: translate3d(40%, 0, 0);
+      opacity: 0;
     }
   }
   @keyframes frame-flash {
     0% {
-      filter: brightness(2.4) saturate(0.4);
+      opacity: 0.9;
     }
     28% {
-      filter: brightness(1.5) saturate(1.4);
+      opacity: 0.45;
     }
     100% {
-      filter: none;
+      opacity: 0;
     }
   }
   @keyframes glitch-jitter {

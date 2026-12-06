@@ -20,6 +20,7 @@ import {
   escapeNotes,
   formatNotesBlock,
   normalizeNotes,
+  noteChangePreview,
 } from "./ai-notes.ts";
 
 test("skeleton has all sections", () => {
@@ -86,6 +87,20 @@ test("escape strips the delimiter case-insensitively", () => {
     escapeNotes("normale <b>tekst</b>"),
     "normale <b>tekst</b>",
   );
+});
+
+test("note change preview names the new line for the undo toast", () => {
+  const before = "## Voorkeuren\n- oud";
+  const after = `${before}\n- houdt van wiskunde`;
+  assert.strictEqual(noteChangePreview(before, after), "houdt van wiskunde");
+  assert.strictEqual(noteChangePreview("a", "a"), null);
+  assert.strictEqual(
+    noteChangePreview("## A\n- oud", "## A\n- nieuw"),
+    "nieuw",
+  );
+  const long = noteChangePreview(before, `${before}\n- ${"x".repeat(200)}`, 20);
+  assert.ok(long !== null && long.length <= 20, String(long));
+  assert.ok(long!.endsWith("…"));
 });
 
 test("prompt block is byte-identical to the Rust twin", () => {

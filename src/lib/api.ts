@@ -11,26 +11,53 @@ import {
 import * as tierB from "./web-tier-b.ts";
 import {
   clearOffline,
+  clearRangeProgress,
   hasFile,
   isOfflineEnabled,
   loadDownloadedPath,
+  loadRange,
+  loadRangeProgress,
   MAX_OFFLINE_FILE_BYTES,
   loadFile,
   loadItem,
+  noteServerWrite,
   saveDownloadedPath,
   saveFile,
+  saveRangeProgress,
   updateStored,
   withOffline,
-  withOfflineRange,
+  withOfflineMeta,
+  withOfflineRangeMeta,
 } from "./offline.ts";
+import type {
+  OfflineOptions,
+  OfflineRangeFetch,
+  OfflineResult,
+} from "./offline.ts";
+import {
+  mergeAssignmentsById,
+  type AttachmentPrefetchStatus,
+} from "./offline-policy.ts";
 import {
   clearGradeMemory,
   forgetHiddenGrade,
   restoreHiddenGrades,
 } from "./hidden-grades.ts";
-import type { SessionTokens } from "./backend.ts";
+import { assertServerOnline, type SessionTokens } from "./backend.ts";
+import { isDemoMode } from "./demo-mode.ts";
 import type { DownloadOutcome } from "./attachments.ts";
 import { registerTeacherNames } from "./teachers.ts";
+import { normalizeSyncHealth, type SyncHealth } from "./sync-health.ts";
+import {
+  getDefaultNotifyAdapter,
+  isAndroidTauri,
+  type NotifyShowResult,
+} from "./notify-adapters.ts";
+import type {
+  NotifyEvent,
+  NotifyEventType,
+  NotifyPage,
+} from "./notify-diff.ts";
 
 export type { DownloadOutcome } from "./attachments.ts";
 import type {
@@ -58,9 +85,12 @@ import type {
 // Sanitize HTML fields at the boundary where remote data enters the frontend.
 // Every {@html} call site downstream receives already-safe markup.
 
-/** True outside the Tauri runtime (browser/PWA build). */
+/** True outside the Tauri runtime (browser/PWA build) or inside demo mode. */
 export function isWebBuild(): boolean {
-  return typeof window !== "undefined" && !(window as any).__TAURI__;
+  return (
+    isDemoMode() ||
+    (typeof window !== "undefined" && !(window as any).__TAURI__)
+  );
 }
 
 /** Stored web session or a Dutch "not logged in" error. */
@@ -68,6 +98,23 @@ async function wtokens(): Promise<SessionTokens> {
   const t = await loadWebSession();
   if (!t) throw new Error("Niet ingelogd.");
   return t;
+}
+
+/**
+ * Na een geslaagde schrijfactie lezen we kort live-first, zodat een volgende
+ * paginaverversing niet uit een oude bewaarde kopie komt.
+ */
+function afterWrite<T>(p: Promise<T>): Promise<T> {
+  return p.then((value) => {
+    noteServerWrite();
+    return value;
+  });
+}
+
+/** Schrijfacties nooit stil in een wachtrij: bij een open breaker meteen
+ *  een Nederlandse melding, zodat de gebruiker weet dat niets is verstuurd. */
+function guardWrite(): void {
+  assertServerOnline();
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -477,56 +524,63 @@ export async function createCalendarEvent(params: {
   inhoud?: string;
   eventType?: number;
 }): Promise<void> {
+  guardWrite();
   if (isWebBuild()) {
-    return tierB.webCreateCalendarEvent(
-      sessionTierA(),
-      await wtokens(),
-      params.personId,
-      {
-        start: params.start,
-        einde: params.einde,
-        duurtHeleDag: params.duurtHeleDag,
-        omschrijving: params.omschrijving,
-        lokatie: params.lokatie,
-        inhoud: params.inhoud,
-        eventType: params.eventType,
-      },
+    return afterWrite(
+      tierB.webCreateCalendarEvent(
+        sessionTierA(),
+        await wtokens(),
+        params.personId,
+        {
+          start: params.start,
+          einde: params.einde,
+          duurtHeleDag: params.duurtHeleDag,
+          omschrijving: params.omschrijving,
+          lokatie: params.lokatie,
+          inhoud: params.inhoud,
+          eventType: params.eventType,
+        },
+      ),
     );
   }
-  return invoke("create_calendar_event", {
-    personId: params.personId,
-    start: params.start,
-    einde: params.einde,
-    duurtHeleDag: params.duurtHeleDag,
-    omschrijving: params.omschrijving,
-    lokatie: params.lokatie,
-    inhoud: params.inhoud,
-    eventType: params.eventType,
-  });
+  return afterWrite(
+    invoke("create_calendar_event", {
+      personId: params.personId,
+      start: params.start,
+      einde: params.einde,
+      duurtHeleDag: params.duurtHeleDag,
+      omschrijving: params.omschrijving,
+      lokatie: params.lokatie,
+      inhoud: params.inhoud,
+      eventType: params.eventType,
+    }),
+  );
 }
 
 export async function updateCalendarEvent(
   selfUrl: string,
   eventJson: string,
 ): Promise<void> {
+  guardWrite();
   if (isWebBuild())
-    return tierB.webUpdateCalendarEvent(
-      sessionTierA(),
-      await wtokens(),
-      selfUrl,
-      eventJson,
+    return afterWrite(
+      tierB.webUpdateCalendarEvent(
+        sessionTierA(),
+        await wtokens(),
+        selfUrl,
+        eventJson,
+      ),
     );
-  return invoke("update_calendar_event", { selfUrl, eventJson });
+  return afterWrite(invoke("update_calendar_event", { selfUrl, eventJson }));
 }
 
 export async function deleteCalendarEvent(selfUrl: string): Promise<void> {
+  guardWrite();
   if (isWebBuild())
-    return tierB.webDeleteCalendarEvent(
-      sessionTierA(),
-      await wtokens(),
-      selfUrl,
+    return afterWrite(
+      tierB.webDeleteCalendarEvent(sessionTierA(), await wtokens(), selfUrl),
     );
-  return invoke("delete_calendar_event", { selfUrl });
+  return afterWrite(invoke("delete_calendar_event", { selfUrl }));
 }
 
 export async function toggleCalendarEventDone(
@@ -692,11 +746,10 @@ export async function getMessageAttachments(
 export async function uploadMessageAttachment(
   file: File,
 ): Promise<MessageAttachmentRef> {
+  guardWrite();
   if (isWebBuild())
-    return tierB.webUploadMessageAttachment(
-      sessionTierA(),
-      await wtokens(),
-      file,
+    return afterWrite(
+      tierB.webUploadMessageAttachment(sessionTierA(), await wtokens(), file),
     );
   const bytes = new Uint8Array(await file.arrayBuffer());
   const headers: Record<string, string> = {
@@ -706,6 +759,7 @@ export async function uploadMessageAttachment(
   const uploaded = (await invoke("upload_message_attachment_bytes", bytes, {
     headers,
   })) as { id: number; naam: string; type?: string };
+  noteServerWrite();
   return {
     id: uploaded.id,
     naam: uploaded.naam || file.name,
@@ -725,51 +779,65 @@ export async function sendMessage(params: {
   relatedMessageId?: number;
   attachments: MessageAttachmentRef[];
 }): Promise<void> {
+  guardWrite();
   if (isWebBuild())
-    return tierB.webSendMessage(sessionTierA(), await wtokens(), params);
-  return invoke("send_message", params);
+    return afterWrite(
+      tierB.webSendMessage(sessionTierA(), await wtokens(), params),
+    );
+  return afterWrite(invoke("send_message", params));
 }
 
 export async function markMessagesAsRead(
   messageIds: number[],
   read: boolean,
 ): Promise<void> {
+  guardWrite();
   if (isWebBuild())
-    return tierB.webMarkMessagesAsRead(
-      sessionTierA(),
-      await wtokens(),
-      messageIds,
-      read,
+    return afterWrite(
+      tierB.webMarkMessagesAsRead(
+        sessionTierA(),
+        await wtokens(),
+        messageIds,
+        read,
+      ),
     );
-  return invoke("mark_messages_as_read", { messageIds, read });
+  return afterWrite(invoke("mark_messages_as_read", { messageIds, read }));
 }
 
 export async function moveMessagesToFolder(
   messageIds: number[],
   folderId: number,
 ): Promise<void> {
+  guardWrite();
   if (isWebBuild())
-    return tierB.webMoveMessagesToFolder(
-      sessionTierA(),
-      await wtokens(),
-      messageIds,
-      folderId,
+    return afterWrite(
+      tierB.webMoveMessagesToFolder(
+        sessionTierA(),
+        await wtokens(),
+        messageIds,
+        folderId,
+      ),
     );
-  return invoke("move_messages_to_folder", { messageIds, folderId });
+  return afterWrite(
+    invoke("move_messages_to_folder", { messageIds, folderId }),
+  );
 }
 
 export async function deleteMessages(
   messageIds: number[],
   areConcepts: boolean,
 ): Promise<void> {
+  guardWrite();
   if (isWebBuild())
-    return tierB.webDeleteMessages(
-      sessionTierA(),
-      await wtokens(),
-      messageIds,
-      areConcepts,
+    return afterWrite(
+      tierB.webDeleteMessages(
+        sessionTierA(),
+        await wtokens(),
+        messageIds,
+        areConcepts,
+      ),
     );
-  return invoke("delete_messages", { messageIds, areConcepts });
+  return afterWrite(invoke("delete_messages", { messageIds, areConcepts }));
 }
 
 export async function searchContacts(
@@ -791,15 +859,55 @@ async function getAssignmentsLive(
   personId: number,
   start: string,
   end: string,
-): Promise<Assignment[]> {
-  if (isWebBuild())
-    return tierB.webGetAssignments(
+): Promise<Assignment[] | OfflineRangeFetch<Assignment>> {
+  if (isWebBuild()) {
+    const startDay = formatDate(start);
+    const endDay = formatDate(end);
+    // Hervat waar de vorige ronde stopte (E4.4). Een volledige ronde wist de
+    // voortgang; een gedeeltelijke bewaart alleen de pagina's die binnenkwamen.
+    const progress = await loadRangeProgress(
+      "assignments",
+      personId,
+      startDay,
+      endDay,
+    );
+    const result = await tierB.webFetchAssignmentItems(
       sessionTierA(),
       await wtokens(),
       personId,
       start,
       end,
+      { skip: progress && !progress.complete ? progress.nextSkip : 0 },
     );
+    // Een hervatte ronde begon bij pagina k: de eerder bewaarde pagina's
+    // horen bij het resultaat, anders zou een "complete" save ze opruimen.
+    const resumed = !!progress && progress.nextSkip > 0;
+    const mergeStored = async (fresh: Assignment[]): Promise<Assignment[]> => {
+      const stored = await loadRange<Assignment>(
+        "assignments",
+        personId,
+        startDay,
+        endDay,
+      );
+      return mergeAssignmentsById(
+        stored?.items ?? [],
+        fresh.map(sanitizeAssignment),
+      );
+    };
+    if (result.complete) {
+      await clearRangeProgress("assignments", personId, startDay, endDay);
+      if (!resumed) return result.items.map(sanitizeAssignment);
+      return mergeStored(result.items);
+    }
+    await saveRangeProgress("assignments", personId, startDay, endDay, {
+      nextSkip: result.nextSkip,
+      complete: false,
+      updatedAt: Date.now(),
+    });
+    // Toon de al bewaarde pagina's plus wat nu binnenkwam, zodat een lezer
+    // tijdens de gedeeltelijke ronde niet opeens een half lege lijst ziet.
+    return { items: await mergeStored(result.items), complete: false };
+  }
   const assignments = await invoke("get_assignments", {
     personId,
     start,
@@ -860,15 +968,21 @@ export async function handInAssignment(
   opdrachtId: number,
   versionJson: string,
 ): Promise<void> {
+  // Nooit stil in een outbox: een hand-in moet echt verstuurd zijn.
+  guardWrite();
   if (isWebBuild())
-    return tierB.webHandInAssignment(
-      sessionTierA(),
-      await wtokens(),
-      selfUrl,
-      opdrachtId,
-      versionJson,
+    return afterWrite(
+      tierB.webHandInAssignment(
+        sessionTierA(),
+        await wtokens(),
+        selfUrl,
+        opdrachtId,
+        versionJson,
+      ),
     );
-  return invoke("hand_in_assignment", { selfUrl, opdrachtId, versionJson });
+  return afterWrite(
+    invoke("hand_in_assignment", { selfUrl, opdrachtId, versionJson }),
+  );
 }
 
 /**
@@ -881,26 +995,31 @@ export async function handInAssignment(
 export async function uploadAssignmentAttachment(
   file: File | string,
 ): Promise<[number, string]> {
+  guardWrite();
   if (typeof file !== "string") {
     if (isWebBuild())
-      return tierB.webUploadAssignmentAttachment(
-        sessionTierA(),
-        await wtokens(),
-        file,
+      return afterWrite(
+        tierB.webUploadAssignmentAttachment(
+          sessionTierA(),
+          await wtokens(),
+          file,
+        ),
       );
     const bytes = new Uint8Array(await file.arrayBuffer());
     const headers: Record<string, string> = {
       "x-file-name": encodeURIComponent(file.name),
     };
     if (file.type) headers["x-content-type"] = file.type;
-    return invoke("upload_assignment_attachment_bytes", bytes, { headers });
+    return afterWrite(
+      invoke("upload_assignment_attachment_bytes", bytes, { headers }),
+    );
   }
   if (isWebBuild()) {
     throw new Error(
       "Bestanden uploaden via pad werkt in de webversie niet — kies een bestand.",
     );
   }
-  return invoke("upload_assignment_attachment", { filePath: file });
+  return afterWrite(invoke("upload_assignment_attachment", { filePath: file }));
 }
 
 /** Sign up for one element of an activity (`subscriptionsUrl` = its `Subscriptions` link). */
@@ -910,33 +1029,43 @@ export async function subscribeActivityElement(
   elementId: number,
   subscriptionsUrl: string,
 ): Promise<void> {
+  guardWrite();
   if (isWebBuild())
-    return tierB.webSubscribeActivityElement(
-      sessionTierA(),
-      await wtokens(),
+    return afterWrite(
+      tierB.webSubscribeActivityElement(
+        sessionTierA(),
+        await wtokens(),
+        personId,
+        activityId,
+        elementId,
+        subscriptionsUrl,
+      ),
+    );
+  return afterWrite(
+    invoke("subscribe_activity_element", {
       personId,
       activityId,
       elementId,
       subscriptionsUrl,
-    );
-  return invoke("subscribe_activity_element", {
-    personId,
-    activityId,
-    elementId,
-    subscriptionsUrl,
-  });
+    }),
+  );
 }
 
 export async function unsubscribeActivityElement(
   subscriptionsUrl: string,
 ): Promise<void> {
+  guardWrite();
   if (isWebBuild())
-    return tierB.webUnsubscribeActivityElement(
-      sessionTierA(),
-      await wtokens(),
-      subscriptionsUrl,
+    return afterWrite(
+      tierB.webUnsubscribeActivityElement(
+        sessionTierA(),
+        await wtokens(),
+        subscriptionsUrl,
+      ),
     );
-  return invoke("unsubscribe_activity_element", { subscriptionsUrl });
+  return afterWrite(
+    invoke("unsubscribe_activity_element", { subscriptionsUrl }),
+  );
 }
 
 // === Leermiddelen ===
@@ -1051,14 +1180,70 @@ async function getStudiewijzerOnderdeelDetailLive(
   return sanitizeStudiewijzerDetail(detail);
 }
 
-export async function triggerTestNotification(): Promise<void> {
-  if (isWebBuild())
-    return showNotification(
-      NotificationType.Test,
-      "Test",
-      "Meldingen werken in deze browser.",
-    );
-  return invoke("trigger_test_notification");
+/**
+ * Live-only reads for the notification engine.
+ *
+ * These deliberately bypass `withOffline`: a saved copy is not a fresh
+ * Magister answer, so it must never produce a "new grade" (or make a deleted
+ * lesson look removed). A failed live read keeps the notification baseline.
+ */
+export function getPersonIdLiveOnly(): Promise<number> {
+  return getPersonIdLive();
+}
+
+export function getRecentGradesLiveOnly(
+  personId: number,
+  top = 50,
+): Promise<Grade[]> {
+  return getRecentGradesLive(personId, top);
+}
+
+export function getMessageFoldersLiveOnly(): Promise<MessagesFolder[]> {
+  return getMessageFoldersLive();
+}
+
+export function getMessagesLiveOnly(
+  berichtenLink: string,
+  top = 50,
+  skip = 0,
+): Promise<Message[]> {
+  return getMessagesLive(berichtenLink, top, skip);
+}
+
+export function getCalendarEventsLiveOnly(
+  personId: number,
+  start: string,
+  end: string,
+): Promise<CalendarEvent[]> {
+  return getCalendarEventsLive(personId, start, end);
+}
+
+export async function getAssignmentsLiveOnly(
+  personId: number,
+  start: string,
+  end: string,
+): Promise<Assignment[]> {
+  const result = await getAssignmentsLive(personId, start, end);
+  return Array.isArray(result) ? result : result.items;
+}
+
+export async function triggerTestNotification(): Promise<NotifyShowResult> {
+  if (isDemoMode()) {
+    return {
+      shown: false,
+      reason: "unsupported",
+      error: "Meldingen zijn uitgeschakeld in de demo.",
+    };
+  }
+  if (isAndroidTauri()) {
+    await invoke("trigger_test_notification");
+    return { shown: true };
+  }
+  return showNotification(
+    NotificationType.Test,
+    "Test",
+    "Meldingen werken in deze app.",
+  );
 }
 
 // Notification types
@@ -1070,33 +1255,83 @@ export enum NotificationType {
   AssignmentDeadline = "AssignmentDeadline",
 }
 
+function notificationEventFor(
+  type: NotificationType,
+  title: string,
+  message: string,
+  extra?: string,
+): NotifyEvent {
+  let id: string | undefined;
+  if (extra) {
+    try {
+      const parsed = JSON.parse(extra) as Record<string, unknown>;
+      const candidate =
+        parsed.gradeId ?? parsed.eventId ?? parsed.assignmentId ?? parsed.id;
+      if (typeof candidate === "string" || typeof candidate === "number") {
+        id = String(candidate);
+      }
+    } catch {
+      // Legacy callers pass plain strings; they are not ids we can navigate to.
+    }
+  }
+  const mapping: Record<
+    NotificationType,
+    { type: NotifyEventType; page: NotifyPage }
+  > = {
+    [NotificationType.Test]: { type: "test", page: "dashboard" },
+    [NotificationType.Message]: { type: "message", page: "messages" },
+    [NotificationType.CalendarChange]: {
+      type: "calendar",
+      page: "calendar",
+    },
+    [NotificationType.NewGrade]: { type: "grade", page: "grades" },
+    [NotificationType.AssignmentDeadline]: {
+      type: "deadline",
+      page: "assignments",
+    },
+  };
+  const target = mapping[type] ?? mapping[NotificationType.Test];
+  return {
+    type: target.type,
+    page: target.page,
+    title,
+    body: message,
+    id,
+  };
+}
+
+/**
+ * Show one notification through the platform adapter.
+ *
+ * Android keeps using the Kotlin notification channels (`show_notification`);
+ * desktop uses `tauri-plugin-notification`; web uses the Notification API and
+ * only works while this tab/PWA is open.
+ */
 export async function showNotification(
   type: NotificationType,
   title: string,
   message: string,
   extra?: string,
-): Promise<void> {
-  if (isWebBuild()) {
-    // Foreground web notifications only (no background sync on iOS PWAs —
-    // persistent push is the optional push module, plan v2 §5).
-    void type;
-    void extra;
-    try {
-      if (
-        typeof Notification !== "undefined" &&
-        Notification.permission === "granted"
-      ) {
-        new Notification(title, { body: message });
-      }
-    } catch (_) {}
-    return;
+): Promise<NotifyShowResult> {
+  if (isDemoMode()) {
+    return {
+      shown: false,
+      reason: "unsupported",
+      error: "Meldingen zijn uitgeschakeld in de demo.",
+    };
   }
-  return invoke("show_notification", {
-    notificationType: type,
-    title,
-    message,
-    extra: extra ?? null,
-  });
+  if (isAndroidTauri()) {
+    await invoke("show_notification", {
+      notificationType: type,
+      title,
+      message,
+      extra: extra ?? null,
+    });
+    return { shown: true };
+  }
+  return getDefaultNotifyAdapter().show(
+    notificationEventFor(type, title, message, extra),
+  );
 }
 
 // Type-specific notification helpers
@@ -1104,7 +1339,7 @@ export async function notifyNewMessage(
   title: string,
   message: string,
   sender?: string,
-): Promise<void> {
+): Promise<NotifyShowResult> {
   const extra = sender ? JSON.stringify({ sender }) : undefined;
   return showNotification(NotificationType.Message, title, message, extra);
 }
@@ -1113,7 +1348,7 @@ export async function notifyCalendarChange(
   title: string,
   message: string,
   eventId?: string,
-): Promise<void> {
+): Promise<NotifyShowResult> {
   const extra = eventId ? JSON.stringify({ eventId }) : undefined;
   return showNotification(
     NotificationType.CalendarChange,
@@ -1127,7 +1362,7 @@ export async function notifyNewGrade(
   title: string,
   message: string,
   gradeId?: string,
-): Promise<void> {
+): Promise<NotifyShowResult> {
   const extra = gradeId ? JSON.stringify({ gradeId }) : undefined;
   return showNotification(NotificationType.NewGrade, title, message, extra);
 }
@@ -1136,7 +1371,7 @@ export async function notifyDeadline(
   title: string,
   message: string,
   assignmentId?: string,
-): Promise<void> {
+): Promise<NotifyShowResult> {
   const extra = assignmentId ? JSON.stringify({ assignmentId }) : undefined;
   return showNotification(
     NotificationType.AssignmentDeadline,
@@ -1213,6 +1448,38 @@ export async function getDisableAllNotifications(): Promise<boolean> {
 export async function getDndAccessStatus(): Promise<boolean> {
   if (isWebBuild()) return false;
   return invoke("get_dnd_access_status");
+}
+
+/**
+ * Background-sync health for the "Meldingen komen te laat?" card (E1f).
+ * Android merges permissions, the armed alarm, the `:sync` health file and
+ * `tokens.json` metadata; desktop/web report `supported: false`.
+ */
+export async function getSyncHealth(): Promise<SyncHealth> {
+  if (isWebBuild()) {
+    return normalizeSyncHealth({ platform: "web", supported: false });
+  }
+  try {
+    return normalizeSyncHealth(await invoke<unknown>("get_sync_health"));
+  } catch (e) {
+    console.warn("get_sync_health failed", e);
+    return normalizeSyncHealth({
+      platform: "unknown",
+      supported: false,
+    });
+  }
+}
+
+/** Open the system "exacte alarms" screen (Android; no-op elsewhere). */
+export async function openExactAlarmSettings(): Promise<void> {
+  if (isWebBuild()) return;
+  return invoke("open_exact_alarm_settings");
+}
+
+/** Open the system battery-optimisation screen (Android; no-op elsewhere). */
+export async function openBatteryOptimizationSettings(): Promise<void> {
+  if (isWebBuild()) return;
+  return invoke("open_battery_optimization_settings");
 }
 
 export async function triggerDndTest(): Promise<void> {
@@ -1411,9 +1678,21 @@ function offlineRead<A extends unknown[], R>(
   fn: (...a: A) => Promise<R>,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   key: (...a: any[]) => string,
-  opts?: Parameters<typeof withOffline<R>>[2],
-) {
-  return (...a: A): Promise<R> => withOffline(key(...a), () => fn(...a), opts);
+  opts?: OfflineOptions<R>,
+): ((...a: A) => Promise<R>) & {
+  /** Zelfde lezing, maar met de status van de gebruikte (bewaarde) kopie. */
+  meta: (...a: A) => Promise<OfflineResult<R>>;
+  /** Force refresh (offline-sync): wacht op live in plaats van de kopie. */
+  live: (...a: A) => Promise<OfflineResult<R>>;
+} {
+  const call = (...a: A): Promise<R> =>
+    withOffline(key(...a), () => fn(...a), opts);
+  return Object.assign(call, {
+    meta: (...a: A): Promise<OfflineResult<R>> =>
+      withOfflineMeta(key(...a), () => fn(...a), opts),
+    live: (...a: A): Promise<OfflineResult<R>> =>
+      withOfflineMeta(key(...a), () => fn(...a), { ...opts, liveFirst: true }),
+  });
 }
 
 export const getAccount = offlineRead(getAccountLive, () => "account");
@@ -1456,21 +1735,33 @@ export const getSchoolyears = offlineRead(
  * Cijfers: live van Magister, aangevuld met cijfers die de school tijdelijk
  * verborgen heeft (zie hidden-grades.ts), en daarna offline bewaard.
  */
+export function getGradesMeta(
+  personId: number,
+  schoolyearId: number,
+  einde: string,
+  liveFirst = false,
+): Promise<OfflineResult<Grade[]>> {
+  return withOfflineMeta(
+    `grades:${personId}:${schoolyearId}`,
+    async () =>
+      restoreHiddenGrades(
+        personId,
+        schoolyearId,
+        await getGradesLive(personId, schoolyearId, einde),
+      ),
+    { liveFirst },
+  ).then((result) => {
+    registerTeacherNames(result.data.map((g) => g.Docent));
+    return result;
+  });
+}
+
 export function getGrades(
   personId: number,
   schoolyearId: number,
   einde: string,
 ): Promise<Grade[]> {
-  return withOffline(`grades:${personId}:${schoolyearId}`, async () =>
-    restoreHiddenGrades(
-      personId,
-      schoolyearId,
-      await getGradesLive(personId, schoolyearId, einde),
-    ),
-  ).then((grades) => {
-    registerTeacherNames(grades.map((g) => g.Docent));
-    return grades;
-  });
+  return getGradesMeta(personId, schoolyearId, einde).then((r) => r.data);
 }
 
 /** Een verborgen cijfer definitief laten vallen (ook uit de offline kopie). */
@@ -1550,30 +1841,46 @@ export const getStudiewijzerOnderdeelDetail = offlineRead(
 );
 
 /** Berichten: zoekopdrachten worden nooit bewaard, lijsten wel. */
+export function getMessagesMeta(
+  berichtenLink: string,
+  top?: number,
+  skip?: number,
+  query?: string,
+  liveFirst = false,
+): Promise<OfflineResult<Message[]>> {
+  return withOfflineMeta(
+    `messages:${berichtenLink}:${top ?? ""}:${skip ?? 0}`,
+    () => getMessagesLive(berichtenLink, top, skip, query),
+    { skipStore: !!query, liveFirst },
+  );
+}
+
 export function getMessages(
   berichtenLink: string,
   top?: number,
   skip?: number,
   query?: string,
 ): Promise<Message[]> {
-  return withOffline(
-    `messages:${berichtenLink}:${top ?? ""}:${skip ?? 0}`,
-    () => getMessagesLive(berichtenLink, top, skip, query),
-    { skipStore: !!query },
-  );
+  return getMessagesMeta(berichtenLink, top, skip, query).then((r) => r.data);
 }
 
 /** Agenda: bewaard per afspraak, zodat elke bekeken week de opslag vult. */
-export function getCalendarEvents(
+export function getCalendarEventsMeta(
   personId: number,
   start: string,
   end: string,
   includeSync = false,
   skipCache = false,
-): Promise<CalendarEvent[]> {
-  const load = skipCache
-    ? getCalendarEventsLive(personId, start, end)
-    : withOfflineRange<CalendarEvent>({
+  liveFirst = false,
+): Promise<OfflineResult<CalendarEvent[]>> {
+  const load: Promise<OfflineResult<CalendarEvent[]>> = skipCache
+    ? getCalendarEventsLive(personId, start, end).then((data) => ({
+        data,
+        stale: false,
+        savedAt: null,
+        error: null,
+      }))
+    : withOfflineRangeMeta<CalendarEvent>({
         kind: "calendar",
         pid: personId,
         start: formatDate(start),
@@ -1581,18 +1888,39 @@ export function getCalendarEvents(
         fetcher: () => getCalendarEventsLive(personId, start, end),
         idOf: (e) => e.Id,
         dateOf: (e) => e.Start,
+        liveFirst,
       });
-  return load.then((events) => {
+  return load.then((result) => {
+    const events = result.data;
     // Note the teachers so they can be renamed in Settings.
     registerTeacherNames(
       events
         .filter((e) => includeSync || e.Omschrijving !== "Friday Sync")
         .flatMap((e) => (e.Docenten ?? []).map((d) => d.Naam)),
     );
-    return includeSync
-      ? events
-      : events.filter((e) => e.Omschrijving !== "Friday Sync");
+    return {
+      ...result,
+      data: includeSync
+        ? events
+        : events.filter((e) => e.Omschrijving !== "Friday Sync"),
+    };
   });
+}
+
+export function getCalendarEvents(
+  personId: number,
+  start: string,
+  end: string,
+  includeSync = false,
+  skipCache = false,
+): Promise<CalendarEvent[]> {
+  return getCalendarEventsMeta(
+    personId,
+    start,
+    end,
+    includeSync,
+    skipCache,
+  ).then((r) => r.data);
 }
 
 /** Eén afspraak: eigen kopie, anders de versie uit de agendalijst. */
@@ -1611,13 +1939,25 @@ export async function getCalendarEvent(
   }
 }
 
+export interface AssignmentReadOptions {
+  /**
+   * Bewaar dit resultaat niet in de offline-opslag. De opdrachtenpagina leest
+   * hiermee oude geschiedenis (vanaf 2013) live, zonder het bewaarde venster
+   * opnieuw te vullen; bij een storing valt hij wel terug op wat er al staat.
+   */
+  persist?: boolean;
+  /** Force refresh (offline-sync): wacht op live in plaats van de kopie. */
+  liveFirst?: boolean;
+}
+
 /** Opdrachten: bewaard per opdracht, gefilterd op inleverdatum. */
-export function getAssignments(
+export function getAssignmentsMeta(
   personId: number,
   start: string,
   end: string,
-): Promise<Assignment[]> {
-  return withOfflineRange<Assignment>({
+  opts: AssignmentReadOptions = {},
+): Promise<OfflineResult<Assignment[]>> {
+  return withOfflineRangeMeta<Assignment>({
     kind: "assignments",
     pid: personId,
     start: formatDate(start),
@@ -1625,12 +1965,23 @@ export function getAssignments(
     fetcher: () => getAssignmentsLive(personId, start, end),
     idOf: (a) => a.Id,
     dateOf: (a) => a.InleverenVoor,
-  }).then((list) => {
+    persist: opts.persist,
+    liveFirst: opts.liveFirst,
+  }).then((result) => {
     registerTeacherNames(
-      list.flatMap((a) => (a.Docenten ?? []).map((d) => d.Naam)),
+      result.data.flatMap((a) => (a.Docenten ?? []).map((d) => d.Naam)),
     );
-    return list;
+    return result;
   });
+}
+
+export function getAssignments(
+  personId: number,
+  start: string,
+  end: string,
+  opts: AssignmentReadOptions = {},
+): Promise<Assignment[]> {
+  return getAssignmentsMeta(personId, start, end, opts).then((r) => r.data);
 }
 
 /**
@@ -1694,24 +2045,36 @@ function saveBlobAs(blob: Blob, filename: string) {
 }
 
 /**
- * Web: haal een kleine bijlage alvast binnen voor offline gebruik. Geeft true
- * terug als er een nieuw bestand is bewaard. Groter dan 5 MB: overslaan.
+ * Web: haal een kleine bijlage alvast binnen voor offline gebruik. Geeft per
+ * bestand een status terug (E4.3): `already` kost geen downloadbudget,
+ * `skipped-large` wordt apart geteld in de samenvatting, `failed` stopt de
+ * rest van de ronde niet.
  */
 export async function prefetchAttachment(
   url: string,
   size?: number,
-): Promise<boolean> {
-  if (!isWebBuild() || !isOfflineEnabled()) return false;
-  if (typeof size === "number" && size > MAX_OFFLINE_FILE_BYTES) return false;
-  if (await hasFile(url)) return false;
+  owner = "",
+): Promise<AttachmentPrefetchStatus> {
+  if (!isWebBuild() || !isOfflineEnabled()) return "failed";
+  if (typeof size === "number" && size > MAX_OFFLINE_FILE_BYTES) {
+    return "skipped-large";
+  }
+  if (await hasFile(url)) return "already";
   try {
     const blob = await tierB.webDownloadFile(
       sessionTierA(),
       await wtokens(),
       url,
     );
-    return await saveFile(url, blob, url.split("/").pop() ?? "bijlage");
+    if (blob.size > MAX_OFFLINE_FILE_BYTES) return "skipped-large";
+    const saved = await saveFile(
+      url,
+      blob,
+      url.split("/").pop() ?? "bijlage",
+      owner,
+    );
+    return saved ? "saved" : "failed";
   } catch {
-    return false;
+    return "failed";
   }
 }

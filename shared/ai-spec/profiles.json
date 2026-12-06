@@ -52,7 +52,7 @@
     "providers": {
       "groq": "lite"
     },
-    "modelPattern": "(^|[-_/])(1b|3b|7b|8b|mini|small|flash-lite|gemma)($|[-_/])",
+    "modelPattern": "(^|[-_/])(1b|3b|7b|8b|mini|small|flash-lite|gemma|gpt-oss)($|[-_/])",
     "default": "standard"
   }
 }

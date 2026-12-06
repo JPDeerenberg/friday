@@ -15,7 +15,9 @@ import android.Manifest
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
@@ -36,6 +38,8 @@ class MainActivity : TauriActivity() {
 
     companion object {
         const val PREF_SYNC_INTERVAL = "sync_interval_minutes"
+        /** `notification_prefs.json` key for the interval (E1e). */
+        const val JSON_SYNC_INTERVAL = "syncIntervalMinutes"
         const val PERIODIC_SYNC_WORK = "FridayPeriodicSync"
         const val MIN_SYNC_INTERVAL_MINUTES = 15L
 
@@ -152,6 +156,11 @@ class MainActivity : TauriActivity() {
             .build()
         val backstop = PeriodicWorkRequestBuilder<SyncWorker>(BACKSTOP_INTERVAL_MINUTES, TimeUnit.MINUTES)
             .setConstraints(constraints)
+            .setBackoffCriteria(
+                BackoffPolicy.EXPONENTIAL,
+                SyncWorker.BACKOFF_SECONDS,
+                TimeUnit.SECONDS,
+            )
             .setInputData(SyncWorker.remoteInput(this, "periodic"))
             .build()
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
@@ -241,6 +250,11 @@ class MainActivity : TauriActivity() {
    */
     fun triggerManualSync() {
         val workRequest = androidx.work.OneTimeWorkRequestBuilder<SyncWorker>()
+            .setBackoffCriteria(
+                BackoffPolicy.EXPONENTIAL,
+                SyncWorker.BACKOFF_SECONDS,
+                TimeUnit.SECONDS,
+            )
             .setInputData(SyncWorker.remoteInput(this, "manual"))
             .build()
     WorkManager.getInstance(this).enqueue(workRequest)
@@ -250,12 +264,15 @@ class MainActivity : TauriActivity() {
    * Update the background sync interval.
    * intervalSeconds: minimum 900 (15 min), maximum 86400.
    * Persists the value and re-arms the exact-alarm sync chain with the new cadence.
+   *
+   * Written to notification_prefs.json (the :sync process reads that fresh) with
+   * a SharedPreferences mirror for older builds (E1e).
    */
   fun setSyncInterval(intervalSeconds: Long) {
     val clamped = intervalSeconds.coerceIn(900L, 86400L)
     val minutes = clamped / 60L
-    getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-        .edit().putLong(PREF_SYNC_INTERVAL, minutes).apply()
+    SyncPrefs.merge(this, JSONObject().put(JSON_SYNC_INTERVAL, minutes))
+    SyncPrefs.mirror(this, PREF_SYNC_INTERVAL, minutes)
 
     // Re-arm the precise sync alarm chain with the new interval (scheduleNext with
     // FLAG_UPDATE_CURRENT replaces any previously-armed alarm).
@@ -264,41 +281,109 @@ class MainActivity : TauriActivity() {
 
   /**
    * Get the current sync interval in seconds.
+   * Reads notification_prefs.json fresh (falls back to the seeded legacy value).
    */
   fun getSyncInterval(): Long {
-    val prefs = getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-    val minutes = prefs.getLong(PREF_SYNC_INTERVAL, MIN_SYNC_INTERVAL_MINUTES)
+    val minutes = SyncPrefs.long(this, JSON_SYNC_INTERVAL, MIN_SYNC_INTERVAL_MINUTES)
     return (minutes * 60L).coerceIn(900L, 86400L)
   }
 
   fun getNightSleepConfig(): String {
-      val prefs = getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-      val enabled = prefs.getBoolean("disableSyncAtNight", false)
-      val startHour = prefs.getInt("disableSyncAtNightStart", 22)
-      val endHour = prefs.getInt("disableSyncAtNightEnd", 7)
+      val prefs = SyncPrefs.read(this)
+      val enabled = prefs.optBoolean("disableSyncAtNight", false)
+      val startHour = prefs.optInt("disableSyncAtNightStart", 22)
+      val endHour = prefs.optInt("disableSyncAtNightEnd", 7)
       return "{\"enabled\":$enabled,\"startHour\":$startHour,\"endHour\":$endHour}"
   }
 
   fun setNightSleepConfig(enabled: Boolean, startHour: Int, endHour: Int) {
-      val prefs = getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-      prefs.edit().apply {
-          putBoolean("disableSyncAtNight", enabled)
-          putInt("disableSyncAtNightStart", startHour)
-          putInt("disableSyncAtNightEnd", endHour)
-          apply()
-      }
+      SyncPrefs.merge(
+          this,
+          JSONObject()
+              .put("disableSyncAtNight", enabled)
+              .put("disableSyncAtNightStart", startHour)
+              .put("disableSyncAtNightEnd", endHour),
+      )
+      SyncPrefs.mirror(this, "disableSyncAtNight", enabled)
+      SyncPrefs.mirror(this, "disableSyncAtNightStart", startHour)
+      SyncPrefs.mirror(this, "disableSyncAtNightEnd", endHour)
   }
 
   fun getDisableAllNotifications(): Boolean {
-      val prefs = getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-      return prefs.getBoolean("disableAllNotifications", false)
+      return SyncPrefs.boolean(this, "disableAllNotifications", false)
   }
 
   fun setDisableAllNotifications(enabled: Boolean) {
-      val prefs = getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-      prefs.edit().apply {
-          putBoolean("disableAllNotifications", enabled)
-          apply()
+      SyncPrefs.merge(this, JSONObject().put("disableAllNotifications", enabled))
+      SyncPrefs.mirror(this, "disableAllNotifications", enabled)
+  }
+
+  /**
+   * Snapshot for the "Meldingen komen te laat?" health card (E1f). Every value
+   * is a cheap permission/state check or a fresh JSON read; it never touches
+   * the keyring, so it is safe to call from the WebView JNI thread.
+   */
+  fun getSyncHealthJson(): String {
+      val prefs = SyncPrefs.read(this)
+      val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+      val canScheduleExactAlarms = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+          alarmManager.canScheduleExactAlarms()
+      val ignoringBatteryOptimizations = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          (getSystemService(Context.POWER_SERVICE) as PowerManager)
+              .isIgnoringBatteryOptimizations(packageName)
+      } else {
+          true
+      }
+      return JSONObject().apply {
+          put("supported", true)
+          put("platform", "android")
+          put("canScheduleExactAlarms", canScheduleExactAlarms)
+          put("ignoringBatteryOptimizations", ignoringBatteryOptimizations)
+          put("postNotificationsGranted", NotificationManagerCompat.from(this@MainActivity).areNotificationsEnabled())
+          put("dndAccessGranted", NotificationHelper.hasDndAccess(this@MainActivity))
+          put("syncIntervalMinutes", prefs.optLong(JSON_SYNC_INTERVAL, MIN_SYNC_INTERVAL_MINUTES))
+          put("nextAlarmAt", prefs.optLong(SyncAlarmReceiver.JSON_SYNC_ALARM_SCHEDULED_AT, 0L))
+          put("nightSleepEnabled", prefs.optBoolean("disableSyncAtNight", false))
+          put("nightSleepStart", prefs.optInt("disableSyncAtNightStart", 22))
+          put("nightSleepEnd", prefs.optInt("disableSyncAtNightEnd", 7))
+      }.toString()
+  }
+
+  /** Open the system screen where exact-alarm access can be granted. */
+  fun openExactAlarmSettings() {
+      try {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+              startActivity(
+                  Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")),
+              )
+          } else {
+              startActivity(
+                  Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+              )
+          }
+      } catch (e: Exception) {
+          Log.w("FridayHealth", "Could not open exact-alarm settings", e)
+      }
+  }
+
+  /** Open the battery-optimisation request/list so sync is not deferred. */
+  fun openBatteryOptimizationSettings() {
+      try {
+          val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+          val alreadyExempt = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+              powerManager.isIgnoringBatteryOptimizations(packageName)
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !alreadyExempt) {
+              startActivity(
+                  Intent(
+                      Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                      Uri.parse("package:$packageName"),
+                  ),
+              )
+          } else {
+              startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+          }
+      } catch (e: Exception) {
+          Log.w("FridayHealth", "Could not open battery-optimization settings", e)
       }
   }
 }

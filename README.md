@@ -1,176 +1,176 @@
-# Friday — Magister app (desktop, Android & web)
+<p align="center">
+  <img src="static/logo.png" alt="Friday-logo" width="120" />
+</p>
 
-Friday is an unofficial, open-source Magister client for students: agenda, cijfers, berichten, huiswerk, afwezigheid and more — in one fast, dark, Dutch app.
+# Friday
 
-- **Try the web version now:** **https://fridayapp.nl** — works in any modern browser, installable as an app (Add to Home Screen, also on iOS). Log in with your school + Magister username + password.
-- **Native apps:** download Windows, Linux and Android builds from [GitHub Releases](https://github.com/JPDeerenberg/agenda-tauri/releases).
+<p align="center"><strong>Jouw Magister, als een spel dat je wint.</strong></p>
 
-> ⚠️ **Disclaimer:** Friday is an unofficial client and is not affiliated with Magister or Iddink. Using it may conflict with your school's or Magister's terms of service — you are responsible for that choice. Your password is only ever used for the single login call and is never stored (see [How login works](#how-login-works)).
+<p align="center">Een open-source Magister-client voor je rooster, cijfers, berichten en huiswerk — op Windows, Linux, Android en in je browser.</p>
 
----
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="Licentie: MIT" /></a>
+  <img src="https://img.shields.io/badge/versie-2.24.1-blue" alt="Versie 2.24.1" />
+  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android%20%7C%20Web-6f42c1" alt="Windows, Linux, Android en web" />
+</p>
 
-## What Friday does
+<p align="center"><a href="#english-version"><strong>English version ↓</strong></a></p>
 
-- **Agenda** — day/week overview, between-hours insight, current-time line
-- **Cijfers** — per-subject and recent grades, SE/CE overview, average & pass/fail stats, grade calculator with predictions
-- **Berichten** — inbox, folders, rich-text composing and attachments
-- **Opdrachten** — homework/tests, deadlines, submitted status
-- **Afwezigheid, activiteiten, bronnen, leermiddelen, studiewijzers** — the rest of Magister, in the same UI
-- **AI assistant + Friday's Plan** — chat over your school data (read-only tools + confirm-before-write) and automatic study planning from your agenda and deadlines (opt-in, needs an API key). Remembers facts in AI Geheugen, keeps chat history, reads attachments itself and streams answers live
-- **Exports** — agenda/grades export (incl. Android share to Downloads)
-- **Android extras** — background sync with grade/homework notifications and automatic Do-Not-Disturb around lessons
-- **Offline-friendly** — short-lived cache with stale-while-revalidate, so reopening the app feels instant
+> **Onofficiële client.** Friday is een open-source, onofficiële client en is niet verbonden met, goedgekeurd door of ondersteund door Magister of Iddink. Gebruik kan in strijd zijn met de voorwaarden van je school of van Magister; die afweging en verantwoordelijkheid zijn van jou.
 
----
+## Waarom Friday
 
-## Use the hosted web version
+- **Cijfers als kaarten.** Elk cijfer is een verzamelkaart. De zeldzaamheid volgt uit het cijfer zelf (geen random loot), je opent pakjes, houdt een album bij en bekijkt je kaarten.
+- **Wrapped, XP en missies.** Je schooljaar als verhaal: bekijk je Wrapped, verdien XP met missies en geopende kaarten en klim in seizoensniveau.
+- **Vrienden delen en vergelijken.** Deel je rooster met een link of QR-code. Een vriend opent hem, jij ziet jullie roosters naast elkaar. Alleen-lezen, zonder Friday-server.
+- **Cijfercalculator.** Bereken je gemiddelde, simuleer een volgend cijfer of kijk welk cijfer je nog nodig hebt.
+- **AI-assistent en Friday's Plan.** Stel vragen over je schoolwerk en laat Friday een studieplanning maken. Optioneel, met je eigen API-sleutel; een bericht versturen of een agenda-afspraak maken vraagt eerst om bevestiging.
+- **Offline verder.** Recente agenda, cijfers, berichten en opdrachten blijven beschikbaar uit de cache, ook als het even niet lukt om Magister te bereiken.
+- **Alles van Magister.** Agenda, cijfers, berichten, opdrachten, afwezigheid, activiteiten, bronnen, leermiddelen en studiewijzers in één Nederlandse app.
+- **Android-extra's.** Achtergrondsynchronisatie met meldingen voor nieuwe cijfers en huiswerk, plus automatische Niet storen tijdens lessen.
+- **Meldingen op desktop en web.** Op Windows en Linux krijg je systeemmeldingen voor nieuwe cijfers, berichten, deadlines en agendawijzigingen, met een systeemvakpictogram en optioneel starten bij inloggen. In de browser werken meldingen zolang Friday open is.
+- **Overal.** Windows, Linux, Android en de webversie/PWA.
 
-The link above runs entirely as a static site + a tiny stateless API:
+<p align="center">
+  <img src="docs/img/demo-dashboard-mobile.png" alt="Friday-dashboard met rooster en cijfers" width="240" />
+  <img src="docs/img/demo-cijfers-mobile.png" alt="Cijfers als kaarten" width="240" />
+  <img src="docs/img/demo-pack-reveal-mobile.png" alt="Een pakketje cijfers openen" width="240" />
+</p>
+<p align="center">
+  <img src="docs/img/demo-vrienden-mobile.png" alt="Vrienden en gedeelde tussenuren" width="240" />
+  <img src="docs/img/demo-wrapped-mobile.png" alt="Friday Wrapped" width="240" />
+  <img src="docs/img/demo-plan-mobile.png" alt="Friday's Plan" width="240" />
+</p>
 
-1. Open **https://fridayapp.nl**.
-2. Pick your school, enter your Magister username + password, log in.
-3. Optional: _Share → Add to Home Screen_ for a fullscreen PWA experience.
+## Installeren
 
-How your data is handled there: the frontend talks to `https://friday-api-n772.onrender.com/api` (Render free tier). The server keeps **no database and no sessions** — it only forwards your requests to Magister. Your tokens live in **your browser's IndexedDB**, your password is used for the one login call and then discarded.
+| Platform            | Hoe                                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Android**         | Voeg de [F-Droid-repo](https://fridayapp.nl/fdroid/repo) toe in F-Droid (Instellingen → Repositories → **+**), of gebruik [Obtainium](https://apps.obtainium.imranr.dev/redirect.html?r=obtainium://add/https://github.com/JPDeerenberg/friday), of download de [APK](https://github.com/JPDeerenberg/friday/releases/latest). **Alleen arm64**; 32-bit telefoons worden niet ondersteund. |
+| **Windows / Linux** | Download de installer of AppImage uit [GitHub Releases](https://github.com/JPDeerenberg/friday/releases/latest).                                                                                                                                                                                                                                                                           |
+| **Web / PWA**       | Open [fridayapp.nl](https://fridayapp.nl) in een moderne browser. Via het browsermenu kun je Friday als app op je startscherm zetten.                                                                                                                                                                                                                                                      |
+| **iPhone / iPad**   | Er is geen native iOS-app. Gebruik de webversie in Safari en kies **Deel → Zet op beginscherm**.                                                                                                                                                                                                                                                                                           |
+| **Zelf hosten**     | Zie [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).                                                                                                                                                                                                                                                                                                                                          |
 
----
+F-Droid toevoegen: [open de repo](https://fridayapp.nl/fdroid/repo) of [scan de QR-code](https://fridayapp.nl/fdroid/repo/index.png).
 
-## Host it yourself
+Meer uitleg per platform, inclusief de F-Droid-QR en de SmartScreen-melding op Windows, staat in [docs/INSTALL.md](docs/INSTALL.md).
 
-You have two options. Both use the same code in this repo; pick one.
+### Meldingen op desktop en web
 
-### Option A — full stack on a VPS (recommended, ~€4–6/mo)
+- **Web/PWA:** meldingen werken alleen zolang Friday in een tabblad of als geïnstalleerde PWA open is. Er is bewust **geen** server-side webpush: daarvoor zou de server je Magister-tokens moeten bewaren, en dat past niet bij de stateless API. Zet meldingen aan via **Instellingen → Meldingen → Meldingen aanzetten**; de browser vraagt dan om toestemming.
+- **Windows:** toastmeldingen werken in de geïnstalleerde app (NSIS/MSI). Een `tauri dev`-build heeft geen geregistreerde AppUserModelID en kan ze missen.
+- **Linux:** de tray heeft `libayatana-appindicator3` nodig (Debian/Ubuntu: `sudo apt install libayatana-appindicator3-1`). Op Wayland werkt de tray via StatusNotifier; op oudere desktops kan het pictogram ontbreken terwijl meldingen wel werken.
+- **Flatpak:** geef de app toegang tot `org.freedesktop.Notifications` en `org.kde.StatusNotifierWatcher` (bijvoorbeeld met `--talk-name=` voor beide). Zonder die toegang blijven tray en meldingen stil.
+- **Sluiten naar systeemvak** en **starten bij inloggen** staan standaard uit. Bij automatisch starten opent Friday verborgen in het systeemvak; via het tray-menu open je het venster of start je direct een controle.
+- De gezien-status van de laatste controle (de laatst geziene items) staat lokaal in IndexedDB (`friday-notify`) en wordt bij uitloggen gewist. Er gaat niets naar een server.
 
-Frontend + API on one machine, one domain, automatic HTTPS via Caddy. The server holds nothing — no database or volumes needed.
+> **Demo:** [fridayapp.nl/?demo=1](https://fridayapp.nl/?demo=1) opent Friday met fictieve data — geen account nodig. Er wordt niets opgeslagen.
 
-```bash
-cp .env.example .env   # set DOMAIN=friday.example.com
-docker compose up -d --build
-```
+## Privacy en veiligheid
 
-- Caddy serves the static SvelteKit build and proxies `/api/*` to `web-api` on the same origin.
-- Requirements: a VPS with ports 80/443 open and a DNS A-record pointing at it.
-- Update later with `docker compose pull && docker compose up -d --build`.
+Op desktop en Android praat Friday rechtstreeks met Magister; je wachtwoord gaat naar de Magister-login en je tokens blijven in de beveiligde opslag van je toestel. Op de webversie gaat je wachtwoord één keer via onze stateless API naar Magister en wordt daar niet opgeslagen; je tokens en lokale kopieën blijven in je browser, maar leesverzoeken en AI-opdrachten lopen wel via die API. De server bewaart geen database of sessies, en bij self-hosting beheert de beheerder de server; AI-providers zien alleen de gegevens die je AI-opdracht meestuurt — lees precies wat waar staat in [docs/PRIVACY.md](docs/PRIVACY.md).
 
-| Variable          | Required | What it does                                                                                                                                 |
-| ----------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DOMAIN`          | yes      | Bare domain (no scheme); Caddy provisions/renews HTTPS for it                                                                                |
-| `ALLOWED_ORIGINS` | no       | Comma-separated origins allowed to call the API. Unset = permissive, which is safe because auth is per-request Bearer headers, never cookies |
-| `RUST_LOG`        | no       | Log verbosity for `web-api` (default `info`)                                                                                                 |
+## Documentatie
 
-### Option B — free tier (GitHub Pages + Render, $0)
+- [Installatie per platform](docs/INSTALL.md)
+- [Zelf hosten en lokaal ontwikkelen](docs/SELF-HOSTING.md)
+- [Architectuur en inlogflow](docs/ARCHITECTURE.md)
+- [Privacy per platform](docs/PRIVACY.md)
+- [Beveiliging en kwetsbaarheden melden](SECURITY.md)
+- [Bijdragen](CONTRIBUTING.md)
+- [Changelog voor leerlingen](CHANGELOG.nl.md)
+- [AGENTS.md](AGENTS.md) — uitgebreide referentie voor ontwikkelaars en AI-agents
 
-Split hosting: static frontend on Pages, API on Render.
+## Bijdragen
 
-1. **API:** in Render, _Blueprints → New_, point it at your fork — `render.yaml` in the repo root defines a free Frankfurt Docker service (`dockerfilePath: ./crates/web-api/Dockerfile`, health check `/health`). Note the public URL, e.g. `https://friday-api-xyz.onrender.com`.
-2. **Frontend:** fork the repo, enable Pages (Settings → Pages → _Deploy from a branch_, `gh-pages`). The `deploy-web.yml` workflow builds on every `main` push (root-based; point your own domain's DNS at GitHub Pages and set it under Settings → Pages) and bakes in the API URL.
-3. Set the API URL via repo Settings → _Variables → Actions_ → `VITE_API_URL=https://<your-service>.onrender.com/api`. Without it, the build falls back to the default in `deploy-web.yml`.
-4. Your app is live at your Pages URL (project URL `https://<you>.github.io/<repo>/` or a custom domain, e.g. https://fridayapp.nl for this repo).
+Bijdragen zijn welkom via issues en kleine, gerichte pull requests. Lees [CONTRIBUTING.md](CONTRIBUTING.md) voor de checks en afspraken, en [AGENTS.md](AGENTS.md) voor de auth- en Android-syncregels voordat je daaraan komt.
 
-To move the Render region later you must recreate the service (Render forbids changing region afterwards) — Frankfurt is closest to Magister (NL).
+## Licentie
 
-**Free-tier sleep (important):** Render slaapt gratis services na ~15 min zonder verkeer in. De eerste request daarna krijgt een `503` **van Render's edge (niet van de app — `/ping` zelf geeft nooit een 503 terug)** terwijl de instance wakker wordt (~30–60 s). Daarom:
+MIT — zie [LICENSE](LICENSE). Copyright © 2024 Joris Deerenberg.
 
-- Houd een pinger (cron-job.org of een uptime-monitor) op `GET /ping` met een interval van **≤ 10 min** en de maximale request-timeout, zodat de service binnen je gebruiktijden wakker blijft.
-- De web-app pingt `/ping` alvast bij het opstarten en toont tijdens het wakker worden "De server wordt opgestart, even geduld…" met automatische retries (~60–90 s) — een handmatige refresh is niet nodig.
-- Zie je toch een rij `503`s in je monitor: check in Render onder **Events/Logs** of de service sliep, suspende, mid-deploy was of OOM/health-check-restarts had.
+## Met dank aan
 
----
-
-## Local development
-
-Prerequisites: **Node 22+**, **pnpm 9+**, **stable Rust**. Android APKs additionally need the **Android SDK + JDK 17**.
-
-```bash
-pnpm install          # frontend deps (pnpm only — not npm/yarn)
-
-# Desktop app (Tauri: webview + Rust backend)
-pnpm tauri dev
-
-# Web app (two terminals):
-cd crates/web-api && PORT=3000 cargo run   # API on :3000
-pnpm dev                                   # frontend on :1420, LAN-reachable for phone testing
-```
-
-Open `http://<your-lan-ip>:1420` on your phone, log in with school + username + password.
-
-Useful commands:
-
-```bash
-pnpm build                      # static frontend build → build/
-pnpm check                      # svelte-kit sync + svelte-check type-check
-pnpm test                       # frontend tests (node built-in runner, 6 files)
-pnpm tauri build                # desktop production binary
-pnpm tauri android build --apk  # Android APK
-cd src-tauri && cargo check --lib   # fast Rust check (~30s)
-cd src-tauri && cargo test --lib    # Rust tests (wiremock; full build takes minutes)
-```
-
-Releases are built by CI (`release.yml`, manual dispatch → draft GitHub release with Windows, Linux and Android artifacts; `deploy-web.yml` ships `main` to Pages without touching the release flow).
+- [Discipulus](https://github.com/Discipulus) — alternatieve Magister-client die Friday's ontwikkeling en logica sterk heeft geïnspireerd.
+- [MagisterPy](https://github.com/magisterpy) — eerder werk op de onofficiële Magister-API.
 
 ---
 
-## How it's built
+## English version
 
-One SvelteKit codebase (Svelte 5 runes, Tailwind 4, Material-3 tokens), three distributable forms:
+[↑ Nederlandse versie](#friday)
 
-```
-Browser / PWA ──fetch──▶ crates/web-api (Axum, stateless) ──▶ Magister REST
-Desktop / Android ──invoke──▶ src-tauri (Tauri v2 commands) ──▶ Magister REST
-```
+An open-source Magister client for your timetable, grades, messages and homework — on Windows, Linux, Android and in your browser.
 
-- **Routing** is custom (`$currentPage` store, lazy-loaded pages), not SvelteKit file routing — one SPA shell in `src/routes/+page.svelte`.
-- **State** lives in `src/lib/stores.ts`; app data is cached in IndexedDB (5–30 min TTL, stale-while-revalidate), settings in `localStorage`.
-- **Desktop/Android data path:** Svelte → `src/lib/api.ts` (`invoke`) → Rust command in `src-tauri/src/commands/*` → `MagisterClient` → Magister REST.
-- **Web data path:** Svelte → `backend.ts`/`web-session.ts` (`fetch`) → `web-api` Tier-A passthrough (`/api/magister/*`) or dedicated auth/AI endpoints; grades/planner aggregation runs in TypeScript (`web-tier-b.ts`).
+> **Unofficial client.** Friday is an open-source, unofficial client and is not affiliated with, endorsed by, or supported by Magister or Iddink. Using it may conflict with your school's or Magister's terms of service; that choice and responsibility are yours.
 
-### How login works
+### Why Friday
 
-| App               | Flow                                                                                                                               |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Desktop / Android | OAuth in the system browser, `m6loapp://` deep-link callback; tokens in the OS keyring (`secure_store`), metadata in `tokens.json` |
-| Web               | School + username + password form → one `/api/auth/login` call; tokens in browser IndexedDB; the server stores nothing             |
+- **Grades as cards.** Every grade is a collectible card. Rarity follows from the grade itself (no random loot); you open packs, keep an album and view your cards in it.
+- **Wrapped, XP and missions.** Your school year as a story: open Wrapped, earn XP with missions and opened cards, and climb the season level.
+- **Share and compare with friends.** Share your timetable with a link or QR code. A friend opens it and you see both timetables side by side. Read-only, with no Friday server.
+- **Grade calculator.** Calculate your average, simulate a next grade, or see what grade you still need.
+- **AI assistant and Friday's Plan.** Ask questions about your schoolwork and let Friday build a study plan. Optional, with your own API key; sending a message or creating a calendar item asks for confirmation first.
+- **Works offline.** Recent timetable, grades, messages and assignments stay available from the cache when Magister cannot be reached.
+- **All of Magister.** Timetable, grades, messages, assignments, absences, activities, sources, learning materials and study guides in one Dutch app.
+- **Android extras.** Background sync with notifications for new grades and homework, plus automatic Do Not Disturb during lessons.
+- **Desktop and web notifications.** Windows and Linux get system notifications for new grades, messages, deadlines and timetable changes, plus a tray icon and optional start-at-login. In the browser notifications work while Friday is open.
+- **Everywhere.** Windows, Linux, Android and the web version/PWA.
 
-Refresh tokens rotate (single-use). The Rust client deduplicates concurrent refreshes (Dashboard fans out ~6 requests on resume) and serializes foreground-app vs Android `SyncWorker` refreshes through a 30s cross-process file lock — otherwise the loser gets a genuine `invalid_grant` and is logged out.
+<p align="center">
+  <img src="docs/img/demo-dashboard-mobile.png" alt="Friday-dashboard met rooster en cijfers" width="240" />
+  <img src="docs/img/demo-cijfers-mobile.png" alt="Cijfers als kaarten" width="240" />
+  <img src="docs/img/demo-pack-reveal-mobile.png" alt="Een pakketje cijfers openen" width="240" />
+</p>
+<p align="center">
+  <img src="docs/img/demo-vrienden-mobile.png" alt="Vrienden en gedeelde tussenuren" width="240" />
+  <img src="docs/img/demo-wrapped-mobile.png" alt="Friday Wrapped" width="240" />
+  <img src="docs/img/demo-plan-mobile.png" alt="Friday's Plan" width="240" />
+</p>
 
-### Project layout
+### Install
 
-```
-src/                 SvelteKit SPA — routes/* (dashboard, calendar, grades, messages,
-                     assignments, afwezigheid, …), lib/* (api, stores, cache, ai, planner)
-static/              icons + PWA manifest
-src-tauri/src/       Rust backend — commands/*, models/*, client.rs (tokens+HTTP),
-                     auth.rs, tls.rs, secure_store.rs, ai/*, jni.rs
-src-tauri/gen/android/  Kotlin — MainActivity, SyncWorker, SyncAlarmReceiver,
-                        SyncStateManager, NotificationHelper, DndScheduler/Receiver
-crates/magister-core/   shared protocol (auth flow, TLS, TokenSet)
-crates/web-api/         stateless Axum API (/health, /ping, /api/auth/*, /api/magister/*)
-Dockerfile.web / Caddyfile / docker-compose.yml    VPS stack
-crates/web-api/Dockerfile / render.yaml            free-tier pieces
-.github/workflows/     deploy-web.yml (Pages), release.yml (desktop+Android)
-```
+| Platform            | How                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Android**         | Add the [F-Droid repo](https://fridayapp.nl/fdroid/repo) in F-Droid (Settings → Repositories → **+**), use [Obtainium](https://apps.obtainium.imranr.dev/redirect.html?r=obtainium://add/https://github.com/JPDeerenberg/friday), or download the [APK](https://github.com/JPDeerenberg/friday/releases/latest). **arm64 only**; 32-bit phones are not supported. |
+| **Windows / Linux** | Download the installer or AppImage from [GitHub Releases](https://github.com/JPDeerenberg/friday/releases/latest).                                                                                                                                                                                                                                                |
+| **Web / PWA**       | Open [fridayapp.nl](https://fridayapp.nl) in a modern browser. Use the browser menu to add Friday to your home screen.                                                                                                                                                                                                                                            |
+| **iPhone / iPad**   | There is no native iOS app. Use the web version in Safari and choose **Share → Add to Home Screen**.                                                                                                                                                                                                                                                              |
+| **Self-host**       | See [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).                                                                                                                                                                                                                                                                                                                 |
 
----
+Add F-Droid: [open the repo](https://fridayapp.nl/fdroid/repo) or [scan the QR code](https://fridayapp.nl/fdroid/repo/index.png).
 
-## Contributing
+Per-platform details, including the F-Droid QR code and the Windows SmartScreen note, are in [docs/INSTALL.md](docs/INSTALL.md).
 
-Issues and PRs are welcome — this is a one-maintainer student project, so small, focused PRs land fastest.
+Desktop/web notifications are foreground-only on the web (no server push and no tokens on the server). Windows toasts need an installed build; Linux needs `libayatana-appindicator3` for the tray; Flatpak needs the notification and StatusNotifier talk names. Details are in the Dutch section above.
 
-1. Fork, create a branch, `pnpm install`.
-2. Match the existing style: Svelte 5 runes, Tailwind utility-first with `--m3-*` tokens, Dutch UI text, `Promise.allSettled()` for parallel fetches, Rust commands as `#[tauri::command] … -> Result<T, String>`.
-3. Run the checks for what you touched: `pnpm check`, `pnpm test`, and/or `cargo check --lib` / `cargo test --lib` in `src-tauri/`.
-4. Keep the Rust↔TS mirrors in sync (`ai/grade_calc.rs` ↔ `lib/grades/predictor.ts`) and never weaken the auth invariants in `client.rs` (see `AGENTS.md` §5 and the diagnosis doc above).
-5. Bump the version in all three places (`package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`) and use `fix(scope): … (x.y.z)` / `feat(scope): … (x.y.z)` commit messages.
+> **Demo:** [fridayapp.nl/?demo=1](https://fridayapp.nl/?demo=1) opens Friday with fictional data — no account needed. Nothing is stored.
 
-`AGENTS.md` in the repo root is the detailed reference for AI coding agents (architecture, Android sync rules, auth pitfalls) — worth skimming even as a human contributor.
+### Privacy and safety
 
----
+On desktop and Android, Friday talks to Magister directly; your password goes to the Magister login and your tokens stay in your device's secure storage. On the web version, your password passes through our stateless API to Magister once and is not stored there; your tokens and local copies stay in your browser, but reads and AI requests do pass through that API. The server keeps no database or sessions, and on a self-hosted instance the operator controls the server; AI providers only see the data your AI request includes — read exactly what is stored where in [docs/PRIVACY.md](docs/PRIVACY.md).
 
-## Acknowledgements
+### Documentation
+
+- [Install per platform](docs/INSTALL.md)
+- [Self-hosting and local development](docs/SELF-HOSTING.md)
+- [Architecture and login flow](docs/ARCHITECTURE.md)
+- [Privacy per platform](docs/PRIVACY.md)
+- [Security and reporting vulnerabilities](SECURITY.md)
+- [Contributing](CONTRIBUTING.md)
+- [Changelog for students](CHANGELOG.nl.md)
+- [AGENTS.md](AGENTS.md) — detailed reference for developers and AI agents
+
+### Contributing
+
+Contributions are welcome through issues and small, focused pull requests. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the checks and conventions, and [AGENTS.md](AGENTS.md) for the auth and Android sync rules before touching those areas.
+
+### License
+
+MIT — see [LICENSE](LICENSE). Copyright © 2024 Joris Deerenberg.
+
+### Acknowledgements
 
 - [Discipulus](https://github.com/Discipulus) — alternative Magister client that heavily inspired Friday's development and logic.
-- [MagisterPy](https://github.com/magisterpy) — prior art on the unofficial Magister API (self-hosters share the same ToS responsibility).
-
-## License
-
-MIT — see [LICENSE](./LICENSE). Copyright © 2024 Joris Deerenberg.
+- [MagisterPy](https://github.com/magisterpy) — prior art on the unofficial Magister API.
