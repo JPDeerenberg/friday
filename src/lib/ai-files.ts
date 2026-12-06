@@ -8,6 +8,10 @@
  * `readable: false` with a Dutch reason.
  */
 
+import type { PdfTextLoader } from "./pdf-loader.ts";
+
+export type { PdfTextLoader } from "./pdf-loader.ts";
+
 export const MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024;
 export const DEFAULT_PAGE_CHARS = 8000;
 export const EXTRACT_MAX_CHARS = 200_000;
@@ -239,9 +243,12 @@ export function __clearFileState(): void {
 
 // ─── Extraction (lazy heavy deps) ──────────────────────────────────────────
 
-export interface PdfTextLoader {
-  getText(data: Uint8Array): string | Promise<string>;
-}
+// Injected by vite.config.js. `typeof` keeps plain `node` test runs (where
+// the define is absent) from throwing a ReferenceError.
+const NATIVE_BUILD = typeof __NATIVE_BUILD__ === "boolean" && __NATIVE_BUILD__;
+
+const NATIVE_FILES_ERROR =
+  "Bijlagen lezen is niet beschikbaar in de app. Gebruik de webversie van Friday.";
 
 let pdfLoader: PdfTextLoader | null = null;
 
@@ -251,44 +258,11 @@ export function __setPdfLoader(loader: PdfTextLoader | null): void {
 }
 
 async function defaultPdfLoader(): Promise<PdfTextLoader> {
-  const pdfjs = (await import("pdfjs-dist")) as unknown as {
-    getDocument: (opts: unknown) => { promise: Promise<PdfDoc> };
-    GlobalWorkerOptions: { workerSrc: string };
-  };
-  if (!pdfjs.GlobalWorkerOptions.workerSrc) {
-    // Bundle the worker as an asset URL (Vite ?url) so text extraction
-    // works off the main thread without a CDN.
-    const worker =
-      (await import("pdfjs-dist/build/pdf.worker.min.mjs?url")) as unknown as {
-        default: string;
-      };
-    pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
-  }
-  return {
-    getText: async (data: Uint8Array): Promise<string> => {
-      const doc = await pdfjs.getDocument({ data }).promise;
-      const parts: string[] = [];
-      for (let i = 1; i <= doc.numPages; i++) {
-        const page = await doc.getPage(i);
-        const content = await page.getTextContent();
-        parts.push(
-          content.items
-            .map((it) => (it as { str?: string }).str ?? "")
-            .join(" "),
-        );
-      }
-      return parts.join("\n\n");
-    },
-  };
-}
-
-interface PdfDoc {
-  numPages: number;
-  getPage(i: number): Promise<PdfPage>;
-}
-
-interface PdfPage {
-  getTextContent(): Promise<{ items: unknown[] }>;
+  if (NATIVE_BUILD) throw new Error(NATIVE_FILES_ERROR);
+  // The whole pdfjs module (chunk + worker asset) lives in pdf-loader.ts so
+  // native builds can drop it through the compile-time branch above.
+  const mod = await import("./pdf-loader.ts");
+  return mod.createPdfLoader();
 }
 
 /** Extract plain text from attachment bytes (web engines). */
@@ -311,6 +285,7 @@ export async function extractText(
     ct.includes("officedocument.wordprocessingml") ||
     ct.includes("docx")
   ) {
+    if (NATIVE_BUILD) throw new Error(NATIVE_FILES_ERROR);
     const mammoth = (await import("mammoth")) as unknown as {
       extractRawText: (opts: {
         buffer: ArrayBuffer;

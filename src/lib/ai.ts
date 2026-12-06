@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { WebApiError } from "./backend.ts";
+import { isDemoMode } from "./demo-mode.ts";
 import { loadWebSession, sessionTierA, webBackend } from "./web-session.ts";
 import {
   loadWebAiConfig,
@@ -36,6 +37,7 @@ import {
 import {
   runToolLoop,
   type LoopActivity,
+  type LoopToolCall,
   type LoopTurnTrace,
 } from "./ai-loop.ts";
 import {
@@ -50,7 +52,10 @@ import { classifyAiError } from "./ai-errors.ts";
 import type { AiErrorInfo } from "./ai-errors.ts";
 
 function isWeb(): boolean {
-  return typeof window !== "undefined" && !(window as any).__TAURI__;
+  return (
+    isDemoMode() ||
+    (typeof window !== "undefined" && !(window as any).__TAURI__)
+  );
 }
 
 export type AiProviderType =
@@ -88,6 +93,8 @@ export interface AiMessage {
     name: string;
     arguments: any;
     status: "Pending" | "Completed" | "Failed";
+    /** Gemini 3 thought signature, echoed verbatim on replay. */
+    thoughtSignature?: string;
   }>;
   /** Set on failed turns (item 9): rendered as an error bubble with retry. */
   error?: AiErrorInfo;
@@ -95,6 +102,26 @@ export interface AiMessage {
   stopped?: boolean;
   /** Compact tool trace of the turn that produced this message (Phase 5). */
   trace?: LoopTurnTrace[];
+}
+
+/**
+ * Web proxy chat request. `inputTargetTokens` is the profile's context target
+ * (0 = unchanged); the web-api mirror uses it for the same Groq wire trim as
+ * the native `openai.rs` path. Provider sessions (`chatId`) stay per-request
+ * and are never persisted in chat history.
+ */
+export interface WebAiChatRequest {
+  provider: AiProviderType;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  maxTokens: number;
+  temperature: number;
+  parallelToolCalls?: boolean | null;
+  inputTargetTokens: number;
+  chatId?: string;
+  messages: unknown[];
+  tools: unknown[];
 }
 
 /** A side-effecting action the AI staged that still awaits user confirmation. */
@@ -237,6 +264,8 @@ export async function setAiConfig(
   notesUseInChats?: boolean,
   aiMode?: AiMode,
 ): Promise<void> {
+  // Demo AI is scripted; never persist a key or settings.
+  if (isDemoMode()) return;
   if (isWeb()) {
     // Empty key keeps the stored one (Settings shows an empty field even
     // when a key is stored — same contract as desktop).
@@ -372,6 +401,7 @@ export async function aiChat(
   pageContext?: string,
   signal?: AbortSignal,
   hooks?: AiChatHooks,
+  chatId?: string,
 ): Promise<string> {
   if (isWeb()) {
     const cfg = await requireWebAi();
@@ -383,23 +413,23 @@ export async function aiChat(
     const diagStart = Date.now();
     const systemPrompt = buildWebSystemPrompt(pageContext, false, notes);
     try {
-      const out = await webBackend().aiProxyStreamChat(
-        {
-          provider: cfg.provider,
-          baseUrl: cfg.baseUrl,
-          model: cfg.model,
-          apiKey: cfg.apiKey,
-          maxTokens: profile.maxTokens,
-          temperature: profile.temperature,
-          parallelToolCalls: profile.parallelToolCalls,
-          messages: [{ role: "system", content: systemPrompt }, ...messages],
-          tools: [],
-        },
-        {
-          signal,
-          onText: (delta) => hooks?.onTextDelta?.(delta),
-        },
-      );
+      const request: WebAiChatRequest = {
+        provider: cfg.provider,
+        baseUrl: cfg.baseUrl,
+        model: cfg.model,
+        apiKey: cfg.apiKey,
+        maxTokens: profile.maxTokens,
+        temperature: profile.temperature,
+        parallelToolCalls: profile.parallelToolCalls,
+        inputTargetTokens: profile.inputTargetTokens,
+        chatId,
+        messages: [{ role: "system", content: systemPrompt }, ...messages],
+        tools: [],
+      };
+      const out = await webBackend().aiProxyStreamChat(request, {
+        signal,
+        onText: (delta) => hooks?.onTextDelta?.(delta),
+      });
       recordAiDiag({
         provider: cfg.provider,
         model: cfg.model,
@@ -445,6 +475,7 @@ export async function aiChat(
       invoke("ai_chat", {
         messagesJson: JSON.stringify(messages),
         pageContext: pageContext || null,
+        chatId: chatId || null,
       }),
     );
   } catch (e) {
@@ -467,6 +498,7 @@ export async function aiChatWithTools(
   personId?: number,
   signal?: AbortSignal,
   hooks?: AiChatHooks,
+  chatId?: string,
 ): Promise<AiChatWithToolsResult> {
   if (isWeb()) {
     return webChatWithToolsLoop(
@@ -475,6 +507,7 @@ export async function aiChatWithTools(
       personId ?? 0,
       signal,
       hooks,
+      chatId,
     );
   }
   let result: AiChatWithToolsResult;
@@ -488,6 +521,7 @@ export async function aiChatWithTools(
           personId: personId || 0,
           // Frontend AI-Planning settings so the AI replan respects them.
           planSettings: loadSettings().aiSchedule ?? null,
+          chatId: chatId || null,
         }) as Promise<AiChatWithToolsResult>,
     );
   } catch (e) {
@@ -578,20 +612,26 @@ export async function aiPageInsight(
           ? `Pagina: Cijfers\nData: ${dataJson}\nVraag: ${query}`
           : `Pagina: ${page}\nData: ${dataJson}\nVraag: ${query}`;
     const cfg = await requireWebAi();
-    const out = await webBackend().aiProxy<{
-      content: string;
-      toolCalls: unknown[];
-    }>("chat", {
+    const profile = pickProfile(cfg.provider, cfg.model, cfg.aiMode);
+    const request: WebAiChatRequest = {
       provider: cfg.provider,
       baseUrl: cfg.baseUrl,
       model: cfg.model,
       apiKey: cfg.apiKey,
+      maxTokens: profile.maxTokens,
+      temperature: profile.temperature,
+      parallelToolCalls: profile.parallelToolCalls,
+      inputTargetTokens: profile.inputTargetTokens,
       messages: [
         { role: "system", content: buildWebSystemPrompt(pageContext, false) },
         { role: "user", content: query },
       ],
       tools: [],
-    });
+    };
+    const out = await webBackend().aiProxy<{
+      content: string;
+      toolCalls: unknown[];
+    }>("chat", request);
     return out.content;
   }
   let result: string;
@@ -736,6 +776,7 @@ async function webChatWithToolsLoop(
   personId: number,
   signal?: AbortSignal,
   hooks?: AiChatHooks,
+  chatId?: string,
 ): Promise<AiChatWithToolsResult> {
   const cfg = await requireWebAi();
   let profile = pickProfile(cfg.provider, cfg.model, cfg.aiMode);
@@ -747,6 +788,7 @@ async function webChatWithToolsLoop(
     baseUrl: cfg.baseUrl,
     model: cfg.model,
     apiKey: cfg.apiKey,
+    chatId,
   };
   const notes = await notesPromptFor(cfg.notesUseInChats, cfg.notesAiCanEdit);
   const lastUser =
@@ -810,21 +852,25 @@ async function webChatWithToolsLoop(
     chat: async (msgs, opts) => {
       for (let attempt = 0; ; attempt++) {
         try {
-          const res = await be.aiProxyStreamChat(
-            {
-              ...proxyBase,
-              messages: msgs,
-              tools: opts.toolsEnabled ? tools : [],
-              maxTokens: profile.maxTokens,
-              temperature: profile.temperature,
-              parallelToolCalls: profile.parallelToolCalls,
-            },
-            {
-              signal: opts.signal,
-              onText: (delta) => opts.onTextDelta?.(delta),
-            },
-          );
-          return { content: res.content ?? "", toolCalls: res.toolCalls ?? [] };
+          const request: WebAiChatRequest = {
+            ...proxyBase,
+            messages: msgs,
+            tools: opts.toolsEnabled ? tools : [],
+            maxTokens: profile.maxTokens,
+            temperature: profile.temperature,
+            parallelToolCalls: profile.parallelToolCalls,
+            inputTargetTokens: profile.inputTargetTokens,
+          };
+          const res = await be.aiProxyStreamChat(request, {
+            signal: opts.signal,
+            onText: (delta) => opts.onTextDelta?.(delta),
+          });
+          return {
+            content: res.content ?? "",
+            // The backend forwards Gemini's thoughtSignature verbatim even
+            // though its fallback type does not list it yet (web-api mirror).
+            toolCalls: (res.toolCalls ?? []) as LoopToolCall[],
+          };
         } catch (e) {
           const info = classifyAiError(e);
           const text = `${info.message} ${info.detail ?? ""} ${String(e)}`;

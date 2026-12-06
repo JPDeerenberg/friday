@@ -42,3 +42,9 @@ src-tauri/gen/android/buildSrc/src/main/java/com/joris/friday/kotlin/BuildTask.k
 dependabot-alerts.md
 security-reports.md
 
+
+# Local OpenCode config (may contain API keys — never commit)
+config.json
+
+# Local Playwright MCP artifacts
+.playwright-mcp/

@@ -551,7 +551,7 @@ test("webFetchAssignmentItems pages until a short page and drops repeats", async
           : mk(0, 0)) as unknown as T;
     },
   };
-  const items = await webFetchAssignmentItems(
+  const result = await webFetchAssignmentItems(
     fake,
     TOKENS,
     7,
@@ -559,7 +559,9 @@ test("webFetchAssignmentItems pages until a short page and drops repeats", async
     "2026-12-31",
   );
   assert.deepStrictEqual(skips, ["0", "50"]);
-  assert.strictEqual(items.length, 70);
+  assert.strictEqual(result.items.length, 70);
+  assert.strictEqual(result.complete, true);
+  assert.strictEqual(result.pages, 2);
 
   // A server that ignores skip must not loop forever.
   let calls = 0;
@@ -576,7 +578,8 @@ test("webFetchAssignmentItems pages until a short page and drops repeats", async
     "2013-01-01",
     "2026-12-31",
   );
-  assert.strictEqual(again.length, 50);
+  assert.strictEqual(again.items.length, 50);
+  assert.strictEqual(again.complete, true);
   assert.strictEqual(calls, 2);
 
   const broken: TierA = {
@@ -584,9 +587,48 @@ test("webFetchAssignmentItems pages until a short page and drops repeats", async
       return { oops: 1 } as unknown as T;
     },
   };
+  // Nothing usable came back: the first page still throws.
   await assert.rejects(
     webFetchAssignmentItems(broken, TOKENS, 7, "2013-01-01", "2026-12-31"),
     /onverwacht/,
+  );
+});
+
+test("a failure on page 3 keeps pages 1-2 and points at the missing skip", async () => {
+  const mk = (from: number, to: number) => ({
+    Items: Array.from({ length: to - from }, (_, i) => ({ Id: from + i })),
+  });
+  const failing: TierA = {
+    async magister<T>(_: SessionTokens, _m: string, path: string): Promise<T> {
+      const skip = Number(/skip=(\d+)/.exec(path)![1]);
+      if (skip === 100) throw new Error("HTTP 503");
+      return (skip === 0
+        ? mk(0, 50)
+        : skip === 50
+          ? mk(50, 100)
+          : mk(0, 0)) as unknown as T;
+    },
+  };
+  const partial = await webFetchAssignmentItems(
+    failing,
+    TOKENS,
+    7,
+    "2026-11-08",
+    "2027-12-06",
+  );
+  assert.strictEqual(partial.complete, false);
+  assert.strictEqual(partial.pages, 2);
+  assert.strictEqual(partial.nextSkip, 100);
+  assert.strictEqual(partial.items.length, 100);
+  assert.match(String(partial.error), /503/);
+
+  // Resuming starts at the first missing page. If that page is still down,
+  // nothing new came back, so the call rejects and the saved copy is used.
+  await assert.rejects(
+    webFetchAssignmentItems(failing, TOKENS, 7, "2026-11-08", "2027-12-06", {
+      skip: 100,
+    }),
+    /503/,
   );
 });
 

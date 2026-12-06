@@ -156,6 +156,10 @@ mod tests {
     #[test]
     fn auto_picks_lite_for_groq_and_small_models() {
         assert_eq!(pick_profile("groq", "llama-3.3-70b", "auto").name, "lite");
+        assert_eq!(
+            pick_profile("openai_compatible", "openai/gpt-oss-120b", "auto").name,
+            "lite"
+        );
         assert_eq!(pick_profile("openai", "gpt-4.1-mini", "auto").name, "lite");
         assert_eq!(
             pick_profile("deepseek", "deepseek-chat", "auto").name,

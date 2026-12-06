@@ -1,0 +1,13 @@
+Friday is een gratis, open-source app voor je Magister-account, gemaakt door en voor leerlingen.
+
+Met Friday heb je:
+• Je rooster en eerstvolgende les in één oogopslag
+• Cijfers als verzamelkaarten, met zeldzaamheden en een cijfer-simulator
+• Berichten, huiswerk en toetsen op één plek
+• Wrapped, XP en missies om je schooljaar bij te houden
+• Vrienden toevoegen met een link of QR-code en jullie cijfers vergelijken
+• Een AI-planner die helpt met je week (optioneel)
+
+Friday is onafhankelijk en niet verbonden aan Magister of Iddink. Je logt in met je eigen schoolaccount. Op de webversie gaat je wachtwoord één keer via de server naar Magister en wordt het niet opgeslagen; de app zelf praat rechtstreeks met Magister. Er zijn geen advertenties en er worden geen gegevens verkocht.
+
+Beschikbaar voor Android (arm64), Windows, Linux en als web-app.

@@ -1,6 +1,66 @@
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
+
+/// Redact personal data from a log before it leaves the device:
+///
+/// - school hostnames (`https://mijnschool.magister.net`)
+/// - person/account ids in Magister paths (`/personen/12345/…`)
+/// - bearer tokens and signed query parameters
+///
+/// Pure so it can be unit-tested without a Tauri runtime. Log lines remain
+/// useful for diagnosis: only the identifying parts are replaced.
+pub fn redact_log_text(input: &str) -> String {
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        vec![
+            // https://school.magister.net -> https://[school].magister.net
+            (
+                Regex::new(r"(?i)\b(https?)://[a-z0-9._-]+\.magister\.net").unwrap(),
+                "$1://[school].magister.net",
+            ),
+            // Bare host without a scheme (e.g. copied out of a header).
+            (
+                Regex::new(r"(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.magister\.net").unwrap(),
+                "[school].magister.net",
+            ),
+            // /personen/12345/... -> /personen/[id]/...
+            (
+                Regex::new(r"(?i)\b(personen|leerlingen|accounts|profielen)/\d+").unwrap(),
+                "$1/[id]",
+            ),
+            // Authorization: Bearer <token>
+            (
+                Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+").unwrap(),
+                "Bearer [redacted]",
+            ),
+            // ?signature=...&token=... (also catches encoded/JSON-free variants)
+            (
+                Regex::new(
+                    r#"(?i)([?&](?:signature|sig|token|access_token|refresh_token|id_token|code|key|apikey|api_key|password)=)[^&\s"'<>]+"#,
+                )
+                .unwrap(),
+                "$1[redacted]",
+            ),
+            // "access_token":"..." inside JSON log lines.
+            (
+                Regex::new(
+                    r#"(?i)("(?:access_token|refresh_token|id_token|token|signature|password)"\s*:\s*")[^"]*(")"#,
+                )
+                .unwrap(),
+                "$1[redacted]$2",
+            ),
+        ]
+    });
+
+    let mut out = input.to_string();
+    for (re, replacement) in rules {
+        out = re.replace_all(&out, *replacement).into_owned();
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogExportResult {
@@ -164,10 +224,12 @@ pub async fn export_debug_log(
         };
         let contents =
             std::fs::read(path).map_err(|e| format!("Kan {} niet lezen: {}", name, e))?;
+        let text = String::from_utf8_lossy(&contents);
+        let redacted = redact_log_text(&text);
         zip.start_file(name, options)
             .map_err(|e| format!("zip: {}: {}", name, e))?;
         use std::io::Write;
-        zip.write_all(&contents)
+        zip.write_all(redacted.as_bytes())
             .map_err(|e| format!("zip: {}: {}", name, e))?;
     }
 
@@ -186,4 +248,60 @@ pub async fn export_debug_log(
         file_name: zip_name,
         error: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_log_text;
+
+    #[test]
+    fn redacts_school_hosts_person_ids_and_tokens() {
+        let input = concat!(
+            "2026-12-05T10:00:00 INFO GET https://mijnschool.magister.net/api/personen/123456/cijfers\n",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc.def\n",
+            "GET https://school2.magister.net/api/leerlingen/987/opdrachten?signature=abc123&x=1\n",
+            "https://foo.magister.net/api/accounts/42/profielen/99?access_token=secret\n",
+            "{\"access_token\":\"json-secret\",\"msg\":\"ok\"}\n",
+            "connecting to school3.magister.net:443\n",
+            "2026-12-05T10:00:01 INFO token refresh ok\n",
+        );
+
+        let out = redact_log_text(input);
+
+        for leaked in [
+            "mijnschool",
+            "school2",
+            "school3",
+            "foo.magister.net",
+            "/personen/123456",
+            "/leerlingen/987",
+            "/accounts/42",
+            "/profielen/99",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "abc123",
+            "json-secret",
+            "access_token=secret",
+        ] {
+            assert!(!out.contains(leaked), "not redacted: {leaked}\n{out}");
+        }
+
+        assert!(out.contains("https://[school].magister.net"));
+        assert!(out.contains("personen/[id]"));
+        assert!(out.contains("leerlingen/[id]"));
+        assert!(out.contains("accounts/[id]"));
+        assert!(out.contains("profielen/[id]"));
+        assert!(out.contains("Bearer [redacted]"));
+        assert!(out.contains("signature=[redacted]"));
+        assert!(out.contains("access_token=[redacted]"));
+        assert!(out.contains("\"access_token\":\"[redacted]\""));
+        // Normal diagnostic text must survive.
+        assert!(out.contains("token refresh ok"));
+    }
+
+    #[test]
+    fn leaves_plain_log_lines_untouched() {
+        let line = "2026-12-05T10:00:00 INFO opdrachten bijgewerkt (12)\n";
+        assert_eq!(redact_log_text(line), line);
+        assert_eq!(redact_log_text(""), "");
+    }
 }

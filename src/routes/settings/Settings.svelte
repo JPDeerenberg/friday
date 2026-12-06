@@ -1,6 +1,20 @@
 <script lang="ts">
   import { userSettings, personId } from "#lib/stores.ts";
-  import { offlineStatus, clearOffline } from "#lib/offline.ts";
+  import {
+    effectsPreference,
+    setEffectsPreference,
+    type EffectsPreference,
+  } from "#lib/effects-tier.ts";
+  import {
+    offlineStatus,
+    offlineStorageState,
+    clearOffline,
+    getOfflineStorageInfo,
+    loadLastRun,
+    pruneOfflineFiles,
+    type OfflineLastRun,
+    type OfflineStorageInfo,
+  } from "#lib/offline.ts";
   import { runOfflineSync } from "#lib/offline-sync.ts";
   import { calendarChangesPopup } from "#lib/calendar-changes.ts";
   import {
@@ -31,6 +45,10 @@
     clearDebugLogs,
     isWebBuild,
   } from "#lib/api.ts";
+  import {
+    getDefaultNotifyAdapter,
+    isAndroidTauri,
+  } from "#lib/notify-adapters.ts";
   import {
     getAiConfig,
     setAiConfig,
@@ -74,6 +92,7 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import ColorSwatchPicker from "#lib/components/ColorSwatchPicker.svelte";
   import Switch from "#lib/components/Switch.svelte";
+  import SyncHealthCard from "#lib/components/SyncHealthCard.svelte";
   import LetterGradesEditor from "#lib/components/LetterGradesEditor.svelte";
   import CompensationEditor from "#lib/components/CompensationEditor.svelte";
   import TeacherNamesEditor from "#lib/components/TeacherNamesEditor.svelte";
@@ -93,9 +112,19 @@
     isAndroidWebView,
     folderLabelFromUri,
   } from "#lib/folder-picker.ts";
+  import {
+    enterDemo,
+    exitDemo,
+    isDemoMode,
+    resetDemo,
+  } from "#lib/demo-mode.ts";
 
   let isMobile = $state(false);
   let testingNotification = $state<string | null>(null);
+  let notifyTestResult = $state<{ ok: boolean; text: string } | null>(null);
+  let notifyPermission = $state<
+    "granted" | "denied" | "default" | "unsupported"
+  >("default");
   let activeSection = $state(isWebBuild() ? "agenda" : "ai");
   let activeSectionTitle = $state("AI Assistent");
   // Layout: viewport-based (matches the app's `md` breakpoint), used for sidebar vs master–detail.
@@ -191,13 +220,16 @@
 
   // Section navigation items (sidebar on desktop, list on mobile)
   // Web build additionally hides native-only sections (hideOnWeb).
+  const demo = isDemoMode();
   const isWeb = isWebBuild();
+  const isAndroidApp = !demo && isAndroidTauri();
+  const isDesktopApp = !isWeb && !isAndroidApp;
   const navItems = $derived.by(() => {
     const items = sections
-      .filter((s) => !s.hideIfDesktop || isMobile)
       .filter((s) => !s.hideOnWeb || !isWeb)
       .map((s) => ({ id: s.id, title: s.title }));
     items.push({ id: "about", title: "Over de app" });
+    items.push({ id: "demo", title: "Demo-modus" });
     return items;
   });
 
@@ -244,6 +276,26 @@
   let logClearBusy = $state(false);
   let offlineBusy = $state(false);
   let offlineMsg = $state<string | null>(null);
+  let lastOfflineRun = $state<OfflineLastRun | null>(null);
+  let offlineInfo = $state<OfflineStorageInfo | null>(null);
+  let offlineCleanBusy = $state(false);
+
+  function bytesText(bytes: number | null | undefined): string {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes)) return "—";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024)
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  }
+
+  async function refreshOfflineInfo() {
+    try {
+      offlineInfo = await getOfflineStorageInfo();
+    } catch {
+      offlineInfo = null;
+    }
+  }
 
   function offlineWhen(ts: number | null): string {
     if (!ts) return "nog niet opgeslagen";
@@ -255,6 +307,14 @@
     });
   }
 
+  /** Compacte lijst met mislukte onderdelen van de laatste opslagronde. */
+  function offlineFailed(run: OfflineLastRun | null): string {
+    if (!run?.failed.length) return "";
+    const shown = run.failed.slice(0, 6).join(", ");
+    const rest = run.failed.length - 6;
+    return rest > 0 ? `${shown} en ${rest} meer` : shown;
+  }
+
   async function doOfflineSync() {
     const pid = $personId;
     if (!pid || offlineBusy) return;
@@ -262,6 +322,12 @@
     offlineMsg = null;
     try {
       const r = await runOfflineSync(pid, { force: true });
+      lastOfflineRun = {
+        at: Date.now(),
+        done: r.done,
+        failed: r.failed,
+        offline: r.offline,
+      };
       offlineMsg = r.offline
         ? "Geen verbinding met Magister — je bewaarde gegevens blijven beschikbaar."
         : r.failed.length
@@ -271,6 +337,25 @@
       offlineMsg = `Opslaan mislukt: ${e}`;
     } finally {
       offlineBusy = false;
+      void refreshOfflineInfo();
+    }
+  }
+
+  async function doOfflineCleanup() {
+    if (offlineCleanBusy) return;
+    offlineCleanBusy = true;
+    offlineMsg = null;
+    try {
+      const removed = await pruneOfflineFiles();
+      offlineMsg =
+        removed > 0
+          ? `${removed} oude bijlage(n) opgeruimd.`
+          : "Er waren geen oude bijlagen om op te ruimen.";
+      await refreshOfflineInfo();
+    } catch (e) {
+      offlineMsg = `Opruimen mislukt: ${e}`;
+    } finally {
+      offlineCleanBusy = false;
     }
   }
 
@@ -282,7 +367,9 @@
     )
       return;
     await clearOffline();
+    lastOfflineRun = null;
     offlineMsg = "Offline-opslag gewist.";
+    void refreshOfflineInfo();
   }
   let logClearResult = $state<string | null>(null);
   let logClearOk = $state(true);
@@ -308,6 +395,10 @@
   let aiHasKey = $state(false);
   let aiNotesAiCanEdit = $state(true);
   let aiNotesUseInChats = $state(true);
+  /** Provider model list for the datalist; never overwrites aiModel. */
+  let aiModelOptions = $state<string[]>([]);
+  let aiModelsLoading = $state(false);
+  let aiModelsNote = $state<string | null>(null);
 
   // --- AI Geheugen (notes) state ---
   let notesText = $state("");
@@ -364,6 +455,11 @@
   }
 
   onMount(() => {
+    void loadLastRun().then((run) => {
+      lastOfflineRun = run;
+    });
+    void refreshOfflineInfo();
+
     isMobile =
       /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(
         navigator.userAgent,
@@ -383,6 +479,15 @@
       .then((interval) => {
         if (interval && interval > 0) {
           intervalSeconds = interval;
+          if (isAndroidApp) {
+            const minutes = Math.round(interval / 60);
+            if ([5, 10, 15, 30, 60].includes(minutes)) {
+              userSettings.update((s) => ({
+                ...s,
+                notifyIntervalMinutes: minutes,
+              }));
+            }
+          }
         }
       })
       .catch((e) => {
@@ -395,6 +500,14 @@
           disableSyncAtNight = config.enabled;
           disableSyncAtNightStart = config.startHour;
           disableSyncAtNightEnd = config.endHour;
+          if (isAndroidApp) {
+            userSettings.update((s) => ({
+              ...s,
+              notifyNightSleep: config.enabled === true,
+              notifyNightSleepStart: config.startHour,
+              notifyNightSleepEnd: config.endHour,
+            }));
+          }
         }
       })
       .catch((e) => {
@@ -404,10 +517,27 @@
     getDisableAllNotifications()
       .then((disabled) => {
         disableAllNotifications = disabled;
+        if (isAndroidApp) {
+          userSettings.update((s) => ({
+            ...s,
+            notifyEnabled: !disabled,
+          }));
+        }
       })
       .catch((e) => {
         console.error("Failed to load disable all notifications config", e);
       });
+
+    if (!isAndroidApp) {
+      void getDefaultNotifyAdapter()
+        .permission()
+        .then((permission) => {
+          notifyPermission = permission;
+        })
+        .catch(() => {
+          notifyPermission = "unsupported";
+        });
+    }
 
     getDndAccessStatus()
       .then((granted) => {
@@ -424,25 +554,35 @@
             dndAccessGranted = granted;
           })
           .catch(() => {});
+        if (!isAndroidApp) {
+          void getDefaultNotifyAdapter()
+            .permission()
+            .then((permission) => {
+              notifyPermission = permission;
+            })
+            .catch(() => {});
+        }
       }
     });
 
-    // Fetch GitHub repo stats
-    fetch("https://api.github.com/repos/JPDeerenberg/friday")
-      .then((r) => {
-        if (!r.ok) throw new Error(`Status ${r.status}`);
-        return r.json();
-      })
-      .then((data) => {
-        repoStats = {
-          stars: data.stargazers_count,
-          forks: data.forks_count,
-          openIssues: data.open_issues_count,
-        };
-      })
-      .catch((e) => {
-        repoStatsError = `Kon repo info niet laden: ${e.message || e}`;
-      });
+    // Fetch GitHub repo stats (never in the demo: zero network calls).
+    if (!demo) {
+      fetch("https://api.github.com/repos/JPDeerenberg/friday")
+        .then((r) => {
+          if (!r.ok) throw new Error(`Status ${r.status}`);
+          return r.json();
+        })
+        .then((data) => {
+          repoStats = {
+            stars: data.stargazers_count,
+            forks: data.forks_count,
+            openIssues: data.open_issues_count,
+          };
+        })
+        .catch((e) => {
+          repoStatsError = `Kon repo info niet laden: ${e.message || e}`;
+        });
+    }
 
     // Load running app version (dynamic — replaces the old hardcoded footer)
     getCurrentVersion()
@@ -464,7 +604,12 @@
         aiUseDataAccess = config.use_data_access ?? true;
         aiNotesAiCanEdit = config.ai_notes_ai_can_edit ?? true;
         aiNotesUseInChats = config.ai_notes_use_in_chats ?? true;
+        aiModelOptions = [];
         aiLoaded = true;
+        // Best-effort: a 404/offline just keeps the static suggestions.
+        if (config.enabled && (config.has_api_key || config.api_key)) {
+          void refreshAiModelOptions();
+        }
       })
       .catch((e) => {
         console.error("Failed to load AI config", e);
@@ -524,6 +669,11 @@
   function updateNumber(id: string, value: string) {
     const num = parseFloat(value);
     if (!isNaN(num)) {
+      if (id === "notifyNightSleepStart" || id === "notifyNightSleepEnd") {
+        const hour = Math.min(23, Math.max(0, Math.trunc(num)));
+        userSettings.update((s) => ({ ...s, [id]: hour }));
+        return;
+      }
       userSettings.update((s) => ({ ...s, [id]: num }));
     }
   }
@@ -573,28 +723,90 @@
     message: string,
   ) {
     testingNotification = type;
+    notifyTestResult = null;
     try {
       await new Promise((resolve) => setTimeout(resolve, 100));
+      let result;
       switch (type) {
         case "message":
-          await notifyNewMessage(title, message, "Test Sender");
+          result = await notifyNewMessage(title, message, "Test Sender");
           break;
         case "grade":
-          await notifyNewGrade(title, message, "12345");
+          result = await notifyNewGrade(title, message, "12345");
           break;
         case "deadline":
-          await notifyDeadline(title, message, "67890");
+          result = await notifyDeadline(title, message, "67890");
           break;
         case "calendar":
-          await notifyCalendarChange(title, message, "event_123");
+          result = await notifyCalendarChange(title, message, "event_123");
           break;
         default:
-          await triggerTestNotification();
+          result = await triggerTestNotification();
+      }
+      if (result && result.shown === false) {
+        notifyTestResult = {
+          ok: false,
+          text:
+            result.reason === "permission"
+              ? "Meldingen zijn geblokkeerd. Zet ze aan met de knop hierboven."
+              : `Melding niet verstuurd (${result.reason ?? "onbekend"}).`,
+        };
+      } else {
+        notifyTestResult = { ok: true, text: "Testmelding verstuurd." };
       }
     } catch (e) {
-      alert("Fout bij het versturen: " + e);
+      notifyTestResult = { ok: false, text: `Mislukt: ${String(e)}` };
     } finally {
       testingNotification = null;
+    }
+  }
+
+  function notifyPermissionLabel(): string {
+    return notifyPermission === "granted"
+      ? "Meldingen staan aan"
+      : "Meldingen aanzetten";
+  }
+
+  function notifyPermissionDescription(): string {
+    if (notifyPermission === "granted") {
+      return isWeb
+        ? "Meldingen werken zolang Friday in deze browser open is. Sluit je het tabblad, dan stopt het controleren."
+        : "Friday controleert op de achtergrond nieuwe cijfers, berichten, opdrachten en agendawijzigingen.";
+    }
+    if (notifyPermission === "denied") {
+      return isWeb
+        ? "Meldingen zijn geblokkeerd. Klik op het slotje in de adresbalk en zet Meldingen op Toestaan (Chrome/Edge: Instellingen → Website-instellingen → Meldingen; Firefox: Instellingen → Privacy → Meldingen)."
+        : "Meldingen zijn geblokkeerd in je systeeminstellingen. Windows: Instellingen → Systeem → Meldingen. Linux: meldingsinstellingen van je desktopomgeving.";
+    }
+    if (notifyPermission === "unsupported") {
+      return "Deze omgeving ondersteunt geen systeemmeldingen. De meldingenpagina blijft wel werken.";
+    }
+    return "Zet meldingen aan om nieuwe cijfers, berichten, deadlines en agendawijzigingen te ontvangen.";
+  }
+
+  async function requestNotifyPermission() {
+    notifyTestResult = null;
+    try {
+      const permission = await getDefaultNotifyAdapter().request();
+      notifyPermission = permission;
+      if (permission === "granted") {
+        notifyTestResult = { ok: true, text: "Meldingen staan nu aan." };
+      } else if (permission === "denied") {
+        notifyTestResult = {
+          ok: false,
+          text: "Meldingen zijn geweigerd. Volg de instructies hierboven om ze alsnog aan te zetten.",
+        };
+      } else {
+        notifyTestResult = {
+          ok: false,
+          text: "Meldingen zijn nog niet toegestaan.",
+        };
+      }
+    } catch (e) {
+      notifyTestResult = {
+        ok: false,
+        text: `Kon meldingen niet aanvragen: ${String(e)}`,
+      };
     }
   }
 
@@ -719,6 +931,10 @@
     );
     try {
       intervalResult = await setSyncInterval(clamped);
+      const minutes = Math.round(clamped / 60);
+      if ([5, 10, 15, 30, 60].includes(minutes)) {
+        userSettings.update((s) => ({ ...s, notifyIntervalMinutes: minutes }));
+      }
       addLog("info", `Interval set: ${intervalResult}`);
     } catch (e) {
       intervalResult = `Error: ${e}`;
@@ -737,6 +953,12 @@
         disableSyncAtNightStart,
         disableSyncAtNightEnd,
       );
+      userSettings.update((s) => ({
+        ...s,
+        notifyNightSleep: disableSyncAtNight,
+        notifyNightSleepStart: disableSyncAtNightStart,
+        notifyNightSleepEnd: disableSyncAtNightEnd,
+      }));
       addLog("info", `Night sleep set: ${result}`);
     } catch (e) {
       addLog("error", `Set night sleep failed: ${e}`);
@@ -750,6 +972,10 @@
     );
     try {
       const result = await setDisableAllNotifications(disableAllNotifications);
+      userSettings.update((s) => ({
+        ...s,
+        notifyEnabled: !disableAllNotifications,
+      }));
       addLog("info", `Disable notifications set: ${result}`);
     } catch (e) {
       addLog("error", `Set disable notifications failed: ${e}`);
@@ -899,6 +1125,33 @@
   function toggleDebug() {
     debugOpen = !debugOpen;
     if (debugOpen && !debugInfo) loadDebugInfo();
+  }
+
+  /**
+   * Fetch the provider's model list for the datalist. Uses the saved config
+   * (so save first when you just changed the provider) and never touches
+   * `aiModel`: a 404 or an empty list only falls back to the static examples.
+   */
+  async function refreshAiModelOptions() {
+    aiModelsLoading = true;
+    aiModelsNote = null;
+    try {
+      const models = await listAiModels();
+      if (models.length > 0) {
+        aiModelOptions = models;
+        aiModelsNote = `${models.length} modellen gevonden.`;
+      } else {
+        aiModelOptions = AI_PROVIDERS[aiProvider].models;
+        aiModelsNote =
+          "Geen modellenlijst ontvangen; de voorbeelden hieronder blijven staan.";
+      }
+    } catch {
+      aiModelOptions = AI_PROVIDERS[aiProvider].models;
+      aiModelsNote =
+        "Kon de modellenlijst niet ophalen; de voorbeelden hieronder blijven staan.";
+    } finally {
+      aiModelsLoading = false;
+    }
   }
 
   async function saveAiConfig() {
@@ -1499,6 +1752,19 @@
           ],
         },
         {
+          id: "effectsTier",
+          label: "Minder effecten",
+          description:
+            "Beperkt zware blur-, gloed- en deeltjeseffecten voor een vloeiendere app op oudere telefoons. Automatisch laat Friday zelf kiezen; Uit zet alle decoratieve effecten uit.",
+          type: "effects-select",
+          options: [
+            { value: "auto", label: "Automatisch" },
+            { value: "full", label: "Vol" },
+            { value: "lite", label: "Beperkt" },
+            { value: "off", label: "Uit" },
+          ],
+        },
+        {
           id: "uiHaptics",
           label: "Trillingen bij tikken",
           description:
@@ -1511,6 +1777,65 @@
       id: "meldingen",
       title: "Meldingen",
       settings: [
+        {
+          id: "notifyEnabled",
+          label: "Meldingen aan",
+          description:
+            "Hoofdschakelaar voor alle meldingen over nieuwe cijfers, berichten, deadlines en je agenda.",
+          type: "toggle",
+        },
+        {
+          id: "notifyPermission",
+          label: "Meldingen aanzetten",
+          description:
+            "Vraagt toestemming aan je browser of besturingssysteem.",
+          type: "action",
+          action: () => requestNotifyPermission(),
+          hideOnAndroid: true,
+        },
+        {
+          id: "notifyIntervalMinutes",
+          label: "Controle-interval",
+          description:
+            "Hoe vaak Friday Magister controleert. 15 minuten is een goede balans; op Android geldt minimaal 15 minuten.",
+          type: "select",
+          options: [
+            { value: "5", label: "Elke 5 minuten" },
+            { value: "10", label: "Elke 10 minuten" },
+            { value: "15", label: "Elke 15 minuten" },
+            { value: "30", label: "Elke 30 minuten" },
+            { value: "60", label: "Elk uur" },
+          ],
+        },
+        {
+          id: "notifyNightSleep",
+          label: "Nachtrust",
+          description:
+            "Pauzeer meldingen en controles 's nachts. Werkt ook over middernacht (bijvoorbeeld 22:00–07:00).",
+          type: "toggle",
+        },
+        {
+          id: "notifyNightHours",
+          label: "Nachtrust-uren",
+          description: "Van welk uur tot welk uur Friday stil blijft.",
+          type: "notify-hours",
+        },
+        {
+          id: "notifyCloseToTray",
+          label: "Sluiten naar systeemvak",
+          description:
+            "Blijf op de achtergrond meldingen controleren als je het venster sluit. Via het systeemvak open je Friday weer.",
+          type: "toggle",
+          desktopOnly: true,
+        },
+        {
+          id: "notifyStartAtLogin",
+          label: "Starten bij inloggen",
+          description:
+            "Start Friday automatisch (verborgen in het systeemvak) als je inlogt. Standaard uit.",
+          type: "toggle",
+          desktopOnly: true,
+        },
         {
           id: "notifyMessages",
           label: "Berichten",
@@ -1607,6 +1932,7 @@
             "Zet DND aan tijdens lessen (Android DND toegang nodig).",
           type: "toggle",
           hideOnWeb: true,
+          androidOnly: true,
         },
         {
           id: "testBasic",
@@ -1627,9 +1953,9 @@
           type: "action",
           action: () => openDndSettings(),
           hideOnWeb: true,
+          androidOnly: true,
         },
       ],
-      hideIfDesktop: true,
     },
     {
       id: "data",
@@ -1667,7 +1993,7 @@
           id: "exportLog",
           label: "Logbestand Exporteren",
           description:
-            "Exporteer het interne logbestand — handig om een probleem te melden, ook als het al even geleden is gebeurd.",
+            "Exporteer het interne logbestand — handig om een probleem te melden, ook als het al even geleden is gebeurd. Persoonlijke nummers en schooladressen worden automatisch verborgen.",
           type: "action",
           action: () => doExportLog(),
         },
@@ -1703,6 +2029,14 @@
   ];
 
   function updateSetting(id: string, value: any) {
+    if (id === "notifyIntervalMinutes") {
+      const n = Number(value);
+      userSettings.update((s) => ({
+        ...s,
+        notifyIntervalMinutes: [5, 10, 15, 30, 60].includes(n) ? n : 15,
+      }));
+      return;
+    }
     userSettings.update((s) => ({ ...s, [id]: value }));
   }
 
@@ -1851,7 +2185,7 @@
           </div>
 
           {#each sections as section, i}
-            {#if (!section.hideIfDesktop || isMobile) && (!section.hideOnWeb || !isWeb) && section.id === activeSection}
+            {#if (!section.hideOnWeb || !isWeb) && section.id === activeSection}
               <section
                 id="settings-{section.id}"
                 in:fly={{ y: 20, delay: 0 }}
@@ -1960,6 +2294,8 @@
                                 aiProvider = key as AiProviderType;
                                 aiBaseUrl = info.defaultBaseUrl;
                                 aiModel = info.defaultModel;
+                                aiModelOptions = info.models;
+                                aiModelsNote = null;
                               }}
                               class="h-auto! w-full min-w-0 flex-col items-start gap-0 py-3 px-4 text-left whitespace-normal! break-words"
                             >
@@ -1977,10 +2313,25 @@
 
                       <!-- Model -->
                       <div class="space-y-2">
-                        <label
-                          for="aiModel"
-                          class="text-label-medium text-gray-500">Model</label
-                        >
+                        <div class="flex items-center justify-between gap-3">
+                          <label
+                            for="aiModel"
+                            class="text-label-medium text-gray-500">Model</label
+                          >
+                          <Button
+                            variant="text"
+                            size="sm"
+                            onclick={refreshAiModelOptions}
+                            disabled={aiModelsLoading ||
+                              (!aiApiKey && !aiHasKey)}
+                          >
+                            {#if aiModelsLoading}<Icon
+                                name="loader"
+                                size={13}
+                                class="animate-spin"
+                              /> Ophalen...{:else}Modellen ophalen{/if}
+                          </Button>
+                        </div>
                         <input
                           id="aiModel"
                           type="text"
@@ -1990,13 +2341,13 @@
                           class="w-full bg-surface-800/80 border border-white/10 rounded-m3-xs px-4 py-3 text-body-medium text-white placeholder-gray-600 focus:outline-none focus:border-primary-500/50 transition-all"
                         />
                         <datalist id="aiModelSuggestions">
-                          {#each AI_PROVIDERS[aiProvider].models as model}
+                          {#each aiModelOptions.length > 0 ? aiModelOptions : AI_PROVIDERS[aiProvider].models as model}
                             <option value={model}></option>
                           {/each}
                         </datalist>
                         <p class="text-label-small text-gray-600">
                           Suggesties zijn voorbeelden; elk model-ID dat je
-                          provider accepteert werkt.
+                          provider accepteert werkt. {aiModelsNote ?? ""}
                         </p>
                       </div>
 
@@ -2946,8 +3297,11 @@
                   </div>
                 {:else}
                   <div class="space-y-2">
+                    {#if section.id === "meldingen"}
+                      <SyncHealthCard />
+                    {/if}
                     {#each section.settings as setting (setting.id)}
-                      {#if (!setting.hideOnWeb || !isWeb) && (setting.type !== "action" || !setting.compactFor)}
+                      {#if (!setting.hideOnWeb || !isWeb) && (!setting.hideOnAndroid || !isAndroidApp) && (!setting.androidOnly || isAndroidApp) && (!setting.desktopOnly || isDesktopApp) && (setting.type !== "action" || !setting.compactFor)}
                         <div
                           class="glass p-5 rounded-m3-md border-white/5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-6 transition-all hover:bg-surface-800/40 {setting.type ===
                             'letters-editor' ||
@@ -2960,14 +3314,18 @@
                             <p class="text-title-small text-gray-100">
                               {setting.id === "openDndSettings"
                                 ? dndActionLabel()
-                                : setting.label}
+                                : setting.id === "notifyPermission"
+                                  ? notifyPermissionLabel()
+                                  : setting.label}
                             </p>
                             <p
                               class="text-label-medium text-gray-500 mt-1 leading-relaxed"
                             >
                               {setting.id === "openDndSettings"
                                 ? dndActionDescription()
-                                : setting.description}
+                                : setting.id === "notifyPermission"
+                                  ? notifyPermissionDescription()
+                                  : setting.description}
                             </p>
                           </div>
 
@@ -3011,6 +3369,40 @@
                               step={setting.step ?? 1}
                               class="w-20 px-3 py-2 rounded-m3-xs bg-surface-950 border border-surface-700 text-title-small text-gray-100 text-center focus:outline-none focus:border-primary-500 shadow-inner"
                             />
+                          {:else if setting.type === "notify-hours"}
+                            <div class="flex items-center gap-2 shrink-0">
+                              <input
+                                type="number"
+                                min="0"
+                                max="23"
+                                value={$userSettings.notifyNightSleepStart}
+                                disabled={!$userSettings.notifyNightSleep}
+                                onchange={(e) =>
+                                  updateNumber(
+                                    "notifyNightSleepStart",
+                                    e.currentTarget.value,
+                                  )}
+                                aria-label="Nachtrust startuur"
+                                class="w-16 px-2 py-2 rounded-m3-xs bg-surface-950 border border-surface-700 text-title-small text-gray-100 text-center focus:outline-none focus:border-primary-500 shadow-inner disabled:opacity-40"
+                              />
+                              <span class="text-label-medium text-gray-500"
+                                >tot</span
+                              >
+                              <input
+                                type="number"
+                                min="0"
+                                max="23"
+                                value={$userSettings.notifyNightSleepEnd}
+                                disabled={!$userSettings.notifyNightSleep}
+                                onchange={(e) =>
+                                  updateNumber(
+                                    "notifyNightSleepEnd",
+                                    e.currentTarget.value,
+                                  )}
+                                aria-label="Nachtrust einduur"
+                                class="w-16 px-2 py-2 rounded-m3-xs bg-surface-950 border border-surface-700 text-title-small text-gray-100 text-center focus:outline-none focus:border-primary-500 shadow-inner disabled:opacity-40"
+                              />
+                            </div>
                           {:else if setting.type === "letters-editor"}
                             <div class="w-full sm:basis-full">
                               <LetterGradesEditor />
@@ -3031,11 +3423,28 @@
                             />
                           {:else if setting.type === "select"}
                             <select
-                              value={($userSettings as any)[setting.id]}
+                              value={setting.id === "notifyIntervalMinutes"
+                                ? String($userSettings.notifyIntervalMinutes)
+                                : ($userSettings as any)[setting.id]}
                               onchange={(e) =>
                                 updateSetting(
                                   setting.id,
                                   e.currentTarget.value,
+                                )}
+                              class="bg-surface-800 border-none text-gray-200 text-label-medium rounded-m3-sm px-4 py-2.5 outline-none cursor-pointer hover:bg-surface-700 transition-colors shadow-sm"
+                            >
+                              {#each setting.options as option}
+                                <option value={option.value}
+                                  >{option.label}</option
+                                >
+                              {/each}
+                            </select>
+                          {:else if setting.type === "effects-select"}
+                            <select
+                              value={$effectsPreference}
+                              onchange={(e) =>
+                                setEffectsPreference(
+                                  e.currentTarget.value as EffectsPreference,
                                 )}
                               class="bg-surface-800 border-none text-gray-200 text-label-medium rounded-m3-sm px-4 py-2.5 outline-none cursor-pointer hover:bg-surface-700 transition-colors shadow-sm"
                             >
@@ -3104,6 +3513,10 @@
                                 >
                               {:else if setting.id === "openDndSettings"}
                                 {dndActionLabel()}
+                              {:else if setting.id === "notifyPermission"}
+                                {notifyPermission === "granted"
+                                  ? "Aan"
+                                  : "Toestaan"}
                               {:else if setting.id === "previewGradeReveal"}
                                 Bekijken
                               {:else if setting.id === "resetCardCollection"}
@@ -3162,7 +3575,52 @@
                                   ? `Laatst opgeslagen: ${offlineWhen($offlineStatus.lastSyncAt)}`
                                   : "Staat uit"}
                               </p>
-                              <div class="flex items-center gap-2">
+                              {#if offlineInfo?.breakdown}
+                                <p
+                                  class="text-[11px] text-gray-500 text-right leading-relaxed max-w-[320px]"
+                                >
+                                  Agenda {bytesText(
+                                    offlineInfo.breakdown.calendar,
+                                  )} · Huiswerk {bytesText(
+                                    offlineInfo.breakdown.assignments,
+                                  )} · Berichten {bytesText(
+                                    offlineInfo.breakdown.messages,
+                                  )} · Bijlagen {bytesText(
+                                    offlineInfo.breakdown.files,
+                                  )} · Overig {bytesText(
+                                    offlineInfo.breakdown.kv,
+                                  )}
+                                </p>
+                              {:else if offlineInfo?.usage != null}
+                                <p class="text-label-small text-gray-500">
+                                  Gebruik: {bytesText(offlineInfo.usage)}
+                                </p>
+                              {/if}
+                              {#if offlineInfo}
+                                <p class="text-label-small text-gray-500">
+                                  Opslag: {bytesText(offlineInfo.usage)}
+                                  {#if offlineInfo.quota}
+                                    van {bytesText(offlineInfo.quota)}
+                                  {/if}
+                                  · {offlineInfo.persisted === true
+                                    ? "blijft bewaard"
+                                    : offlineInfo.persisted === false
+                                      ? "browser mag opruimen"
+                                      : "bewaren onbekend"}
+                                </p>
+                              {/if}
+                              {#if $offlineStorageState.full || offlineInfo?.full}
+                                <p
+                                  class="text-label-small text-amber-400 text-right max-w-[280px] leading-relaxed"
+                                >
+                                  {$offlineStorageState.message ??
+                                    offlineInfo?.message ??
+                                    "Opslag vol."}
+                                </p>
+                              {/if}
+                              <div
+                                class="flex flex-wrap items-center justify-end gap-2"
+                              >
                                 <Button
                                   variant="text"
                                   onclick={doOfflineClear}
@@ -3170,6 +3628,19 @@
                                   class="text-red-400! hover:text-red-300! px-3"
                                 >
                                   Wissen
+                                </Button>
+                                <Button
+                                  variant="text"
+                                  onclick={doOfflineCleanup}
+                                  disabled={offlineCleanBusy ||
+                                    !$userSettings.offlineStorage}
+                                  class="px-3"
+                                >
+                                  {#if offlineCleanBusy}<Icon
+                                      name="loader"
+                                      size={14}
+                                      class="animate-spin"
+                                    /> Bezig...{:else}Opslag opruimen{/if}
                                 </Button>
                                 <Button
                                   variant="tonal"
@@ -3191,6 +3662,13 @@
                                   class="text-label-small text-gray-500 text-right max-w-[260px]"
                                 >
                                   {offlineMsg}
+                                </p>
+                              {/if}
+                              {#if lastOfflineRun && lastOfflineRun.failed.length > 0}
+                                <p
+                                  class="text-label-small text-amber-400 text-right max-w-[260px] leading-relaxed"
+                                >
+                                  Niet gelukt: {offlineFailed(lastOfflineRun)}
                                 </p>
                               {/if}
                             </div>
@@ -3264,6 +3742,22 @@
                         {/if}
                       {/if}
                     {/each}
+                    {#if section.id === "meldingen" && notifyTestResult}
+                      <p
+                        class="text-label-medium px-1 {notifyTestResult.ok
+                          ? 'text-emerald-400'
+                          : 'text-red-400'}"
+                        role="status"
+                      >
+                        <Icon
+                          name={notifyTestResult.ok
+                            ? "check-circle"
+                            : "x-circle"}
+                          size={13}
+                          class="inline align-[-0.15em] mr-1"
+                        />{notifyTestResult.text}
+                      </p>
+                    {/if}
                   </div>
                 {/if}
               </section>
@@ -3862,7 +4356,11 @@
                 </a>
 
                 <!-- GitHub Stats via API -->
-                {#if repoStats}
+                {#if demo}
+                  <p class="text-label-small text-gray-600 text-center">
+                    GitHub-statistieken zijn uitgeschakeld in de demo.
+                  </p>
+                {:else if repoStats}
                   <div class="grid grid-cols-3 gap-3">
                     <div
                       class="bg-surface-900/50 rounded-m3-sm p-3 text-center border border-white/5"
@@ -3911,6 +4409,63 @@
                 {/if}
               </div>
               {@render debugPanel()}
+            </section>
+          {/if}
+
+          <!-- ===== DEMO MODE (D6) ===== -->
+          {#if activeSection === "demo"}
+            <section id="settings-demo" in:fly={{ y: 20 }} class="space-y-4">
+              <div
+                class="glass p-6 rounded-m3-md border-white/5 space-y-4 hover:bg-surface-800/40 transition-all"
+              >
+                <div class="flex items-start gap-3">
+                  <div
+                    class="w-10 h-10 rounded-m3-sm bg-primary-500/15 flex items-center justify-center text-primary-400 shrink-0"
+                  >
+                    <Icon name="sparkles" size={20} />
+                  </div>
+                  <div class="min-w-0">
+                    <h3 class="text-title-small text-gray-100">
+                      {demo
+                        ? "Je bekijkt de demo"
+                        : "Probeer Friday zonder account"}
+                    </h3>
+                    <p
+                      class="text-body-small text-gray-400 mt-1 leading-relaxed"
+                    >
+                      {#if demo}
+                        Alle cijfers, berichten, vrienden en missies zijn
+                        verzonnen. De demo gebruikt geen Magister-account, geen
+                        API-sleutel en schrijft niets naar je echte opslag.
+                      {:else}
+                        Start een tijdelijke demo met fictieve data. Handig om
+                        cijferkaarten, Wrapped, vrienden en de simulator te
+                        proberen voordat je inlogt.
+                      {/if}
+                    </p>
+                  </div>
+                </div>
+
+                {#if demo}
+                  <div class="flex flex-wrap gap-2">
+                    <Button variant="tonal" onclick={() => resetDemo()}>
+                      Demo resetten
+                    </Button>
+                    <Button variant="outlined" onclick={() => exitDemo()}>
+                      Demo verlaten
+                    </Button>
+                  </div>
+                  <p class="text-label-small text-gray-600">
+                    Reset wist de fictieve wijzigingen en laadt de demo opnieuw.
+                    Demo verlaten brengt je terug naar het inlogscherm; je echte
+                    gegevens blijven onaangeroerd.
+                  </p>
+                {:else}
+                  <Button variant="filled" onclick={() => enterDemo()}>
+                    Start demo
+                  </Button>
+                {/if}
+              </div>
             </section>
           {/if}
 

@@ -3,6 +3,7 @@ package com.joris.friday
 import android.app.NotificationManager
 import android.content.Context
 import androidx.core.app.NotificationCompat
+import androidx.work.BackoffPolicy
 import androidx.work.Data
 import androidx.work.WorkerParameters
 import androidx.work.multiprocess.RemoteCoroutineWorker
@@ -12,16 +13,75 @@ import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.TimeUnit
+
+/**
+ * Retry rules for the background sync (E1d).
+ *
+ * WorkManager's retry path is used with exponential backoff from 30 s, but a
+ * failing run is only retried three times in a row. After that the worker
+ * returns success and lets the exact-alarm chain (every `intervalMinutes`,
+ * ≤ 15 min in practice) try again — retrying forever turned one broken token
+ * store into 1,790 retries and 31 hours without a sync. A single warning
+ * notification per 12 h keeps the failure visible instead of silent.
+ *
+ * Pure object (no Android types) so it is unit-testable on the JVM.
+ */
+internal object SyncRetryPolicy {
+    const val MAX_CONSECUTIVE_FAILURES = 3
+    const val NOTIFY_COOLDOWN_MS = 12 * 60 * 60 * 1000L
+
+    /** Failures that a retry can actually fix (transient store/network trouble). */
+    fun isRetryableError(result: String): Boolean =
+        result == "ERROR" ||
+            result.startsWith("AUTH_ERROR") ||
+            result == "ERROR: STORE_UNAVAILABLE"
+
+    /** A dead session never recovers on retry; only a fresh login helps. */
+    fun isTerminalSessionError(result: String): Boolean =
+        result.startsWith("AUTH_REJECTED") ||
+            result == "ERROR: NO_TOKENS" ||
+            result == "ERROR: NO_PERSON_ID"
+
+    /** Stable, secret-free label for `sync_health.json`. */
+    fun failureCode(result: String, allSectionsFailed: Boolean = false): String = when {
+        allSectionsFailed -> "sections_failed"
+        result == "ERROR: STORE_UNAVAILABLE" -> "store_unavailable"
+        result.startsWith("AUTH_REJECTED") -> "auth_rejected"
+        result == "ERROR: NO_TOKENS" -> "no_tokens"
+        result == "ERROR: NO_PERSON_ID" -> "no_person"
+        result.startsWith("AUTH_ERROR") -> "auth_error"
+        else -> "error"
+    }
+
+    fun shouldRetry(consecutiveFailures: Int): Boolean =
+        consecutiveFailures < MAX_CONSECUTIVE_FAILURES
+
+    fun shouldNotify(
+        consecutiveFailures: Int,
+        lastNotifyAtMs: Long,
+        nowMs: Long,
+    ): Boolean =
+        consecutiveFailures >= MAX_CONSECUTIVE_FAILURES &&
+            (lastNotifyAtMs <= 0L || nowMs - lastNotifyAtMs >= NOTIFY_COOLDOWN_MS)
+}
 
 class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
     RemoteCoroutineWorker(appContext, workerParams) {
 
     private val TAG = "FridaySyncWorker"
 
-    // Declare the native method. `trigger` is one of alarm|periodic|manual and
-    // `nextAlarmAtMs` is the armed time of the next alarm (0 when unknown) —
-    // both are surfaced in the Rust info-level run line for cadence diagnosis.
-    private external fun runSync(dataDir: String, trigger: String, nextAlarmAtMs: Long): String
+    // Declare the native method. `trigger` is one of alarm|periodic|manual,
+    // `nextAlarmAtMs` is the armed time of the next alarm (0 when unknown) and
+    // `driftMs` is how late the alarm that started this run actually fired
+    // (0 for manual/periodic). All three are surfaced in the Rust info-level
+    // run line for cadence diagnosis (E1a).
+    private external fun runSync(
+        dataDir: String,
+        trigger: String,
+        nextAlarmAtMs: Long,
+        driftMs: Long,
+    ): String
 
     // Initialize ndk-context so the Rust keyring store can access the app context.
     // Must be called before any native call that reads/writes secrets. Safe to call
@@ -56,31 +116,19 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
             ?: applicationContext.filesDir.absolutePath
         Log.d(TAG, "Starting background sync... dataDir=$dataDir")
 
-        val prefs = applicationContext.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-
-        // Check if sync is paused due to storage issues
-        if (prefs.getBoolean("sync_paused_storage", false)) {
+        // Settings come from notification_prefs.json, read fresh on every run
+        // (E1e). SharedPreferences is cached per process and must not be used
+        // here: the :sync process would keep stale toggles from its start.
+        if (SyncPrefs.boolean(applicationContext, "syncPausedStorage", false)) {
             Log.w(TAG, "Sync skipped: storage full or low")
             return Result.success()
         }
 
         // Check if night sleep is active
-        val nightSleepActive = prefs.getBoolean("disableSyncAtNight", false)
-        if (nightSleepActive) {
-            val startHour = prefs.getInt("disableSyncAtNightStart", 22)
-            val endHour = prefs.getInt("disableSyncAtNightEnd", 7)
-            val currentHour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
-
-            val isNightTime = if (startHour <= endHour) {
-                currentHour >= startHour && currentHour < endHour
-            } else {
-                currentHour >= startHour || currentHour < endHour
-            }
-
-            if (isNightTime) {
-                Log.w(TAG, "Sync skipped: night sleep is active")
-                return Result.success()
-            }
+        val currentHour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        if (SyncPrefs.isNightSleepActive(applicationContext, currentHour)) {
+            Log.w(TAG, "Sync skipped: night sleep is active")
+            return Result.success()
         }
 
         // Guard actual sync execution so two runs (e.g. periodic + manual "sync now")
@@ -98,8 +146,14 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
     private fun doSyncInternal(dataDir: String): Result {
         val trigger = inputData.getString(KEY_TRIGGER) ?: "manual"
         val nextAlarmAtMs = inputData.getLong(KEY_NEXT_ALARM, 0L)
+        val driftMs = inputData.getLong(KEY_DRIFT_MS, 0L)
+
+        // Record the attempt before touching the native side so a crash inside
+        // runSync still shows up in the health card (E1f).
+        SyncHealthStore.markAttempt(applicationContext)
+
         val resultString = try {
-            runSync(dataDir, trigger, nextAlarmAtMs)
+            runSync(dataDir, trigger, nextAlarmAtMs, driftMs)
         } catch (e: Exception) {
             Log.e(TAG, "Native runSync crashed", e)
             "ERROR"
@@ -112,26 +166,67 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
         // refresh rejected / corrupt state) will never succeed on retry —
         // retrying it every tick just burns battery. The alarm chain keeps
         // firing anyway, so the next tick after a fresh login syncs again.
-        if (resultString.startsWith("AUTH_REJECTED") || resultString == "ERROR: NO_TOKENS" ||
-            resultString == "ERROR: NO_PERSON_ID") {
+        if (SyncRetryPolicy.isTerminalSessionError(resultString)) {
             Log.w(TAG, "Sync not possible (no valid session), not retrying: $resultString")
+            recordFailure(resultString)
             return Result.success()
         }
-        if (resultString == "ERROR" || resultString.startsWith("AUTH_ERROR") ||
-            resultString == "ERROR: STORE_UNAVAILABLE") {
-            Log.w(TAG, "Sync failed with error: $resultString. Retrying later...")
-            return Result.retry()
+        if (SyncRetryPolicy.isRetryableError(resultString)) {
+            val failures = recordFailure(resultString)
+            Log.w(TAG, "Sync failed with error: $resultString ($failures consecutive). Retrying later...")
+            return retryResult(failures)
         }
 
         if (processSyncResult(resultString)) {
             // Every section failed (e.g. a rate-limit cascade). Keep the
             // existing WorkManager retry path — do not treat it as success,
             // so the next attempt happens promptly without a new scheduler.
-            Log.w(TAG, "All sync sections failed, retrying later")
-            return Result.retry()
+            val failures = recordFailure(resultString, allSectionsFailed = true)
+            Log.w(TAG, "All sync sections failed ($failures consecutive), retrying later")
+            return retryResult(failures)
         }
 
+        recordSuccess()
         return Result.success()
+    }
+
+    /** Persist the failure and return the new consecutive-failure count. */
+    private fun recordFailure(resultString: String, allSectionsFailed: Boolean = false): Int {
+        return SyncHealthStore.markFailure(
+            applicationContext,
+            SyncRetryPolicy.failureCode(resultString, allSectionsFailed),
+        )
+    }
+
+    /** A real successful run: reset the streak and clear the warning. */
+    private fun recordSuccess() {
+        SyncHealthStore.markSuccess(applicationContext)
+        NotificationHelper.cancelSyncFailureNotification(applicationContext)
+    }
+
+    /**
+     * Retry with WorkManager backoff while the streak is below the limit; after
+     * that return success and let the exact-alarm chain take over (E1d). The
+     * user gets one warning per 12 h so the failure is not silent.
+     */
+    private fun retryResult(consecutiveFailures: Int): Result {
+        val now = System.currentTimeMillis()
+        if (SyncRetryPolicy.shouldNotify(
+                consecutiveFailures,
+                SyncHealthStore.lastNotifyAt(applicationContext),
+                now,
+            )
+        ) {
+            Log.w(TAG, "Showing sync failure notification ($consecutiveFailures consecutive failures)")
+            NotificationHelper.showSyncFailureNotification(applicationContext)
+            SyncHealthStore.markNotified(applicationContext)
+        }
+        return if (SyncRetryPolicy.shouldRetry(consecutiveFailures)) {
+            Result.retry()
+        } else {
+            Log.w(TAG, "Giving up on WorkManager retries after $consecutiveFailures failures; the alarm chain will try again")
+            Result.success()
+        }
     }
     
     /**
@@ -201,9 +296,9 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
     
     private fun sendChangeNotifications(changes: SyncStateManager.SyncChanges) {
         val context = applicationContext
-        
-        val prefs = context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("disableAllNotifications", false)) {
+
+        // Cross-process settings file, read fresh (E1e).
+        if (SyncPrefs.boolean(context, "disableAllNotifications", false)) {
             Log.d("FridaySyncWorker", "All notifications are disabled")
             return
         }
@@ -288,6 +383,10 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
         private val syncLock = java.util.concurrent.locks.ReentrantLock()
         const val KEY_TRIGGER = "sync_trigger"
         const val KEY_NEXT_ALARM = "sync_next_alarm_at"
+        const val KEY_DRIFT_MS = "sync_alarm_drift_ms"
+
+        /** WorkManager backoff start; the exact-alarm chain caps the cadence at ≤15 min. */
+        const val BACKOFF_SECONDS = 30L
 
         @JvmStatic
         fun showNotification(context: Context, title: String, message: String) {
@@ -301,16 +400,23 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
 
         // Route both foreground-enqueued and system-scheduled work through the
         // RemoteWorkerService so native keyring access never runs in Tao's process.
+        //
+        // `nextAlarmAtMs` is passed explicitly by SyncAlarmReceiver right after
+        // it re-arms the chain (E1a). Manual/periodic runs have no new alarm to
+        // report, so they read the armed time fresh from the settings file in
+        // this (UI) process instead of a stale in-process cache.
         @JvmStatic
-        fun remoteInput(context: Context, trigger: String = "manual"): Data = Data.Builder()
+        fun remoteInput(
+            context: Context,
+            trigger: String = "manual",
+            nextAlarmAtMs: Long = SyncPrefs.long(context, "syncAlarmScheduledAt", 0L),
+            driftMs: Long = 0L,
+        ): Data = Data.Builder()
             .putString(RemoteListenableWorker.ARGUMENT_PACKAGE_NAME, context.packageName)
             .putString(RemoteListenableWorker.ARGUMENT_CLASS_NAME, RemoteWorkerService::class.java.name)
             .putString(KEY_TRIGGER, trigger)
-            .putLong(
-                KEY_NEXT_ALARM,
-                context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-                    .getLong(SyncAlarmReceiver.PREF_SYNC_ALARM_SCHEDULED_AT, 0L),
-            )
+            .putLong(KEY_NEXT_ALARM, nextAlarmAtMs)
+            .putLong(KEY_DRIFT_MS, driftMs)
             .build()
     }
 }

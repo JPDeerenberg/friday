@@ -5,6 +5,7 @@ mod ai_client;
 mod auth;
 mod client;
 mod commands;
+mod desktop_notify;
 mod models;
 mod secure_store;
 mod tls;
@@ -68,6 +69,19 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init());
 
+    // Desktop: OS notifications + optional start-at-login (`--hidden` keeps the
+    // window in the tray). Android keeps its native Kotlin notifier.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder =
+            builder
+                .plugin(tauri_plugin_notification::init())
+                .plugin(tauri_plugin_autostart::init(
+                    tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+                    Some(vec!["--hidden"]),
+                ));
+    }
+
     // Dev-only automation bridge (agent tooling). Enabled with
     // `tauri dev -- --features devtools`; never linked into releases.
     #[cfg(feature = "devtools")]
@@ -90,6 +104,10 @@ pub fn run() {
             app.manage(ai_schedule_state);
             let ai_notes_state = commands::ai_notes::AiNotesState::new(app_data_dir);
             app.manage(ai_notes_state);
+
+            // Tray, close-to-tray and the 60 s `notify-tick` driver. No-op on
+            // mobile; the commands still exist so the frontend can ask.
+            desktop_notify::setup(app)?;
 
             // Off the setup-hook critical path so it doesn't delay window creation.
             // Android's keyring store reads ndk-context, which Tao initializes
@@ -135,6 +153,9 @@ pub fn run() {
             Ok(())
         })
         .manage(PendingFriendLink::default())
+        .manage(desktop_notify::DesktopNotifyState::new(
+            std::env::args().any(|arg| arg == "--hidden"),
+        ))
         .manage(client)
         .invoke_handler(tauri::generate_handler![
             // Deep links (friend links opened from another app / QR)
@@ -216,6 +237,12 @@ pub fn run() {
             commands::notifications::get_disable_all_notifications,
             commands::notifications::set_disable_all_notifications,
             commands::notifications::get_dnd_access_status,
+            commands::notifications::get_sync_health,
+            commands::notifications::open_exact_alarm_settings,
+            commands::notifications::open_battery_optimization_settings,
+            // Desktop lifecycle (tray/close-to-tray/started-hidden)
+            desktop_notify::set_close_to_tray,
+            desktop_notify::get_started_hidden,
             // AI commands
             commands::ai::get_ai_config,
             commands::ai::set_ai_config,

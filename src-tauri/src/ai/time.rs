@@ -7,10 +7,8 @@
 //! UTC (or an arbitrary device zone) and therefore wrong around midnight Dutch
 //! time. Mirrors `src/lib/ai-time.ts`: same functions, same Dutch strings.
 
-use chrono::{Datelike, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Utc, Weekday};
 
-/// IANA zone all AI "today" values resolve in.
-pub const AMSTERDAM: chrono_tz::Tz = chrono_tz::Europe::Amsterdam;
 /// Shown to the model so it knows which zone the NOW block uses.
 pub const AMSTERDAM_TZ_NAME: &str = "Europe/Amsterdam";
 
@@ -73,14 +71,47 @@ pub fn weekday_nl(weekday: chrono::Weekday) -> &'static str {
     WEEKDAYS_NL[(weekday.number_from_monday() - 1) as usize]
 }
 
+/// Last Sunday of a month (EU summer-time transitions happen on Sundays).
+fn last_sunday(year: i32, month: u32) -> NaiveDate {
+    let mut day = NaiveDate::from_ymd_opt(year, month + 1, 1)
+        .expect("ai::time: valid month")
+        .pred_opt()
+        .expect("ai::time: valid day");
+    while day.weekday() != Weekday::Sun {
+        day = day.pred_opt().expect("ai::time: valid day");
+    }
+    day
+}
+
+/// Dutch offset for an instant: +02:00 between the last Sundays of March and
+/// October (01:00 UTC), +01:00 otherwise. The modern EU rule (1996+) is all
+/// the AI needs; historical/future tzdb changes are out of scope.
+fn amsterdam_offset(utc: DateTime<Utc>) -> FixedOffset {
+    let year = utc.year();
+    let start = last_sunday(year, 3)
+        .and_hms_opt(1, 0, 0)
+        .expect("ai::time: valid DST start")
+        .and_utc();
+    let end = last_sunday(year, 10)
+        .and_hms_opt(1, 0, 0)
+        .expect("ai::time: valid DST end")
+        .and_utc();
+    let seconds = if utc >= start && utc < end {
+        2 * 60 * 60
+    } else {
+        60 * 60
+    };
+    FixedOffset::east_opt(seconds).expect("ai::time: valid Amsterdam offset")
+}
+
 /// Current moment resolved in Europe/Amsterdam.
 pub fn now_amsterdam() -> AmsterdamNow {
     now_amsterdam_at(Utc::now())
 }
 
 /// Same as [`now_amsterdam`] for a fixed instant (tests).
-pub fn now_amsterdam_at(utc: chrono::DateTime<Utc>) -> AmsterdamNow {
-    let local = AMSTERDAM.from_utc_datetime(&utc.naive_utc());
+pub fn now_amsterdam_at(utc: DateTime<Utc>) -> AmsterdamNow {
+    let local = utc.with_timezone(&amsterdam_offset(utc));
     let date = local.format("%Y-%m-%d").to_string();
     let time = local.format("%H:%M").to_string();
     let utc_offset = local.format("%:z").to_string();

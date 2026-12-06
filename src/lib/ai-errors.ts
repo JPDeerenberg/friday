@@ -13,6 +13,9 @@ export type AiErrorKind =
   | "invalid_key"
   | "model_not_found"
   | "rate_limited"
+  | "token_limit"
+  | "missing_session"
+  | "provider_rejected"
   | "context_too_long"
   | "invalid_assistant_message"
   | "server_busy"
@@ -46,6 +49,15 @@ export const MAX_CHAT_ATTEMPTS = 4;
 export const MAX_RATE_LIMIT_WAIT_MS = 90_000;
 export const RATE_LIMIT_DAILY_MESSAGE =
   "Je dagelijkse limiet bij deze provider is bereikt. Probeer het later opnieuw of kies een ander model in de AI-instellingen.";
+export const RATE_LIMIT_WINDOW_MESSAGE =
+  "De tokenlimiet voor dit moment is bereikt. Wacht ongeveer een minuut en probeer het opnieuw, of kies een zuiniger model in de AI-instellingen.";
+/** Groq gpt-oss 413 / "Request too large": one trim, then a clear next step. */
+export const TOKEN_LIMIT_MESSAGE =
+  "Dit verzoek is te groot voor dit model. Ik kort het gesprek in; start anders een nieuwe chat of kies een zuiniger model in Instellingen > AI.";
+export const MISSING_SESSION_MESSAGE =
+  "De provider mist een sessie-ID. Start een nieuwe chat of kies een andere provider in Instellingen > AI.";
+export const PROVIDER_REJECTED_MESSAGE =
+  "De provider wees het verzoek af. Controleer je model en instellingen, of kies een ander model in Instellingen > AI.";
 
 export type RateLimitKind = "tpm" | "tpd" | "rpm" | "rpd" | "unknown";
 
@@ -55,6 +67,22 @@ export interface RateLimitInfo {
   used?: number;
   requested?: number;
   waitMs?: number;
+}
+
+/**
+ * Stop message for limits that must not be auto-retried. TPD/RPD are daily
+ * limits; TPM/RPM waits above the automatic ceiling are too long to block the
+ * chat on. `undefined` = wait and retry normally. Mirrors Rust
+ * `rate_limit::limit_message`.
+ */
+export function rateLimitMessage(rate: RateLimitInfo): string | undefined {
+  const tooLong = (rate.waitMs ?? 0) > MAX_RATE_LIMIT_WAIT_MS;
+  if (rate.kind === "tpd" || rate.kind === "rpd")
+    return RATE_LIMIT_DAILY_MESSAGE;
+  if ((rate.kind === "tpm" || rate.kind === "rpm") && tooLong)
+    return RATE_LIMIT_WINDOW_MESSAGE;
+  if (rate.kind === "unknown" && tooLong) return RATE_LIMIT_DAILY_MESSAGE;
+  return undefined;
 }
 
 /** Parse "try again in 34.98s / 1m3.5s / 850ms / 2m / 6h12m". */
@@ -83,7 +111,7 @@ export function parseWaitMs(text: string): number | undefined {
 /** Extract provider limit metadata from Groq/OpenAI-style 429 text. */
 export function parseRateLimit(text: string): RateLimitInfo | null {
   if (
-    !/rate limit|tokens per (minute|day)|requests per (minute|day)|429/i.test(
+    !/rate limit|tokens per (minute|day)|requests per (minute|day)|resource_exhausted|quota|429/i.test(
       text,
     )
   ) {
@@ -107,18 +135,74 @@ export function parseRateLimit(text: string): RateLimitInfo | null {
   };
 }
 
-function statusOf(err: unknown): number | null {
+function statusOf(err: unknown, text = errorText(err)): number | null {
   if (typeof err === "object" && err !== null) {
     const s = (err as Record<string, unknown>)["status"];
     if (typeof s === "number" && Number.isFinite(s)) return s;
   }
-  const m = /HTTP\s+(\d{3})/i.exec(errorText(err));
-  return m ? Number(m[1]) : null;
+  const m =
+    /HTTP\s+(\d{3})|\((\d{3})\)|\(type=[^)]*?code=(\d{3})\)|"code"\s*:\s*(\d{3})/i.exec(
+      text,
+    );
+  if (!m) return null;
+  return Number(m[1] ?? m[2] ?? m[3] ?? m[4]);
 }
 
 function errorText(err: unknown): string {
   if (err instanceof Error) return `${err.name}: ${err.message}`;
   return String(err ?? "");
+}
+
+function firstErrorObject(value: unknown): Record<string, unknown> | null {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = firstErrorObject(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const error = obj["error"];
+    if (error && typeof error === "object" && !Array.isArray(error))
+      return error as Record<string, unknown>;
+    if (typeof obj["message"] === "string") return obj;
+  }
+  return null;
+}
+
+/**
+ * Google quota errors sometimes arrive as a root array
+ * (`[{"error": {...}}]`). Normalize that shape (and the same object shape) to
+ * `message (type=STATUS, code=…)` before classification. Never throws; an
+ * unrecognised string is returned unchanged.
+ */
+export function normalizeProviderErrorText(text: string): string {
+  const start = text.indexOf("[");
+  const end = text.lastIndexOf("]");
+  if (start < 0 || end <= start) return text;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return text;
+  }
+  const error = firstErrorObject(parsed);
+  if (!error) return text;
+  const message = typeof error["message"] === "string" ? error["message"] : "";
+  if (!message) return text;
+  const type =
+    typeof error["type"] === "string"
+      ? error["type"]
+      : typeof error["status"] === "string"
+        ? error["status"]
+        : "";
+  const code =
+    error["code"] !== undefined && error["code"] !== null
+      ? String(error["code"])
+      : "";
+  const suffix = type ? ` (type=${type}${code ? `, code=${code}` : ""})` : "";
+  return `${text.slice(0, start)}${message}${suffix}${text.slice(end + 1)}`;
 }
 
 function isAbort(err: unknown): boolean {
@@ -148,11 +232,21 @@ export function scrubSecrets(s: string): string {
  * are matched the same way (the Rust loop embeds HTTP statuses in them).
  */
 export function classifyAiError(err: unknown): AiErrorInfo {
-  const text = errorText(err);
-  const status = statusOf(err);
+  const text = normalizeProviderErrorText(errorText(err));
+  const status = statusOf(err, text);
   const detail = scrubSecrets(
     status !== null ? `HTTP ${status} — ${text}` : text,
   ).slice(0, 300);
+  // New provider failures show only status + machine type under the Dutch
+  // message: the raw provider body stays in logs/diagnostics, not the UI.
+  const providerType = /\(type=([A-Za-z0-9_.-]+)/.exec(text)?.[1];
+  const safeDetail =
+    [
+      status !== null ? `HTTP ${status}` : null,
+      providerType ? `type=${providerType}` : null,
+    ]
+      .filter(Boolean)
+      .join(" — ") || undefined;
 
   if (isAbort(err)) {
     return {
@@ -173,9 +267,22 @@ export function classifyAiError(err: unknown): AiErrorInfo {
     };
   }
   if (
+    /missingsessionid|missing x-opencode-session|missing.?session.?id/i.test(
+      text,
+    )
+  ) {
+    return {
+      kind: "missing_session",
+      message: MISSING_SESSION_MESSAGE,
+      retryable: false,
+      action: { label: "Open AI-instellingen", kind: "open-ai-settings" },
+      detail: safeDetail,
+    };
+  }
+  if (
     status === 401 ||
     status === 403 ||
-    /401|403|invalid_api_key|incorrect api key|unauthorized|ongeldig.*sleutel|geen toegang/i.test(
+    /\b401\b|\b403\b|invalid_api_key|incorrect api key|unauthorized|ongeldig.*sleutel|geen toegang/i.test(
       text,
     )
   ) {
@@ -199,15 +306,56 @@ export function classifyAiError(err: unknown): AiErrorInfo {
       detail,
     };
   }
-  if (
-    status === 429 ||
-    /too many requests|rate limit|429|te veel verzoeken/i.test(text)
-  ) {
+  // Friendly limit messages may already come back from the native retry loop
+  // (Rust returns them before TS sees the raw provider body). Keep them intact.
+  if (text.includes(RATE_LIMIT_DAILY_MESSAGE)) {
     return {
       kind: "rate_limited",
-      message: "Even te veel verzoeken — ik probeer het automatisch opnieuw.",
-      retryable: true,
+      message: RATE_LIMIT_DAILY_MESSAGE,
+      retryable: false,
       detail,
+    };
+  }
+  if (text.includes(RATE_LIMIT_WINDOW_MESSAGE)) {
+    return {
+      kind: "rate_limited",
+      message: RATE_LIMIT_WINDOW_MESSAGE,
+      retryable: false,
+      detail,
+    };
+  }
+  if (
+    status === 429 ||
+    /too many requests|rate limit|429|te veel verzoeken|resource_exhausted|dagelijkse limiet|tokenlimiet/i.test(
+      text,
+    )
+  ) {
+    const limitMessage = rateLimitMessage(
+      parseRateLimit(text) ?? {
+        kind: "unknown",
+      },
+    );
+    return {
+      kind: "rate_limited",
+      message:
+        limitMessage ??
+        "Even te veel verzoeken — ik probeer het automatisch opnieuw.",
+      retryable: limitMessage === undefined,
+      detail,
+    };
+  }
+  if (
+    status === 413 ||
+    /request too large|payload too large|request entity too large/i.test(text)
+  ) {
+    return {
+      kind: "token_limit",
+      message: TOKEN_LIMIT_MESSAGE,
+      // The tool loop trims history once (never a blind retry). The error
+      // bubble still shows "Opnieuw proberen" for a manual retry.
+      retryable: false,
+      action: { label: "Open AI-instellingen", kind: "open-ai-settings" },
+      detail: safeDetail,
     };
   }
   if (
@@ -239,6 +387,20 @@ export function classifyAiError(err: unknown): AiErrorInfo {
       detail,
     };
   }
+  if (
+    status === 400 ||
+    /invalid_request|thought_signature|function calling is not enabled/i.test(
+      text,
+    )
+  ) {
+    return {
+      kind: "provider_rejected",
+      message: PROVIDER_REJECTED_MESSAGE,
+      retryable: false,
+      action: { label: "Open AI-instellingen", kind: "open-ai-settings" },
+      detail: safeDetail,
+    };
+  }
   if (status !== null && RETRYABLE_STATUS.has(status)) {
     return {
       kind: "server_busy",
@@ -251,14 +413,16 @@ export function classifyAiError(err: unknown): AiErrorInfo {
   if (
     status === 0 ||
     status === null ||
-    /failed to fetch|networkerror|network error|load failed|geen verbinding|econn|enotfound|etimedout|timeout/i.test(
+    /failed to fetch|networkerror|network error|load failed|geen verbinding|econn|enotfound|etimedout|timeout|connection|closed|reset by peer|broken pipe|dns/i.test(
       text,
     )
   ) {
     // status === null with no better match is treated as a network failure.
     if (
       status === null &&
-      !/fetch|network|verbinding|econn|timeout/i.test(text)
+      !/fetch|network|verbinding|econn|timeout|connection|closed|dns/i.test(
+        text,
+      )
     ) {
       return {
         kind: "unknown",
@@ -364,18 +528,20 @@ export async function withRetry<T>(
       if (
         !info.retryable ||
         info.kind === "context_too_long" ||
+        info.kind === "token_limit" ||
+        info.kind === "invalid_assistant_message" ||
         attempt >= MAX_CHAT_ATTEMPTS - 1
-      )
-        throw err;
-      const rate = parseRateLimit(errorText(err));
-      if (
-        rate &&
-        ((rate.waitMs ?? 0) > MAX_RATE_LIMIT_WAIT_MS ||
-          rate.kind === "tpd" ||
-          rate.kind === "rpd")
       ) {
-        throw new Error(RATE_LIMIT_DAILY_MESSAGE);
+        // Daily/window limits stop with the friendly Dutch message instead
+        // of the raw provider text (other kinds keep their original error so
+        // the tool loop can trim/sanitise it once).
+        if (info.kind === "rate_limited" && !info.retryable)
+          throw new Error(info.message);
+        throw err;
       }
+      const rate = parseRateLimit(errorText(err));
+      const limitMessage = rate ? rateLimitMessage(rate) : undefined;
+      if (limitMessage) throw new Error(limitMessage);
       const delay = retryDelayMs(attempt, retryAfterOf(err) ?? rate?.waitMs);
       opts?.onRetry?.(attempt, delay, err);
       if (opts?.sleep) await opts.sleep(delay);

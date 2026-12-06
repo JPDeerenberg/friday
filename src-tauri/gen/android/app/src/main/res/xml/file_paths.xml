@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Only the app-private cache folders that ShareHelper actually hands out.
+     The old `external-path path="."` exposed all external storage and
+     `cache-path path="."` exposed every cached file to the FileProvider. -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-  <external-path name="my_images" path="." />
-  <cache-path name="my_cache_images" path="." />
+    <cache-path name="downloads" path="downloads/" />
+    <cache-path name="friday-export" path="friday-export/" />
+    <cache-path name="friday-logs" path="friday-logs/" />
 </paths>

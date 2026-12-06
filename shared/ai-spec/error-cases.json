@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "invalid key",
+      "text": "AI-fout (401): Unauthorized (type=invalid_api_key, code=401)",
+      "kind": "invalid_key"
+    },
+    {
+      "name": "model not found",
+      "text": "AI-fout (404): model gpt-9 not found (type=model_not_found, code=404)",
+      "kind": "model_not_found"
+    },
+    {
+      "name": "opencode missing session",
+      "text": "AI-fout (400): MissingSessionID: Request is missing x-opencode-session",
+      "kind": "missing_session"
+    },
+    {
+      "name": "plain 429",
+      "text": "AI-fout (429): Too Many Requests (type=rate_limit_exceeded)",
+      "kind": "rate_limited"
+    },
+    {
+      "name": "google array quota status",
+      "text": "Gemini-fout (429): You exceeded your current quota (type=RESOURCE_EXHAUSTED, code=429)",
+      "kind": "rate_limited"
+    },
+    {
+      "name": "context overflow",
+      "text": "AI-fout (400): This model's maximum context length is 128000 tokens (type=context_length_exceeded)",
+      "kind": "context_too_long"
+    },
+    {
+      "name": "groq request too large",
+      "text": "AI-fout (413): Request too large for model openai/gpt-oss-120b (type=request_too_large)",
+      "kind": "token_limit"
+    },
+    {
+      "name": "empty assistant message",
+      "text": "AI-fout (400): Assistant message must have either content or tool_calls, but not none. (type=invalid_request_assistant_message, code=3240)",
+      "kind": "invalid_assistant_message"
+    },
+    {
+      "name": "gemini function calling on v1",
+      "text": "Gemini-fout (400): Function calling is not enabled for api version v1 (type=INVALID_ARGUMENT, code=400)",
+      "kind": "provider_rejected"
+    },
+    {
+      "name": "gemini missing thought signature",
+      "text": "Gemini-fout (400): Function call is missing a thought_signature (type=INVALID_ARGUMENT, code=400)",
+      "kind": "provider_rejected"
+    },
+    {
+      "name": "generic 400",
+      "text": "AI-fout (400): Bad request",
+      "kind": "provider_rejected"
+    },
+    {
+      "name": "server busy",
+      "text": "AI-fout (503): Service Unavailable",
+      "kind": "server_busy"
+    },
+    {
+      "name": "network failure",
+      "text": "error sending request: connection closed",
+      "kind": "offline"
+    },
+    {
+      "name": "aborted",
+      "text": "Aborted",
+      "kind": "aborted"
+    },
+    {
+      "name": "unexpected",
+      "text": "Iets onverwachts",
+      "kind": "unknown"
+    }
+  ]
+}

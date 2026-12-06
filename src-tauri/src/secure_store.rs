@@ -15,6 +15,12 @@ use std::sync::OnceLock;
 pub const SERVICE: &str = "com.joris.friday";
 
 // Usernames (entry keys) inside the service.
+//
+// The session is stored as ONE JSON entry (`USER_SESSION_V2`) so a partially
+// written token set cannot exist: a single Keystore/Keychain write either
+// lands or it does not. The three legacy keys below are still read for
+// migration and still deleted on logout; `save` no longer writes them.
+pub const USER_SESSION_V2: &str = "magister_session_v2";
 pub const USER_ACCESS_TOKEN: &str = "magister_access_token";
 pub const USER_ID_TOKEN: &str = "magister_id_token";
 pub const USER_REFRESH_TOKEN: &str = "magister_refresh_token";

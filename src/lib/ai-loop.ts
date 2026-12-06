@@ -62,6 +62,8 @@ export interface LoopToolCall {
   id: string;
   name: string;
   arguments: unknown;
+  /** Gemini 3 thought signature; echoed verbatim in the assistant replay. */
+  thoughtSignature?: string;
 }
 
 export interface LoopChatResponse {
@@ -73,6 +75,7 @@ export interface LoopToolRequest {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  thoughtSignature?: string;
 }
 
 export interface LoopToolOutcome {
@@ -414,7 +417,10 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
         );
       } catch (err) {
         const kind = classifyAiError(err).kind;
-        if (kind === "context_too_long" && !trimRetried) {
+        if (
+          (kind === "context_too_long" || kind === "token_limit") &&
+          !trimRetried
+        ) {
           trimRetried = true;
           const trimmed = trimHistory(messages);
           messages.length = 0;
@@ -500,6 +506,11 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
           id: p.call.id,
           name: p.call.name,
           args: p.kind === "ready" ? p.args : {},
+          // Keep Gemini 3's signature with the raw call — losing it makes the
+          // follow-up request fail with "missing a thought_signature".
+          ...(p.call.thoughtSignature !== undefined
+            ? { thoughtSignature: p.call.thoughtSignature }
+            : {}),
         })),
       });
 

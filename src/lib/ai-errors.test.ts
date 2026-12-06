@@ -10,9 +10,14 @@
 import test from "node:test";
 import assert from "node:assert";
 import RATE_CASES from "../../shared/ai-spec/rate-limit-cases.json" with { type: "json" };
+import ERROR_CASES from "../../shared/ai-spec/error-cases.json" with { type: "json" };
 
 import {
   MAX_CHAT_ATTEMPTS,
+  RATE_LIMIT_DAILY_MESSAGE,
+  RATE_LIMIT_WINDOW_MESSAGE,
+  TOKEN_LIMIT_MESSAGE,
+  normalizeProviderErrorText,
   parseRateLimit,
   classifyAiError,
   dedupeKey,
@@ -114,6 +119,99 @@ test("not configured maps to settings action", () => {
   );
   assert.strictEqual(info.kind, "not_configured");
   assert.strictEqual(info.action?.kind, "open-ai-settings");
+});
+
+test("shared error cases classify identically", () => {
+  for (const c of ERROR_CASES.cases) {
+    assert.strictEqual(
+      classifyAiError(new Error(c.text)).kind,
+      c.kind,
+      `${c.name}: ${c.text}`,
+    );
+  }
+});
+
+test("array-shaped Google quota body normalizes and classifies as rate limit", () => {
+  const raw =
+    '[{"error":{"code":429,"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED"}}]';
+  const normalized = normalizeProviderErrorText(raw);
+  assert.match(normalized, /You exceeded your current quota/);
+  assert.match(normalized, /type=RESOURCE_EXHAUSTED/);
+  const info = classifyAiError(raw);
+  assert.strictEqual(info.kind, "rate_limited");
+  assert.strictEqual(info.retryable, true);
+});
+
+test("413 request too large trims once and shows the friendly message", async () => {
+  const info = classifyAiError(
+    new Error("AI-fout (413): Request too large for model openai/gpt-oss-120b"),
+  );
+  assert.strictEqual(info.kind, "token_limit");
+  assert.strictEqual(info.message, TOKEN_LIMIT_MESSAGE);
+  assert.strictEqual(info.retryable, false);
+  assert.ok(!String(info.detail).includes("Request too large"));
+  // The tool loop does the one-shot trim; withRetry must not spin.
+  let calls = 0;
+  await assert.rejects(
+    withRetry(
+      async () => {
+        calls += 1;
+        throw new StatusError(
+          413,
+          "AI-fout (413): Request too large for model",
+        );
+      },
+      { sleep: async () => {} },
+    ),
+  );
+  assert.strictEqual(calls, 1);
+});
+
+test("TPM/RPM long waits stop differently from TPD/RPD daily limits", () => {
+  const window = classifyAiError(
+    new StatusError(
+      429,
+      "Rate limit reached for tokens per minute (TPM): try again in 2m",
+    ),
+  );
+  assert.strictEqual(window.kind, "rate_limited");
+  assert.strictEqual(window.message, RATE_LIMIT_WINDOW_MESSAGE);
+  assert.strictEqual(window.retryable, false);
+  const daily = classifyAiError(
+    new StatusError(
+      429,
+      "Rate limit reached for tokens per day (TPD): try again in 1h",
+    ),
+  );
+  assert.strictEqual(daily.message, RATE_LIMIT_DAILY_MESSAGE);
+  assert.strictEqual(daily.retryable, false);
+  const short = classifyAiError(
+    new StatusError(
+      429,
+      "Rate limit reached for requests per minute (RPM): try again in 12s",
+    ),
+  );
+  assert.strictEqual(short.retryable, true);
+});
+
+test("friendly native rate-limit messages stay intact", () => {
+  for (const message of [RATE_LIMIT_DAILY_MESSAGE, RATE_LIMIT_WINDOW_MESSAGE]) {
+    const info = classifyAiError(new Error(message));
+    assert.strictEqual(info.kind, "rate_limited");
+    assert.strictEqual(info.message, message);
+    assert.strictEqual(info.retryable, false);
+  }
+});
+
+test("missing OpenCode session gets a Dutch next step, not a blind retry", () => {
+  const info = classifyAiError(
+    new Error(
+      "AI-fout (400): MissingSessionID: Request is missing x-opencode-session",
+    ),
+  );
+  assert.strictEqual(info.kind, "missing_session");
+  assert.match(info.message, /sessie-ID/);
+  assert.strictEqual(info.retryable, false);
 });
 
 test("unknown errors get a copy-detail action, no retry", () => {

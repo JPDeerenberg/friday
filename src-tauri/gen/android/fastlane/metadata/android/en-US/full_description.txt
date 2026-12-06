@@ -1,9 +1,13 @@
-Friday is a high-performance, cross-platform agenda and school management application for Magister built with Tauri v2 and Svelte 5. Designed specifically for students, it provides a seamless and lightweight experience for managing academic schedules, assignments, and grades.
+Friday is a free, open-source app for your Magister account, made by and for students.
 
-Key Features:
-- Build for Dutch students working with Magister.
-- Native Performance: Lightning-fast experience on all platforms thanks to the Rust backend.
-- Multi-Platform Support: Native builds for Windows, Linux, and Android.
-- Academic Hub: Comprehensive tools for managing activities, assignments, grades, and messages.
-- Modern UI: Fluid, responsive interface built with Svelte 5 and Tailwind CSS.
-- Deep Link Integration: Seamless authentication and redirects via custom URI schemes.
+With Friday you get:
+• Your timetable and next lesson at a glance
+• Grades as collectible cards, with rarities and a grade simulator
+• Messages, homework and tests in one place
+• Wrapped, XP and missions to track your school year
+• Add friends with a link or QR code and compare your grades
+• An AI planner that helps with your week (optional)
+
+Friday is independent and not affiliated with Magister or Iddink. You sign in with your own school account. On the web version your password goes through the server once to Magister and is not stored; the app itself talks to Magister directly. There are no ads and no data is sold.
+
+Available for Android (arm64), Windows, Linux and as a web app.

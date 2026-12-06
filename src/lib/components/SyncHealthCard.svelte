@@ -1,0 +1,256 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import {
+    getSyncHealth,
+    openBatteryOptimizationSettings,
+    openExactAlarmSettings,
+  } from "#lib/api.ts";
+  import {
+    EMPTY_SYNC_HEALTH,
+    formatSyncAge,
+    isNightSleepActiveAt,
+    lastErrorMessage,
+    syncAgeMs,
+    syncHealthIssues,
+    type SyncHealth,
+  } from "#lib/sync-health.ts";
+  import Button from "#lib/components/Button.svelte";
+  import { openUrl } from "@tauri-apps/plugin-opener";
+
+  // E1f: "Meldingen komen te laat?" — the health card from the plan. It only
+  // has something to say on Android (there is no background scheduler on
+  // desktop/web), so it renders nothing when `supported` is false.
+  let health = $state<SyncHealth>(EMPTY_SYNC_HEALTH);
+  let now = $state(Date.now());
+  let loading = $state(true);
+  let refreshedAt = $state(0);
+
+  async function refresh(): Promise<void> {
+    loading = true;
+    try {
+      health = await getSyncHealth();
+      now = Date.now();
+      refreshedAt = now;
+    } catch (e) {
+      console.warn("Sync health laden mislukt", e);
+    } finally {
+      loading = false;
+    }
+  }
+
+  onMount(() => {
+    void refresh();
+    // Keep the age text honest while the card is open.
+    const tick = setInterval(() => (now = Date.now()), 30_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(tick);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  });
+
+  const age = $derived(syncAgeMs(health, now));
+  const issues = $derived(syncHealthIssues(health, now));
+  const nightSleep = $derived(isNightSleepActiveAt(health, new Date(now)));
+  const nextAlarmStale = $derived(
+    health.nextAlarmAt != null && health.nextAlarmAt < now - 60_000,
+  );
+
+  function relative(ms: number | null): string {
+    if (ms == null) return "nog nooit";
+    return `${formatSyncAge(ms)} geleden`;
+  }
+
+  function timeLabel(ms: number | null): string {
+    if (ms == null) return "niet ingepland";
+    const date = new Date(ms);
+    const sameDay = date.toDateString() === new Date(now).toDateString();
+    return date.toLocaleString("nl-NL", {
+      ...(sameDay ? {} : { weekday: "short" as const }),
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  async function openExternal(url: string): Promise<void> {
+    try {
+      await openUrl(url);
+    } catch (_) {
+      if (typeof window !== "undefined") window.open(url, "_blank");
+    }
+  }
+</script>
+
+{#if health.supported}
+  <div class="glass p-5 rounded-m3-md border-white/5 space-y-4">
+    <div class="space-y-1">
+      <p class="text-title-small text-gray-100">Meldingen komen te laat?</p>
+      <p class="text-label-medium text-gray-500 leading-relaxed">
+        Friday haalt je agenda, cijfers en berichten op de achtergrond op. Als
+        Android dat tegenhoudt, komen meldingen pas binnen als je de app opent.
+        Deze kaart laat zien waardoor het komt.
+      </p>
+    </div>
+
+    <div class="space-y-2">
+      <div class="flex items-center justify-between gap-3">
+        <span class="text-body-small text-gray-300">Exacte alarms</span>
+        <span
+          class="text-label-medium {health.canScheduleExactAlarms === false
+            ? 'text-red-400'
+            : 'text-emerald-400'}"
+        >
+          {health.canScheduleExactAlarms === false
+            ? "Uit — Android mag uitstellen"
+            : "Toegestaan"}
+        </span>
+      </div>
+      <div class="flex items-center justify-between gap-3">
+        <span class="text-body-small text-gray-300">Batterij-optimalisatie</span
+        >
+        <span
+          class="text-label-medium {health.ignoringBatteryOptimizations ===
+          false
+            ? 'text-amber-400'
+            : 'text-emerald-400'}"
+        >
+          {health.ignoringBatteryOptimizations === false
+            ? "Aan — kan vertragen"
+            : "Uit — goed"}
+        </span>
+      </div>
+      <div class="flex items-center justify-between gap-3">
+        <span class="text-body-small text-gray-300">Meldingen</span>
+        <span
+          class="text-label-medium {health.postNotificationsGranted === false
+            ? 'text-red-400'
+            : 'text-emerald-400'}"
+        >
+          {health.postNotificationsGranted === false
+            ? "Geblokkeerd"
+            : "Toegestaan"}
+        </span>
+      </div>
+      <div class="flex items-center justify-between gap-3">
+        <span class="text-body-small text-gray-300"
+          >Automatisch Niet Storen</span
+        >
+        <span
+          class="text-label-medium {health.dndAccessGranted === false
+            ? 'text-amber-400'
+            : 'text-emerald-400'}"
+        >
+          {health.dndAccessGranted === false ? "Geen toegang" : "Toegestaan"}
+        </span>
+      </div>
+      <div class="h-[1px] bg-white/5"></div>
+      <div class="flex items-center justify-between gap-3">
+        <span class="text-body-small text-gray-300">Laatste geslaagde sync</span
+        >
+        <span
+          class="text-label-medium {nightSleep
+            ? 'text-gray-500'
+            : age == null || age >= 45 * 60_000
+              ? 'text-amber-400'
+              : 'text-emerald-400'}"
+        >
+          {nightSleep ? "nachtrust actief" : relative(age)}
+        </span>
+      </div>
+      <div class="flex items-center justify-between gap-3">
+        <span class="text-body-small text-gray-300">Volgend alarm</span>
+        <span
+          class="text-label-medium {nextAlarmStale
+            ? 'text-amber-400'
+            : 'text-gray-400'}"
+        >
+          {#if nextAlarmStale}
+            verlopen — niet opnieuw gepland
+          {:else}
+            {timeLabel(health.nextAlarmAt)}
+            {#if health.syncIntervalMinutes != null}
+              · elke {health.syncIntervalMinutes} min
+            {/if}
+          {/if}
+        </span>
+      </div>
+    </div>
+
+    {#if issues.length > 0}
+      <div class="space-y-2">
+        {#each issues as issue (issue.kind + issue.text)}
+          <p
+            class="text-label-medium {issue.kind === 'stale' ||
+            issue.kind === 'error'
+              ? 'text-amber-300'
+              : 'text-red-300'} leading-relaxed"
+          >
+            {issue.text}
+          </p>
+        {/each}
+      </div>
+    {:else if !loading}
+      <p class="text-label-medium text-emerald-400">
+        Alles ziet er goed uit. De achtergrondsync loopt op tijd.
+      </p>
+    {/if}
+
+    {#if health.lastError}
+      <p class="text-label-small text-gray-500">
+        Laatste fout: {lastErrorMessage(health.lastError) ?? health.lastError}
+        {#if health.consecutiveFailures > 0}
+          ({health.consecutiveFailures} op rij)
+        {/if}
+      </p>
+    {/if}
+
+    <div class="flex flex-wrap gap-2">
+      {#if health.canScheduleExactAlarms === false}
+        <Button
+          variant="tonal"
+          onclick={() => openExactAlarmSettings().catch(() => {})}
+          class="text-label-small!"
+        >
+          Exacte alarms instellen
+        </Button>
+      {/if}
+      {#if health.ignoringBatteryOptimizations === false}
+        <Button
+          variant="tonal"
+          onclick={() => openBatteryOptimizationSettings().catch(() => {})}
+          class="text-label-small!"
+        >
+          Batterij-optimalisatie
+        </Button>
+      {/if}
+      <Button
+        variant="text"
+        onclick={() => openExternal("https://dontkillmyapp.com/")}
+        class="text-label-small!"
+      >
+        dontkillmyapp.com
+      </Button>
+      <Button
+        variant="text"
+        onclick={() => refresh()}
+        disabled={loading}
+        class="text-label-small!"
+      >
+        {loading ? "Laden…" : "Vernieuwen"}
+      </Button>
+    </div>
+
+    {#if refreshedAt > 0}
+      <p class="text-label-small text-gray-600 font-mono">
+        Bijgewerkt om
+        {new Date(refreshedAt).toLocaleTimeString("nl-NL", {
+          hour: "2-digit",
+          minute: "2-digit",
+        })}
+      </p>
+    {/if}
+  </div>
+{/if}

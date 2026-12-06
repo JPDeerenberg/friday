@@ -18,8 +18,8 @@ services:
     envVars:
       - key: RUST_LOG
         value: info
-      # GitHub Pages origin (custom domain fridayapp.nl). Tighten only after
-      # the Pages site exists; unset/permissive is safe (per-request Bearer
-      # auth, never cookies).
+      # GitHub Pages origin (custom domain fridayapp.nl). CORS is fail-closed
+      # when this is unset; the split Pages + Render deployment needs it.
+      # Auth is per-request Bearer, never cookies.
       - key: ALLOWED_ORIGINS
         value: https://fridayapp.nl,https://jpdeerenberg.github.io,https://www.fridayapp.nl

@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <title>Friday — je Magister, als een spel dat je wint</title>
+  <desc>Onofficiële open-source Magister-client voor Android, Windows, Linux en web.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0c0917" />
+      <stop offset="1" stop-color="#171025" />
+    </linearGradient>
+    <radialGradient id="glowPurple" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#a855f7" stop-opacity="0.45" />
+      <stop offset="1" stop-color="#a855f7" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="glowAmber" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffd479" stop-opacity="0.22" />
+      <stop offset="1" stop-color="#ffd479" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f0d9ff" />
+      <stop offset="0.55" stop-color="#c084fc" />
+      <stop offset="1" stop-color="#a855f7" />
+    </linearGradient>
+    <linearGradient id="cardMain" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#4b2479" />
+      <stop offset="1" stop-color="#1a1030" />
+    </linearGradient>
+    <linearGradient id="cardBack" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#4a1d4f" />
+      <stop offset="1" stop-color="#1b1028" />
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="630" fill="url(#bg)" />
+  <circle cx="1080" cy="60" r="330" fill="url(#glowPurple)" />
+  <circle cx="40" cy="600" r="280" fill="url(#glowAmber)" />
+
+  <g opacity="0.18" stroke="#d8b4fe" stroke-width="1">
+    <path d="M0 120h1200M0 240h1200M0 360h1200M0 480h1200M100 0v630M250 0v630M400 0v630M550 0v630M700 0v630M850 0v630M1000 0v630M1150 0v630" />
+  </g>
+
+  <g transform="translate(80 62) scale(1.6)">
+    <rect width="40" height="40" rx="12" fill="url(#tile)" />
+    <path d="M13 10h15v5h-9v4h8v5h-8v6h-6z" fill="#171025" />
+  </g>
+  <text x="164" y="114" fill="#f6f3ff" font-family="Helvetica, Arial, sans-serif" font-size="46" font-weight="bold">Friday</text>
+
+  <text x="80" y="180" fill="#ffd479" font-family="Helvetica, Arial, sans-serif" font-size="19" font-weight="bold" letter-spacing="3">ONOFFICIËLE MAGISTER-CLIENT</text>
+
+  <text x="80" y="278" fill="#f6f3ff" font-family="Helvetica, Arial, sans-serif" font-size="68" font-weight="bold" letter-spacing="-2">Je Magister,</text>
+  <text x="80" y="354" fill="#f6f3ff" font-family="Helvetica, Arial, sans-serif" font-size="68" font-weight="bold" letter-spacing="-2">als een spel</text>
+  <text x="80" y="430" fill="#d8b4fe" font-family="Helvetica, Arial, sans-serif" font-size="68" font-weight="bold" letter-spacing="-2">dat je wint.</text>
+
+  <text x="80" y="490" fill="#c7c0d8" font-family="Helvetica, Arial, sans-serif" font-size="25">Rooster · cijfers · berichten · huiswerk</text>
+  <text x="80" y="566" fill="#a79fbb" font-family="Helvetica, Arial, sans-serif" font-size="19">Open source · MIT · Android, Windows, Linux en web</text>
+
+  <g transform="rotate(-8 940 330)">
+    <rect x="820" y="170" width="238" height="330" rx="24" fill="url(#cardMain)" stroke="#d8b4fe" stroke-width="2" />
+    <text x="850" y="214" fill="#c7c0d8" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" letter-spacing="2">NEDERLANDS</text>
+    <text x="850" y="400" fill="#f6f3ff" font-family="Helvetica, Arial, sans-serif" font-size="92" font-weight="bold" letter-spacing="-4">8,4</text>
+    <rect x="850" y="424" width="104" height="30" rx="15" fill="#ffffff" fill-opacity="0.1" stroke="#ffffff" stroke-opacity="0.22" />
+    <text x="866" y="445" fill="#ffffff" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" letter-spacing="1">EPISCH</text>
+    <text x="850" y="478" fill="#c7c0d8" font-family="Helvetica, Arial, sans-serif" font-size="13">Jouw cijfer, als kaart</text>
+  </g>
+
+  <g transform="rotate(9 1030 350)">
+    <rect x="938" y="195" width="238" height="330" rx="24" fill="url(#cardBack)" stroke="#f0abfc" stroke-width="2" />
+    <text x="968" y="239" fill="#c7c0d8" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" letter-spacing="2">WISKUNDE</text>
+    <text x="968" y="425" fill="#f6f3ff" font-family="Helvetica, Arial, sans-serif" font-size="92" font-weight="bold" letter-spacing="-4">9,6</text>
+    <rect x="968" y="449" width="126" height="30" rx="15" fill="#ffffff" fill-opacity="0.1" stroke="#ffffff" stroke-opacity="0.22" />
+    <text x="984" y="470" fill="#ffffff" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" letter-spacing="1">MYTHISCH</text>
+    <text x="968" y="503" fill="#c7c0d8" font-family="Helvetica, Arial, sans-serif" font-size="13">Jouw cijfer, als kaart</text>
+  </g>
+
+  <g transform="translate(804 92)">
+    <rect width="292" height="52" rx="26" fill="#171226" stroke="#d8b4fe" stroke-opacity="0.35" />
+    <circle cx="26" cy="26" r="5" fill="#ffd479" />
+    <text x="44" y="25" fill="#f6f3ff" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="bold">Level 14</text>
+    <text x="44" y="41" fill="#a79fbb" font-family="Helvetica, Arial, sans-serif" font-size="11">1 240 XP</text>
+    <rect x="174" y="23" width="94" height="6" rx="3" fill="#ffffff" fill-opacity="0.12" />
+    <rect x="174" y="23" width="64" height="6" rx="3" fill="#d8b4fe" />
+  </g>
+
+  <text x="1096" y="580" fill="#ffd479" font-family="Helvetica, Arial, sans-serif" font-size="28" text-anchor="end">✦</text>
+  <text x="760" y="150" fill="#f0abfc" font-family="Helvetica, Arial, sans-serif" font-size="22">✦</text>
+</svg>

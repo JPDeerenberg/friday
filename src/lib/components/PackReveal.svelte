@@ -15,6 +15,7 @@
   import GradeCardView from "#lib/components/GradeCardView.svelte";
   import Icon from "#lib/components/Icon.svelte";
   import type { IconName } from "#lib/icons.ts";
+  import { effectsTier, markEffectsJanky } from "#lib/effects-tier.ts";
   import {
     ACHIEVEMENTS,
     RARITY_META,
@@ -70,7 +71,7 @@
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const level = $derived<"uit" | "normaal" | "vol">(
-    reduced ? "uit" : intensity,
+    reduced || $effectsTier === "off" ? "uit" : intensity,
   );
   const full = $derived(level === "vol");
   const plain = $derived(level === "uit");
@@ -101,10 +102,13 @@
   let releasing = $state(false);
   let scratchDone = $state(false);
   let holding = $state(false);
-  let lite = $state(false);
+  let degraded = $state(false);
+  /** Shared tier: `lite` skips glow/blur layers, `off` is handled by `plain`. */
+  const lite = $derived(degraded || $effectsTier === "lite");
   let currentToast = $state<string | null>(null);
   let toastQueue: string[] = [];
   let packXp = $state(0);
+  /** Reactive only for the initial markup; the count-up writes `xpEl`. */
   let shownXp = $state(0);
   let packAchievements = $state<string[]>([]);
   let viewW = $state(typeof window !== "undefined" ? window.innerWidth : 390);
@@ -128,6 +132,11 @@
   let frontCanvas: HTMLCanvasElement | undefined = $state();
   let stageCanvas: HTMLCanvasElement | undefined = $state();
   let cardEl: HTMLDivElement | undefined = $state();
+  let rootEl: HTMLDivElement | undefined = $state();
+  let sceneEl: HTMLDivElement | undefined = $state();
+  let barEl: HTMLElement | undefined = $state();
+  let packEl: HTMLDivElement | undefined = $state();
+  let xpEl: HTMLSpanElement | undefined = $state();
   let back: FxEngine | undefined;
   let front: FxEngine | undefined;
   let stage: RevealStage | undefined;
@@ -141,6 +150,30 @@
   let lastAttract = 0;
   let lastTearFx = 0;
   let countRaf = 0;
+  /**
+   * Continuous progress lives in a CSS variable (`--p`) on the scene, written
+   * at ~30 Hz. Reactive `progress` only changes at the thresholds the template
+   * branches on, so a hold gesture triggers 4-5 renders instead of ~90.
+   */
+  let progressValue = 0;
+  let lastProgressPaint = 0;
+
+  function setProgress(next: number, force = false): void {
+    const p = Math.max(0, Math.min(1, next));
+    progressValue = p;
+    stage?.setProgress(p);
+    const now = performance.now();
+    if (force || now - lastProgressPaint >= 33) {
+      lastProgressPaint = now;
+      // `--p` lives on the scene (not the root) because Svelte rewrites the
+      // root's dynamic style attribute when the rarity palette changes.
+      sceneEl?.style.setProperty("--p", p.toFixed(4));
+      if (barEl) barEl.style.transform = `scaleX(${p.toFixed(4)})`;
+    }
+    const bucket =
+      p <= 0 ? 0 : p < 0.02 ? 0.01 : p < 0.97 ? 0.5 : p < 1 ? 0.98 : 1;
+    if (progress !== bucket) progress = bucket;
+  }
 
   function later(fn: () => void, ms: number) {
     const id = window.setTimeout(() => {
@@ -189,7 +222,8 @@
       }
     }
     const degrade = () => {
-      lite = true;
+      degraded = true;
+      markEffectsJanky();
       stage?.stop();
       stageOn = false;
     };
@@ -200,9 +234,55 @@
       viewH = window.innerHeight;
     };
     window.addEventListener("resize", onResize);
-    startCard();
-    return () => window.removeEventListener("resize", onResize);
+    document.addEventListener("visibilitychange", onVisibility);
+    // The first card is the heaviest paint of the flow (fonts, art, canvases).
+    // Let fonts and two frames settle first so the intro starts on a clean
+    // frame; the fallback keeps a slow font download from blocking the pack.
+    void settleBeforeReveal().then(() => {
+      if (!destroyed) startCard();
+    });
+    return () => {
+      window.removeEventListener("resize", onResize);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   });
+
+  function wait(ms: number): Promise<void> {
+    return new Promise((resolve) => later(() => resolve(), ms));
+  }
+
+  async function settleBeforeReveal(): Promise<void> {
+    try {
+      if (typeof document !== "undefined" && document.fonts?.ready)
+        await Promise.race([document.fonts.ready, wait(600)]);
+    } catch {
+      /* fonts API unavailable: reveal now */
+    }
+    // Decode any card imagery that happens to be in the overlay.
+    const images = [...(rootEl?.querySelectorAll("img") ?? [])];
+    await Promise.all(
+      images.map((img) =>
+        img.decode
+          ? img.decode().catch(() => undefined)
+          : Promise.resolve(undefined),
+      ),
+    );
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+  }
+
+  function onVisibility(): void {
+    if (document.visibilityState !== "hidden") return;
+    // Gesture loops must not resume into a half-finished hold/auto-open.
+    cancelAnimationFrame(holdRaf);
+    cancelAnimationFrame(autoRaf);
+    cancelAnimationFrame(countRaf);
+    holdRaf = autoRaf = countRaf = 0;
+    holding = false;
+    autoRun = false;
+    tearing = false;
+  }
 
   onDestroy(() => {
     destroyed = true;
@@ -245,7 +325,7 @@
     autoRun = false;
     holding = false;
     phase = "intro";
-    progress = 0;
+    setProgress(0, true);
     faceDown = !(effMode === "scratch");
     cinematic = false;
     beamsOn = false;
@@ -716,12 +796,23 @@
     stage?.setWarp(false);
     stage?.setGlow(0.22);
     shownXp = 0;
+    if (xpEl) xpEl.textContent = "0";
     const t0 = performance.now();
     const dur = 1100;
+    let lastPaint = 0;
     const step = (t: number) => {
       const k = Math.min(1, (t - t0) / dur);
-      shownXp = Math.round(packXp * (1 - Math.pow(1 - k, 3)));
+      const value = Math.round(packXp * (1 - Math.pow(1 - k, 3)));
+      // ~30 Hz text updates; the easing still runs every frame.
+      if (k >= 1 || t - lastPaint >= 33) {
+        lastPaint = t;
+        if (xpEl) xpEl.textContent = String(value);
+      }
       if (k < 1) countRaf = requestAnimationFrame(step);
+      else {
+        shownXp = packXp;
+        if (xpEl) xpEl.textContent = String(packXp);
+      }
     };
     countRaf = requestAnimationFrame(step);
     if (!plain) {
@@ -745,14 +836,14 @@
     const dur = plain || reduced ? 120 : 850;
     const step = (t: number) => {
       const k = Math.min(1, (t - t0) / dur);
-      progress = Math.max(progress, k);
-      stage?.setProgress(progress);
+      setProgress(Math.max(progressValue, k));
       if (k < 1) autoRaf = requestAnimationFrame(step);
       else {
+        setProgress(1, true);
         if (effMode === "scratch") scratchDone = true;
         if (effMode === "tear") {
           torn = true;
-          later(() => (packGone = true), 650);
+          tearPackAway();
         }
         complete();
       }
@@ -799,13 +890,13 @@
     const loop = (t: number) => {
       const dt = Math.min(0.05, (t - last) / 1000);
       last = t;
-      progress = Math.max(
+      const p = Math.max(
         0,
-        Math.min(1, progress + (holding ? dt / 1.45 : -dt / 0.8)),
+        Math.min(1, progressValue + (holding ? dt / 1.45 : -dt / 0.8)),
       );
-      stage?.setProgress(progress);
-      stage?.setGlow(0.3 + progress * 0.45);
-      if (holding && progress > 0.03 && t - lastAttract > 360) {
+      setProgress(p);
+      stage?.setGlow(0.3 + p * 0.45);
+      if (holding && p > 0.03 && t - lastAttract > 360) {
         lastAttract = t;
         const { x, y } = center();
         front?.attract(x, y, {
@@ -818,15 +909,16 @@
           strength: 900,
         });
       }
-      if (holding && t - lastBuzz > 330 - 250 * progress) {
+      if (holding && t - lastBuzz > 330 - 250 * p) {
         lastBuzz = t;
-        haptic.charge(progress);
+        haptic.charge(p);
       }
-      if (progress >= 1) {
+      if (p >= 1) {
+        setProgress(1, true);
         complete();
         return;
       }
-      if (holding || progress > 0) holdRaf = requestAnimationFrame(loop);
+      if (holding || p > 0) holdRaf = requestAnimationFrame(loop);
     };
     holdRaf = requestAnimationFrame(loop);
   }
@@ -852,7 +944,7 @@
       1,
       Math.abs(e.clientX - tearStartX) / (16 * cardScale * 0.5),
     );
-    if (k > progress) {
+    if (k > progressValue) {
       const now = performance.now();
       if (now - lastTearSfx > 70) {
         lastTearSfx = now;
@@ -879,14 +971,13 @@
         sfx.paper(0.5);
       }
     }
-    progress = k;
-    stage?.setProgress(k);
+    setProgress(k);
     if (k >= 0.9) {
       tearing = false;
       torn = true;
-      progress = 1;
+      setProgress(1, true);
       buzz([25, 20, 50]);
-      later(() => (packGone = true), 650);
+      tearPackAway();
       complete();
     }
   }
@@ -894,8 +985,31 @@
     if (!tearing) return;
     tearing = false;
     releasing = true;
-    progress = 0;
-    stage?.setProgress(0);
+    setProgress(0, true);
+  }
+
+  /**
+   * The torn halves animate away with a 0.6 s CSS transition. Wait for that
+   * transition instead of guessing a timeout; the fallback covers engines that
+   * never fire `transitionend` (e.g. a hidden tab).
+   */
+  function tearPackAway(): void {
+    const node = packEl;
+    let done = false;
+    const finish = (event?: TransitionEvent) => {
+      if (
+        event &&
+        event.target instanceof Element &&
+        !event.target.classList.contains("half")
+      )
+        return;
+      if (done) return;
+      done = true;
+      node?.removeEventListener("transitionend", finish as EventListener);
+      if (!destroyed) packGone = true;
+    };
+    node?.addEventListener("transitionend", finish as EventListener);
+    later(finish, 820);
   }
 
   // scratch
@@ -1042,8 +1156,7 @@
     const finish = () => {
       last = null;
       scratchDone = true;
-      progress = 1;
-      stage?.setProgress(1);
+      setProgress(1, true);
       stage?.pulse(0.7);
       sfx.paper(1.4);
       buzz([20, 20, 40]);
@@ -1088,9 +1201,9 @@
       if (now - lastCheck > 80) {
         lastCheck = now;
         const cov = coverage();
-        progress = Math.min(1, cov / 0.5);
-        stage?.setProgress(progress);
-        stage?.setGlow(0.3 + progress * 0.35);
+        const p = Math.min(1, cov / 0.5);
+        setProgress(p);
+        stage?.setGlow(0.3 + p * 0.35);
         if (cov >= 0.5) finish();
       }
     };
@@ -1163,6 +1276,7 @@
   role="dialog"
   aria-modal="true"
   aria-label="Kaarten openen"
+  bind:this={rootEl}
   style="--rc:{rc}; --rc2:{rc2};"
   transition:fade|global={{ duration: 220 }}
 >
@@ -1203,8 +1317,8 @@
       {#key index}
         <div
           class="scene"
-          style="--card-w:{16 * cardScale}px; --card-h:{22.4 *
-            cardScale}px; --p:{progress}"
+          bind:this={sceneEl}
+          style="--card-w:{16 * cardScale}px; --card-h:{22.4 * cardScale}px;"
         >
           {#if effMode === "hold" && (phase === "await" || phase === "charge")}
             <div class="ring" class:full={progress > 0.97}></div>
@@ -1224,9 +1338,9 @@
               progress > 0.02 &&
               phase === "await") ||
               phase === "charge"}
+            class:charging={phase === "charge"}
             class:pushin
             class:intro={phase === "intro"}
-            style="--amp:{phase === 'charge' ? 5 : progress * 7}"
           >
             <div
               class="cardhost"
@@ -1266,7 +1380,7 @@
                   class="pack"
                   class:torn
                   class:releasing
-                  style="--p:{progress}"
+                  bind:this={packEl}
                   onpointerdown={tearStart}
                   onpointermove={tearMove}
                   onpointerup={tearEnd}
@@ -1308,7 +1422,7 @@
         {#if phase === "await" || phase === "intro" || phase === "charge"}
           <p class="prompt">{MODE_TEXT[effMode]}</p>
           <div class="progressbar" class:hidden={effMode === "tap"}>
-            <i style="width:{progress * 100}%"></i>
+            <i bind:this={barEl}></i>
           </div>
           <button
             type="button"
@@ -1370,7 +1484,9 @@
         {/each}
       </div>
       <div class="totals">
-        <div class="totalxp">+{shownXp} XP</div>
+        <div class="totalxp">
+          +<span bind:this={xpEl}>{shownXp}</span> XP
+        </div>
         {#if !preview}
           <div class="lvl">
             <span>Level {li.level} · {li.title}</span>
@@ -1442,6 +1558,7 @@
 
 <style>
   .root {
+    --p: 0;
     position: fixed;
     inset: 0;
     z-index: 200;
@@ -1450,6 +1567,7 @@
     align-items: center;
     justify-content: center;
     overflow: hidden;
+    isolation: isolate;
     color: #fff;
     touch-action: none;
     user-select: none;
@@ -1592,12 +1710,18 @@
     height: var(--card-h);
     display: grid;
     place-items: center;
+    contain: layout style;
+    isolation: isolate;
   }
   .mover {
+    --amp: calc(var(--p) * 7);
     position: relative;
     width: 100%;
     height: 100%;
     z-index: 3;
+  }
+  .mover.charging {
+    --amp: 5;
   }
   .mover.intro {
     animation: card-in 0.5s cubic-bezier(0.2, 0.9, 0.3, 1.2) both;
@@ -1615,6 +1739,8 @@
     position: relative;
     width: 100%;
     height: 100%;
+    contain: layout style;
+    isolation: isolate;
     touch-action: none;
   }
   .cardhost.clip {
@@ -1751,7 +1877,6 @@
     overflow: hidden;
     display: grid;
     place-items: center;
-    will-change: transform;
   }
   .half .logo {
     font-size: calc(var(--card-w) * 0.2);
@@ -1908,8 +2033,9 @@
     top: -2%;
     bottom: -2%;
     left: 50%;
-    width: calc(6% + var(--p) * 34%);
-    transform: translateX(-50%);
+    width: 40%;
+    transform: translateX(-50%) scaleX(calc(0.15 + var(--p) * 0.85));
+    transform-origin: 50% 50%;
     background: linear-gradient(90deg, transparent, #fff, transparent);
     opacity: calc(var(--p) * 1.2);
     filter: blur(6px);
@@ -1991,8 +2117,11 @@
   .progressbar i {
     display: block;
     height: 100%;
+    width: 100%;
     background: linear-gradient(90deg, var(--rc), var(--rc2));
     border-radius: inherit;
+    transform: scaleX(var(--p));
+    transform-origin: 0 50%;
   }
   .btn {
     height: 3rem;
@@ -2114,6 +2243,20 @@
     mix-blend-mode: normal;
     animation: none;
   }
+  .root.lite .orb,
+  .root.lite .shock.s1,
+  .root.lite .shock.s2 {
+    mix-blend-mode: normal;
+  }
+  .root.lite .crimp {
+    mix-blend-mode: normal;
+  }
+  .root.lite .ring {
+    filter: none;
+  }
+  .root.lite .stamp {
+    text-shadow: 0 2px 0 rgba(0, 0, 0, 0.5);
+  }
   .root.lite .stagefx,
   .root.plain .stagefx {
     display: none;
@@ -2168,8 +2311,9 @@
     background: linear-gradient(180deg, #fff, var(--rc) 55%, var(--rc2));
     -webkit-background-clip: text;
     background-clip: text;
-    filter: drop-shadow(0 0 18px var(--rc))
-      drop-shadow(0 6px 0 rgba(0, 0, 0, 0.5));
+    text-shadow:
+      0 0 18px var(--rc),
+      0 6px 0 rgba(0, 0, 0, 0.5);
     animation: slam 1.7s cubic-bezier(0.2, 0.9, 0.2, 1) forwards;
     pointer-events: none;
   }
@@ -2221,7 +2365,7 @@
       color-mix(in srgb, var(--brc) 52%, transparent),
       transparent 70%
     );
-    filter: blur(28px);
+    filter: blur(24px);
     animation: halo-breathe 5s ease-in-out infinite alternate;
     pointer-events: none;
   }
@@ -2243,7 +2387,10 @@
     position: relative;
     z-index: 1;
     animation: best-in 0.8s cubic-bezier(0.2, 1.1, 0.3, 1) both;
-    filter: drop-shadow(0 1.2rem 2rem rgba(0, 0, 0, 0.55));
+    /* box-shadow instead of drop-shadow: the card scales in, and a static
+       filter would re-raster every frame. */
+    box-shadow: 0 1.2rem 2rem rgba(0, 0, 0, 0.55);
+    border-radius: 1.1em;
   }
   .bestlabel {
     font-size: 0.75rem;
@@ -2517,10 +2664,12 @@
   }
   @keyframes orb-pulse {
     0% {
-      filter: brightness(1);
+      opacity: 0.75;
+      scale: 1;
     }
     100% {
-      filter: brightness(1.35);
+      opacity: 1;
+      scale: 1.08;
     }
   }
   @keyframes best-in {

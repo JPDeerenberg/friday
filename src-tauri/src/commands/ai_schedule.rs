@@ -8,7 +8,8 @@ use tokio::sync::RwLock;
 
 use crate::client::SharedClient;
 use crate::models::ai_schedule::{
-    AiScheduleItem, AiScheduleStatus, DurationSource, MergedSchedule,
+    AiScheduleItem, AiScheduleItemType, AiScheduleSource, AiScheduleStatus, DurationSource,
+    MergedSchedule,
 };
 
 /// Managed state for AI schedule persistence.
@@ -162,6 +163,73 @@ pub(crate) fn locked_items_in_window(
         .cloned()
         .collect()
 }
+/// Een plan is dood huiswerk als het automatisch is gepland, nog `planned` is
+/// en hoort bij een opdracht of huiswerkles die niet meer in de live lijst
+/// staat (afgesloten, verwijderd of opgeruimd). Completed/in_progress/
+/// dismissed en door de gebruiker gemaakte items blijven altijd staan.
+///
+/// `None` betekent "die lijst is niet opgehaald": dan wordt niet gereconciled.
+pub(crate) fn is_dead_homework_item(
+    item: &AiScheduleItem,
+    live_assignment_ids: Option<&std::collections::HashSet<i64>>,
+    live_homework_event_ids: Option<&std::collections::HashSet<i64>>,
+) -> bool {
+    if item.item_type != AiScheduleItemType::AssignmentWork
+        || item.status != AiScheduleStatus::Planned
+        || item.source != AiScheduleSource::AiChat
+    {
+        return false;
+    }
+
+    if let (Some(assignment_id), Some(live)) = (item.related_assignment_id, live_assignment_ids) {
+        if !live.contains(&assignment_id) {
+            return true;
+        }
+    }
+
+    if item.id.starts_with("hw-cal-") {
+        let event_id = item.related_calendar_event_id.or_else(|| {
+            item.id
+                .strip_prefix("hw-cal-")
+                .and_then(|s| s.parse::<i64>().ok())
+        });
+        if let (Some(event_id), Some(live)) = (event_id, live_homework_event_ids) {
+            if !live.contains(&event_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verwijder plannen voor verdwenen/afgesloten huiswerk. Geeft de opgeruimde
+/// ids terug zodat de aanroeper `created_at` kan bewaren voor een item dat
+/// dezelfde id later terugkrijgt.
+pub(crate) fn reconcile_homework_items(
+    items: &mut Vec<AiScheduleItem>,
+    live_assignment_ids: Option<&std::collections::HashSet<i64>>,
+    live_homework_event_ids: Option<&std::collections::HashSet<i64>>,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    items.retain(|item| {
+        if is_dead_homework_item(item, live_assignment_ids, live_homework_event_ids) {
+            removed.push(item.id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    removed
+}
+
+/// Verwijder één item op id. Geeft terug of er iets weg is; een ontbrekend
+/// item is geen fout (idempotent, bv. dubbel opgeruimd huiswerk).
+pub(crate) fn remove_item_by_id(items: &mut Vec<AiScheduleItem>, id: &str) -> bool {
+    let before = items.len();
+    items.retain(|i| i.id != id);
+    items.len() != before
+}
+
 #[tauri::command]
 pub async fn get_ai_schedule(
     state: State<'_, AiScheduleState>,
@@ -317,12 +385,10 @@ pub async fn delete_ai_schedule_item(
     id: String,
 ) -> Result<(), String> {
     let mut items = state.items.write().await;
-    let before = items.len();
-    items.retain(|i| i.id != id);
-    if items.len() == before {
-        return Err(format!("Item '{}' niet gevonden.", id));
+    // Idempotent: een ontbrekend item (bv. al opgeruimd huiswerk) is succes.
+    if remove_item_by_id(&mut items, &id) {
+        state.save(&items);
     }
-    state.save(&items);
     Ok(())
 }
 
@@ -489,25 +555,12 @@ async fn fetch_assignments_inner(
     start: &str,
     end: &str,
 ) -> Result<Vec<Value>, String> {
-    let start_date = if start.len() >= 10 {
-        &start[0..10]
-    } else {
-        start
-    };
-    let end_date = if end.len() >= 10 { &end[0..10] } else { end };
-    let path = format!(
-        "personen/{}/opdrachten?van={}&tot={}",
-        person_id, start_date, end_date
-    );
-    let data = crate::client::get_with_shared(&client, &path)
+    // Same paging/parameter names as the Assignments page (E4.1). The old
+    // `van`/`tot` query was ignored by Magister, so the planner sometimes saw
+    // only a default window and the homework reconcile could drop live plans.
+    crate::commands::assignments::fetch_assignment_items(&client, person_id, start, end)
         .await
-        .map_err(|e| e.to_string())?;
-    let items = data
-        .get("Items")
-        .or_else(|| data.get("items"))
-        .cloned()
-        .unwrap_or(Value::Array(vec![]));
-    Ok(items.as_array().cloned().unwrap_or_default())
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -543,39 +596,71 @@ pub async fn perform_update_inner(
     // window query misses assignments whose creation falls outside the
     // window but whose deadline is inside it — that's why planning only
     // ever produced sleep/free-time.
-    let (lessons, assignments_raw) =
-        {
-            let lessons = fetch_magister_events_inner(
-                client.clone(),
-                person_id,
-                &window_start_str,
-                &window_end_str,
-            )
-            .await
-            .unwrap_or_default();
+    let (lessons, lessons_fetched, assignments_raw, assignments_fetched) = {
+        let lessons_result = fetch_magister_events_inner(
+            client.clone(),
+            person_id,
+            &window_start_str,
+            &window_end_str,
+        )
+        .await;
+        let lessons_fetched = lessons_result.is_ok();
+        if let Err(e) = &lessons_result {
+            log::warn!("update_ai_schedule: lessons fetch failed: {}", e);
+        }
+        let lessons = lessons_result.unwrap_or_default();
 
-            let broad_end = (chrono::Local::now().date_naive() + chrono::Duration::days(365))
-                .format("%Y-%m-%d")
-                .to_string();
-            let assignments =
-                match fetch_assignments_inner(client.clone(), person_id, "2013-01-01", &broad_end)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        log::warn!("update_ai_schedule: assignments fetch failed: {}", e);
-                        Vec::new()
-                    }
-                };
-            log::info!(
-                "update_ai_schedule: {} lessons, {} raw assignments (window {}..{})",
-                lessons.len(),
-                assignments.len(),
-                window_start_str,
-                window_end_str
-            );
-            (lessons, assignments)
+        let broad_end = (chrono::Local::now().date_naive() + chrono::Duration::days(365))
+            .format("%Y-%m-%d")
+            .to_string();
+        let assignments_result =
+            fetch_assignments_inner(client.clone(), person_id, "2013-01-01", &broad_end).await;
+        let assignments_fetched = assignments_result.is_ok();
+        let assignments = match assignments_result {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("update_ai_schedule: assignments fetch failed: {}", e);
+                Vec::new()
+            }
         };
+        log::info!(
+            "update_ai_schedule: {} lessons, {} raw assignments (window {}..{})",
+            lessons.len(),
+            assignments.len(),
+            window_start_str,
+            window_end_str
+        );
+        (lessons, lessons_fetched, assignments, assignments_fetched)
+    };
+
+    // Live ids for the homework reconcile. `None` when that list was not
+    // fetched, so an offline run never wipes the plan.
+    let live_assignment_ids: Option<std::collections::HashSet<i64>> = if assignments_fetched {
+        Some(
+            assignments_raw
+                .iter()
+                .filter(|v| {
+                    !v.get("Afgesloten")
+                        .or_else(|| v.get("afgesloten"))
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false)
+                })
+                .filter_map(|v| v.get("Id").or_else(|| v.get("id")).and_then(|x| x.as_i64()))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let live_homework_event_ids: Option<std::collections::HashSet<i64>> = if lessons_fetched {
+        Some(
+            crate::ai::schedule::extract_open_homework(&lessons)
+                .iter()
+                .map(|hw| hw.event_id)
+                .collect(),
+        )
+    } else {
+        None
+    };
 
     // Determine locked items: Completed/Dismissed, or User source, or InProgress
     // Only Planned AI items are freely rearrangeable; FreeTime is always rearrangeable.
@@ -699,6 +784,23 @@ pub async fn perform_update_inner(
     // We'll do pruning, then remove old rearrangeable items in window (Planned AiChat not locked, plus Sleep/FreeTime), then insert new_items.
     {
         let mut items = schedule_state.items.write().await;
+        // Bewaar created_at per id vóór het opruimen, zodat een item dat
+        // dezelfde id later terugkrijgt niet "nieuw" lijkt.
+        let prior_created_at: std::collections::HashMap<String, String> = items
+            .iter()
+            .map(|i| (i.id.clone(), i.created_at.clone()))
+            .collect();
+        let removed = reconcile_homework_items(
+            &mut items,
+            live_assignment_ids.as_ref(),
+            live_homework_event_ids.as_ref(),
+        );
+        if !removed.is_empty() {
+            log::info!(
+                "update_ai_schedule: {} huiswerkplan(nen) opgeruimd",
+                removed.len()
+            );
+        }
         let now = chrono::Local::now().naive_local();
         // Prune old completed/dismissed with end in past
         items.retain(|item| {
@@ -753,9 +855,12 @@ pub async fn perform_update_inner(
         // - same id already present -> skip (no duplicate on re-press)
         // - same assignment/calendar link already planned at overlapping time -> skip
         // - overlaps any kept (locked) item -> skip (guardrail: never double-book)
-        for new in new_items {
+        for mut new in new_items {
             if items.iter().any(|i| i.id == new.id) {
                 continue;
+            }
+            if let Some(created) = prior_created_at.get(&new.id) {
+                new.created_at = created.clone();
             }
             let same_link = items.iter().any(|i| {
                 if i.status == AiScheduleStatus::Dismissed {
@@ -942,4 +1047,160 @@ pub async fn set_homework_duration(
     let snapshot = items.clone();
     state.save(&snapshot);
     Ok(new_item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ai_schedule::{AiScheduleItemType, AiScheduleSource, AiScheduleStatus};
+
+    fn item(
+        id: &str,
+        item_type: AiScheduleItemType,
+        status: AiScheduleStatus,
+        source: AiScheduleSource,
+        assignment: Option<i64>,
+        event: Option<i64>,
+    ) -> AiScheduleItem {
+        AiScheduleItem {
+            id: id.to_string(),
+            title: "Test".to_string(),
+            description: None,
+            item_type,
+            start: "2026-09-14T16:00:00".to_string(),
+            end: "2026-09-14T16:30:00".to_string(),
+            status,
+            urgency: 3,
+            related_assignment_id: assignment,
+            related_calendar_event_id: event,
+            related_subject: None,
+            estimated_minutes: Some(30),
+            duration_source: Some(DurationSource::AiEstimated),
+            source,
+            created_at: "2026-09-01T10:00:00".to_string(),
+            updated_at: "2026-09-01T10:00:00".to_string(),
+            completed_at: None,
+        }
+    }
+
+    fn live(ids: &[i64]) -> std::collections::HashSet<i64> {
+        ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn reconcile_drops_only_dead_homework_items() {
+        let mut items = vec![
+            item(
+                "hw-cal-10",
+                AiScheduleItemType::AssignmentWork,
+                AiScheduleStatus::Planned,
+                AiScheduleSource::AiChat,
+                None,
+                Some(10),
+            ),
+            item(
+                "hw-cal-99",
+                AiScheduleItemType::AssignmentWork,
+                AiScheduleStatus::Planned,
+                AiScheduleSource::AiChat,
+                None,
+                Some(99),
+            ),
+            // History and user work are never touched, even when the link is dead.
+            item(
+                "hw-cal-98",
+                AiScheduleItemType::AssignmentWork,
+                AiScheduleStatus::Completed,
+                AiScheduleSource::AiChat,
+                None,
+                Some(98),
+            ),
+            item(
+                "hw-cal-97",
+                AiScheduleItemType::AssignmentWork,
+                AiScheduleStatus::Planned,
+                AiScheduleSource::User,
+                None,
+                Some(97),
+            ),
+            // Assignment-linked work: 5 is still open, 6 is gone.
+            item(
+                "work-5",
+                AiScheduleItemType::AssignmentWork,
+                AiScheduleStatus::Planned,
+                AiScheduleSource::AiChat,
+                Some(5),
+                None,
+            ),
+            item(
+                "work-6",
+                AiScheduleItemType::AssignmentWork,
+                AiScheduleStatus::Planned,
+                AiScheduleSource::AiChat,
+                Some(6),
+                None,
+            ),
+            // A study block tied to an assignment is not homework work.
+            item(
+                "study-6",
+                AiScheduleItemType::StudyBlock,
+                AiScheduleStatus::Planned,
+                AiScheduleSource::AiChat,
+                Some(6),
+                None,
+            ),
+        ];
+        let live_assignments = live(&[5]);
+        let live_homework = live(&[10]);
+        let removed =
+            reconcile_homework_items(&mut items, Some(&live_assignments), Some(&live_homework));
+        assert_eq!(removed, vec!["hw-cal-99", "work-6"]);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["hw-cal-10", "hw-cal-98", "hw-cal-97", "work-5", "study-6"]
+        );
+    }
+
+    #[test]
+    fn reconcile_with_unknown_lists_keeps_everything() {
+        let mut items = vec![
+            item(
+                "hw-cal-1",
+                AiScheduleItemType::AssignmentWork,
+                AiScheduleStatus::Planned,
+                AiScheduleSource::AiChat,
+                None,
+                Some(1),
+            ),
+            item(
+                "work-2",
+                AiScheduleItemType::AssignmentWork,
+                AiScheduleStatus::Planned,
+                AiScheduleSource::AiChat,
+                Some(2),
+                None,
+            ),
+        ];
+        // A failed fetch is not evidence that the homework is gone.
+        assert!(reconcile_homework_items(&mut items, None, None).is_empty());
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn delete_missing_item_is_idempotent() {
+        let mut items = vec![item(
+            "hw-cal-7",
+            AiScheduleItemType::AssignmentWork,
+            AiScheduleStatus::Planned,
+            AiScheduleSource::AiChat,
+            None,
+            Some(7),
+        )];
+        assert!(remove_item_by_id(&mut items, "hw-cal-7"));
+        assert!(items.is_empty());
+        // Second delete of the same (now missing) item is not an error.
+        assert!(!remove_item_by_id(&mut items, "hw-cal-7"));
+        assert!(items.is_empty());
+    }
 }

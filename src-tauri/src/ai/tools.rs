@@ -809,8 +809,7 @@ pub async fn execute_tool(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let mut slimmed: Vec<Value> =
-                        filtered.iter().map(slim_calendar_item).collect();
+                    let mut slimmed: Vec<Value> = filtered.iter().map(slim_calendar_item).collect();
                     slimmed.sort_by(|a, b| {
                         let sa = a.get("start").and_then(|v| v.as_str()).unwrap_or("");
                         let sb = b.get("start").and_then(|v| v.as_str()).unwrap_or("");

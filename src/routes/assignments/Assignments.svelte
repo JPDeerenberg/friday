@@ -130,7 +130,9 @@
       const fetcher = async () => {
         const start = "2013-01-01";
         const end = formatDate(new Date(Date.now() + 365 * 86400000));
-        const raw = await getAssignments(pid, start, end);
+        // Geschiedenis live lezen zonder het bewaarde offline-venster opnieuw
+        // te vullen; offline valt dit terug op wat er al bewaard is.
+        const raw = await getAssignments(pid, start, end, { persist: false });
         return raw.sort((a, b) =>
           b.InleverenVoor.localeCompare(a.InleverenVoor),
         );
@@ -435,7 +437,7 @@
   tone: "blue" | "emerald",
 )}
   <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-    {#each files as file}
+    {#each files as file (file.Id)}
       <button
         onclick={() => handleDownload(file)}
         disabled={downloadingFile != null}

@@ -25,6 +25,8 @@ object NotificationHelper {
     private const val CHANNEL_CALENDAR = "friday_calendar"
     private const val CHANNEL_GRADES = "friday_grades"
     private const val CHANNEL_DEADLINES = "friday_deadlines"
+    /** Background-sync failure warnings (E1d). */
+    private const val CHANNEL_SYNC = "friday_sync"
     
     // Notification IDs
     private const val ID_TEST = 1001
@@ -32,9 +34,10 @@ object NotificationHelper {
     private const val ID_CALENDAR = 3001
     private const val ID_GRADE = 4001
     private const val ID_DEADLINE = 5001
+    private const val ID_SYNC_FAILURE = 6001
     
-    // SharedPreferences key for relevance threshold
-    private const val PREF_RELEVANCE_THRESHOLD = "relevance_threshold"
+    // Key in the cross-process settings JSON (E1e) for the relevance threshold
+    private const val PREF_RELEVANCE_THRESHOLD = "relevanceThreshold"
     private const val DEFAULT_RELEVANCE_THRESHOLD = 30
 
     @JvmStatic
@@ -118,12 +121,11 @@ object NotificationHelper {
     }
 
     /**
-     * Get the current relevance threshold from SharedPreferences.
+     * Get the current relevance threshold from the cross-process settings JSON (E1e).
      */
     @JvmStatic
     fun getRelevanceThreshold(context: Context): Int {
-        val prefs = context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-        return prefs.getInt(PREF_RELEVANCE_THRESHOLD, DEFAULT_RELEVANCE_THRESHOLD)
+        return SyncPrefs.int(context, PREF_RELEVANCE_THRESHOLD, DEFAULT_RELEVANCE_THRESHOLD)
     }
 
     /**
@@ -131,8 +133,55 @@ object NotificationHelper {
      */
     @JvmStatic
     fun setRelevanceThreshold(context: Context, threshold: Int) {
-        val prefs = context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putInt(PREF_RELEVANCE_THRESHOLD, threshold.coerceIn(0, 100)).apply()
+        val clamped = threshold.coerceIn(0, 100)
+        SyncPrefs.merge(context, org.json.JSONObject().put(PREF_RELEVANCE_THRESHOLD, clamped))
+        SyncPrefs.mirror(context, "relevance_threshold", clamped)
+    }
+
+    /**
+     * One warning when background sync keeps failing (E1d). Rate limiting
+     * (max once per 12 h) is enforced by the caller through
+     * `SyncHealthStore.lastNotifyAt`.
+     */
+    @JvmStatic
+    fun showSyncFailureNotification(context: Context) {
+        val notificationManager =
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        createChannels(notificationManager)
+
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            ID_SYNC_FAILURE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        try {
+            val message = "Friday kan niet synchroniseren: open de app"
+            val builder = NotificationCompat.Builder(context, CHANNEL_SYNC)
+                .setSmallIcon(com.joris.friday.R.drawable.ic_notification)
+                .setContentTitle("Synchronisatie mislukt")
+                .setContentText(message)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setContentIntent(pendingIntent)
+                .setAutoCancel(true)
+            notificationManager.notify(ID_SYNC_FAILURE, builder.build())
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    /** Remove the sync-failure warning after a successful run. */
+    @JvmStatic
+    fun cancelSyncFailureNotification(context: Context) {
+        val notificationManager =
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.cancel(ID_SYNC_FAILURE)
     }
     
     private fun createChannels(notificationManager: NotificationManager) {
@@ -181,9 +230,25 @@ object NotificationHelper {
             ).apply {
                 description = "Meldingen voor opdrachten en deadlines"
             }
+
+            // Sync failure channel (E1d).
+            val syncChannel = NotificationChannel(
+                CHANNEL_SYNC,
+                "Synchronisatie",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Waarschuwing als achtergrondsynchronisatie blijft mislukken"
+            }
             
             notificationManager.createNotificationChannels(
-                listOf(testChannel, messagesChannel, calendarChannel, gradesChannel, deadlinesChannel)
+                listOf(
+                    testChannel,
+                    messagesChannel,
+                    calendarChannel,
+                    gradesChannel,
+                    deadlinesChannel,
+                    syncChannel,
+                )
             )
         }
     }

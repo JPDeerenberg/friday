@@ -41,11 +41,17 @@ import {
   __clearPendingForTests,
   __pendingForTests,
 } from "./web-ai-tools.ts";
-import { __clearUndoForTests, __undoLogForTests } from "./ai-schedule.ts";
+import {
+  __clearUndoForTests,
+  __undoLogForTests,
+  deleteAiScheduleItem,
+} from "./ai-schedule.ts";
 import {
   loadScheduleItems,
+  reconcileHomeworkItems,
   saveScheduleItems,
 } from "./web-ai-schedule-store.ts";
+import type { AiScheduleItem } from "./ai-schedule-types.ts";
 import { addDays, getContextWindow, todayAmsterdam } from "./ai-time.ts";
 import type { TierA } from "./web-tier-b.ts";
 import type { SessionTokens } from "./backend.ts";
@@ -1361,4 +1367,86 @@ test("list_files enumerates sources and registers for reads", async () => {
   assert.strictEqual(ff.length, 1);
   assert.strictEqual(ff[0]["source"], "lesson");
   __clearFileState();
+});
+
+// ─── E4.5: huiswerk-reconcile en idempotent verwijderen ─────────────────────
+
+function planItem(over: Partial<AiScheduleItem>): AiScheduleItem {
+  return {
+    id: "ai-1",
+    title: "Test",
+    description: null,
+    item_type: "assignment_work",
+    start: "2026-09-21T16:00:00",
+    end: "2026-09-21T16:30:00",
+    status: "planned",
+    urgency: 3,
+    related_assignment_id: null,
+    related_calendar_event_id: null,
+    related_subject: null,
+    estimated_minutes: 30,
+    duration_source: "ai_estimated",
+    source: "ai_chat",
+    created_at: "2026-09-01T10:00:00",
+    updated_at: "2026-09-01T10:00:00",
+    completed_at: null,
+    ...over,
+  };
+}
+
+test("delete of a missing plan item is idempotent", async () => {
+  await resetPlanStore();
+  await deleteAiScheduleItem("hw-cal-does-not-exist");
+  assert.strictEqual((await loadScheduleItems()).length, 0);
+  // Deleting an existing item twice: second call is a no-op, no undo entry.
+  await saveScheduleItems([
+    planItem({ id: "hw-cal-7", related_calendar_event_id: 7 }),
+  ]);
+  await deleteAiScheduleItem("hw-cal-7");
+  assert.strictEqual((await loadScheduleItems()).length, 0);
+  await deleteAiScheduleItem("hw-cal-7");
+  assert.strictEqual((await loadScheduleItems()).length, 0);
+  assert.strictEqual(__undoLogForTests().length, 1);
+});
+
+test("homework reconcile drops only dead planned homework items", async () => {
+  const items = [
+    planItem({ id: "hw-cal-10", related_calendar_event_id: 10 }),
+    planItem({ id: "hw-cal-99", related_calendar_event_id: 99 }),
+    planItem({
+      id: "hw-cal-98",
+      related_calendar_event_id: 98,
+      status: "completed",
+    }),
+    planItem({
+      id: "hw-cal-97",
+      related_calendar_event_id: 97,
+      source: "user",
+    }),
+    planItem({ id: "work-5", related_assignment_id: 5 }),
+    planItem({ id: "work-6", related_assignment_id: 6 }),
+    planItem({
+      id: "study-6",
+      item_type: "study_block",
+      related_assignment_id: 6,
+    }),
+  ];
+  const result = reconcileHomeworkItems(items, {
+    liveAssignmentIds: new Set([5]),
+    liveHomeworkEventIds: new Set([10]),
+  });
+  assert.deepStrictEqual(result.removed.sort(), ["hw-cal-99", "work-6"]);
+  assert.deepStrictEqual(
+    result.items.map((i) => i.id),
+    ["hw-cal-10", "hw-cal-98", "hw-cal-97", "work-5", "study-6"],
+  );
+
+  // A failed fetch (null) must never wipe the plan.
+  assert.deepStrictEqual(
+    reconcileHomeworkItems(items, {
+      liveAssignmentIds: null,
+      liveHomeworkEventIds: null,
+    }).removed,
+    [],
+  );
 });

@@ -13,12 +13,14 @@
 
 import { openDB, type IDBPDatabase } from "idb";
 import {
+  DemoBackend,
   WebBackend,
   WebApiError,
   withServerStartingRetry,
   type MagisterMethod,
   type SessionTokens,
 } from "./backend.ts";
+import { demoSessionTokens, isDemoMode } from "./demo-mode.ts";
 import type { TierA } from "./web-tier-b.ts";
 
 const DB_NAME = "friday-session";
@@ -43,7 +45,7 @@ function getDb(): Promise<IDBPDatabase> {
 }
 
 export function webBackend(): WebBackend {
-  if (!backend) backend = new WebBackend();
+  if (!backend) backend = isDemoMode() ? new DemoBackend() : new WebBackend();
   return backend;
 }
 
@@ -72,6 +74,8 @@ export function photoDataUrl(b64: string | null | undefined): string | null {
 }
 
 export async function loadWebSession(): Promise<SessionTokens | null> {
+  // Demo sessions live in memory only: never read the real token store.
+  if (isDemoMode()) return demoSessionTokens();
   try {
     const db = await getDb();
     const tokens = (await db.get(STORE_NAME, SESSION_KEY)) as
@@ -89,11 +93,13 @@ export async function loadWebSession(): Promise<SessionTokens | null> {
 }
 
 export async function saveWebSession(tokens: SessionTokens): Promise<void> {
+  if (isDemoMode()) return;
   const db = await getDb();
   await db.put(STORE_NAME, tokens, SESSION_KEY);
 }
 
 export async function clearWebSession(): Promise<void> {
+  if (isDemoMode()) return;
   try {
     const db = await getDb();
     await db.delete(STORE_NAME, SESSION_KEY);
@@ -116,6 +122,7 @@ export type RestoreStatus = "restored" | "logged_out" | "unavailable";
  * rejection (401) logs out, anything else stays `unavailable` with the
  * stored tokens kept for a later retry. */
 export async function restoreWebSession(): Promise<RestoreStatus> {
+  if (isDemoMode()) return "restored";
   const tokens = await loadWebSession();
   if (!tokens) return "logged_out";
   if (!isExpiredLocal(tokens)) return "restored";

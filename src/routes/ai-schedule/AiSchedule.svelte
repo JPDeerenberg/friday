@@ -2,6 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { Moon, X } from "@lucide/svelte";
   import { personId, userSettings, resumedAt } from "#lib/stores.ts";
+  import { isDemoMode } from "#lib/demo-mode.ts";
   import { get } from "svelte/store";
   import { formatTime } from "#lib/format.ts";
   import { displayTeacherName } from "#lib/teachers.ts";
@@ -216,7 +217,9 @@
     window.addEventListener(schedApi.AI_SCHEDULE_CHANGED_EVENT, onChanged);
     let unlisten: (() => void) | null = null;
     const isTauri =
-      typeof window !== "undefined" && !!(window as any).__TAURI__;
+      !isDemoMode() &&
+      typeof window !== "undefined" &&
+      !!(window as any).__TAURI__;
     if (isTauri) {
       import("@tauri-apps/api/event")
         .then(({ listen }) => listen("ai-schedule-changed", () => refreshAll()))

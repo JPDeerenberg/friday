@@ -15,7 +15,7 @@ pnpm test                       # all 6 frontend test files (node built-in test 
 pnpm tauri dev                  # full desktop app (frontend + Rust backend)
 pnpm dev:tools                  # = tauri dev + devtools feature + `src-tauri/tauri.devtools.conf.json` (MCP automation bridge; use this one, see §9)
 pnpm tauri build                # desktop production binary
-pnpm tauri android build --apk  # Android APK (needs Android SDK + JDK 17)
+pnpm tauri android build --apk --target aarch64 --split-per-abi  # Android APK, arm64 only (needs Android SDK + JDK 17)
 
 cd src-tauri && cargo check --lib   # fast Rust compile check (~30s)
 cd src-tauri && cargo test --lib    # Rust tests (wiremock; full build takes several minutes)
@@ -31,11 +31,11 @@ python3 scripts/security-report.py         # refresh dependabot-alerts.md from a
 
 Friday is a Magister school client (agenda, grades, messages, assignments, absences) with three distributable forms from one SvelteKit codebase:
 
-| Form                                                               | How it runs                                | Auth                                                             | Backend                                     |
-| ------------------------------------------------------------------ | ------------------------------------------ | ---------------------------------------------------------------- | ------------------------------------------- |
-| **Desktop** (Windows/Linux via `pnpm tauri build`)                 | Tauri v2 webview + Rust                    | OAuth in system browser, `m6loapp://` deep-link callback         | Rust commands in `src-tauri/`               |
-| **Android** (APK via `pnpm tauri android build --apk`, CI release) | Tauri v2 + Kotlin                          | Same OAuth deep-link                                             | Rust + Kotlin (`SyncWorker`, JNI)           |
-| **Web / PWA** (live at https://fridayapp.nl, self-hostable)        | Static SvelteKit SPA + stateless `web-api` | School + username + password form (one login call, never stored) | `crates/web-api` (Axum, no DB, no sessions) |
+| Form                                                                                                | How it runs                                | Auth                                                             | Backend                                     |
+| --------------------------------------------------------------------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------- | ------------------------------------------- |
+| **Desktop** (Windows/Linux via `pnpm tauri build`)                                                  | Tauri v2 webview + Rust                    | OAuth in system browser, `m6loapp://` deep-link callback         | Rust commands in `src-tauri/`               |
+| **Android** (APK via `pnpm tauri android build --apk --target aarch64 --split-per-abi`, CI release) | Tauri v2 + Kotlin                          | Same OAuth deep-link                                             | Rust + Kotlin (`SyncWorker`, JNI)           |
+| **Web / PWA** (live at https://fridayapp.nl, self-hostable)                                         | Static SvelteKit SPA + stateless `web-api` | School + username + password form (one login call, never stored) | `crates/web-api` (Axum, no DB, no sessions) |
 
 Dutch UI throughout. Unofficial Magister client — see README disclaimer.
 
@@ -95,6 +95,7 @@ fixes/                        diagnosis docs (e.g. FRIDAY_AUTH_LOGOUT_DIAGNOSIS.
 - **Web data path**: Svelte → `backend.ts`/`web-session.ts` (`fetch`) → `web-api` (`/api/magister/*` Tier-A passthrough, `/api/auth/*` grants) → Magister. Tokens stay in browser IndexedDB; server holds nothing. Tier-B aggregation (grades shaping, planner) runs in TypeScript (`web-tier-b.ts`); Tier-C (auth/AI/export) has dedicated endpoints.
 - **Build variants**: `BASE_PATH` env controls subpath (optional, for subdirectory hosting only). GitHub Pages serves fridayapp.nl at root, so do Tauri/Caddy/dev builds — leave `BASE_PATH` unset. `VITE_API_URL` is baked at web build time (`/api` default for same-origin Caddy, full URL for split Pages+Render hosting). `vite.config.js` proxies `/api` → `WEB_API_TARGET` (default `localhost:3000`) in dev.
 - **State & caching**: global state in `src/lib/stores.ts` (writable stores, `$store` in templates). App data cached to IndexedDB via `idb` (`cacheGet`/`cacheRefresh`, 5–30 min TTL, stale-while-revalidate). Settings in `localStorage` (merge strategy). Dashboard fans out with `Promise.allSettled()` (per-section errors).
+- **Notifications**: Android is Kotlin-only (`SyncWorker`/`SyncStateManager`, `NotificationHelper`). Desktop/web use the shared TS engine (`notify-engine.ts` + `notify-diff.ts`, seen-state in IndexedDB `friday-notify`, key `person:<pid>`) with `notify-adapters.ts` for `tauri-plugin-notification` / the Web Notification API. It polls calendar, grades, messages and assignments sequentially with live-only reads (no offline fallback), mirrors `detectChanges`, skips Android/night sleep/master-off, and clears on logout. Desktop gets a Rust 60 s `notify-tick` (tray + close-to-tray + optional autostart) so hidden webview timers cannot starve the engine. Never add server-side web push or move Android notifications into TS.
 - **Styling**: Tailwind CSS 4 + Material 3 semantic tokens (`--m3-*` in `src/app.css`). Dark default, AMOLED via `.mode-amoled`. Utility-first, `@apply` sparingly. Shared primitives in `src/lib/components/` (Button, Card, Chip, Switch, …).
 
 ## 5. Auth & token lifecycle — read this before touching `client.rs`
@@ -179,3 +180,11 @@ Plugins (`.opencode/plugins/`, auto-loaded hooks, no prompt incantation needed):
   - `gh pr list|view|create|checkout` (see also `opencode pr <number>`)
   - `gh run list --workflow=release.yml` / `gh run view <id> --log-failed` (triage `deploy-web.yml`/`release.yml` failures with this, not the GitHub web UI)
   - Scope reads first (`view`/`list`), write (`create`/`merge`) only on explicit request — same rule as commits (§8).
+
+## 12. Size budget (Android)
+
+- **Build command:** `pnpm tauri android build --apk --target aarch64 --split-per-abi` for every release/local build. A plain `--apk` build packages four ABIs (~4× the native code); never build 4 ABIs locally.
+- **Budget:** CI fails the Android release job when the APK is above **20 MB** (`APK_SIZE_BUDGET_MB` in `.github/workflows/release.yml`, 20 × 1024 × 1024 bytes; v2.24.1 measures 16.74 MiB). Every release prints `scripts/apk-size-report.sh` into the job summary and the log.
+- **Before adding** a dependency with native code or a big JS library, measure with `scripts/apk-size-report.sh <apk>` on an arm64 build and keep the change only if it actually helps (or is worth the cost).
+- **Do not set `panic = "abort"`**: `jni.rs` and `secure_store.rs` rely on `catch_unwind`, and `magister-core/src/tls.rs` expects a panic to kill only one task. Do not lower the Rust release `opt-level` either — speed wins over size there.
+- **APK file size ≠ installed size** on the phone. The budget covers the downloaded APK; both metrics and the before/after numbers are in [fixes/app-size/baseline.md](fixes/app-size/baseline.md).

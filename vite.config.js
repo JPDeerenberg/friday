@@ -15,8 +15,69 @@ const host = process.env.TAURI_DEV_HOST;
 // Harmless for Tauri dev — the desktop app never calls /api.
 const webApiTarget = process.env.WEB_API_TARGET || "http://localhost:3000";
 
+// Rolldown code-splitting groups for the heavy, lazily loaded web-only
+// attachment libraries (AI PDF/DOCX text extraction). The group name becomes
+// the chunk name, so the service worker can recognize these chunks and leave
+// them out of the install-time precache (see `src/service-worker.js`). The
+// pdf.js worker itself is emitted as `assets/pdf.worker.min.<hash>.mjs` — that
+// name is already recognizable and does not need a group.
+const VENDOR_GROUPS = [
+  { name: "vendor-pdf", test: /node_modules[\\/]pdfjs-dist[\\/]/ },
+  { name: "vendor-docx", test: /node_modules[\\/](?:mammoth|jszip)[\\/]/ },
+];
+
+/**
+ * Keep Rolldown's codeSplitting group names in the client chunk filenames.
+ *
+ * SvelteKit's own Vite config hardcodes `chunks/[hash].js` for the client
+ * build, which would hide the group names again. This plugin runs after it
+ * (`configEnvironment` hooks run after every `config` hook) and only changes
+ * the names of our vendor chunks; all other chunks keep the existing
+ * hash-only filenames.
+ */
+function vendorChunkNames() {
+  return {
+    name: "friday-vendor-chunk-names",
+    /**
+     * @param {string} name
+     * @param {import("vite").EnvironmentOptions} environment
+     */
+    configEnvironment(name, environment) {
+      if (name !== "client") return;
+      const output = environment.build?.rolldownOptions?.output;
+      const chunkFileNames = Array.isArray(output)
+        ? output[0]?.chunkFileNames
+        : output?.chunkFileNames;
+      const previous =
+        /** @type {((chunk: { name: string }) => string) | undefined} */ (
+          chunkFileNames
+        );
+      return {
+        build: {
+          rolldownOptions: {
+            output: {
+              /** @param {{ name: string }} chunk */
+              chunkFileNames: (chunk) =>
+                chunk.name.startsWith("vendor-")
+                  ? `_app/immutable/chunks/${chunk.name}-[hash].js`
+                  : (previous?.(chunk) ?? `_app/immutable/chunks/[hash].js`),
+            },
+          },
+        },
+      };
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig(async () => ({
+  // Compile-time flag: true for Tauri (desktop/Android) builds. The Tauri CLI
+  // exports TAURI_ENV_PLATFORM to beforeBuildCommand. Used to drop web-only
+  // chunks (pdfjs-dist, mammoth/jszip) from native builds.
+  define: {
+    __NATIVE_BUILD__: JSON.stringify(!!process.env.TAURI_ENV_PLATFORM),
+  },
+
   plugins: [
     tailwindcss(),
     sveltekit({
@@ -32,7 +93,18 @@ export default defineConfig(async () => ({
           : "",
       },
     }),
+    vendorChunkNames(),
   ],
+
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: VENDOR_GROUPS,
+        },
+      },
+    },
+  },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

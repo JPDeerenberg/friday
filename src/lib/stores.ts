@@ -174,6 +174,16 @@ export const DEFAULT_SETTINGS = {
   notifyDeadlines: true,
   notifyCalendar: true,
   notifyAutoDnd: false,
+  // Desktop/web notification engine (Android keeps its native background sync;
+  // these values are mirrored to it through the existing commands).
+  notifyEnabled: true,
+  notifyIntervalMinutes: 15,
+  notifyNightSleep: false,
+  notifyNightSleepStart: 22,
+  notifyNightSleepEnd: 7,
+  // Desktop lifecycle. Both off by default; autostart starts hidden in the tray.
+  notifyCloseToTray: false,
+  notifyStartAtLogin: false,
   hideCancelled: false,
   combineLessons: false,
   showBreakSeparator: false,
@@ -272,6 +282,28 @@ export function loadSettings() {
       }
       // Missing stored value means "on"; only an explicit false disables it.
       merged.uiHaptics = (parsed as any).uiHaptics !== false;
+      // Desktop/web notifications. The interval choices match Settings;
+      // anything else (old/corrupt storage) falls back to 15 minutes.
+      merged.notifyEnabled = (parsed as any).notifyEnabled !== false;
+      const notifyInterval = Number(
+        (parsed as any).notifyIntervalMinutes ?? 15,
+      );
+      merged.notifyIntervalMinutes = [5, 10, 15, 30, 60].includes(
+        notifyInterval,
+      )
+        ? notifyInterval
+        : 15;
+      merged.notifyNightSleep = (parsed as any).notifyNightSleep === true;
+      const nightStart = Number((parsed as any).notifyNightSleepStart ?? 22);
+      const nightEnd = Number((parsed as any).notifyNightSleepEnd ?? 7);
+      merged.notifyNightSleepStart = Number.isFinite(nightStart)
+        ? Math.min(23, Math.max(0, Math.trunc(nightStart)))
+        : 22;
+      merged.notifyNightSleepEnd = Number.isFinite(nightEnd)
+        ? Math.min(23, Math.max(0, Math.trunc(nightEnd)))
+        : 7;
+      merged.notifyCloseToTray = (parsed as any).notifyCloseToTray === true;
+      merged.notifyStartAtLogin = (parsed as any).notifyStartAtLogin === true;
       if (!START_PAGE_VALUES.includes((merged as any).startPage)) {
         (merged as any).startPage = "dashboard";
       }
@@ -329,6 +361,11 @@ export function recordLetterScan(grades: readonly GradeLike[]) {
 export function getStartPage(): string {
   try {
     if (typeof window === "undefined") return "dashboard";
+    // PWA shortcuts / shared links: /?page=grades etc. Only known pages.
+    const linked = new URLSearchParams(window.location?.search ?? "").get(
+      "page",
+    );
+    if (linked && START_PAGE_VALUES.includes(linked)) return linked;
     const val = (get(userSettings) as any)?.startPage;
     return START_PAGE_VALUES.includes(val) ? val : "dashboard";
   } catch {
@@ -344,22 +381,56 @@ const NOTIFICATION_SETTING_KEYS = [
   "notifyAutoDnd",
 ] as const;
 
+// Android mirrors these through the existing commands. Interval is clamped to
+// WorkManager's 15-minute floor by the Rust/Kotlin side.
+const ANDROID_SYNC_KEYS = [
+  ...NOTIFICATION_SETTING_KEYS,
+  "notifyEnabled",
+  "notifyIntervalMinutes",
+  "notifyNightSleep",
+  "notifyNightSleepStart",
+  "notifyNightSleepEnd",
+] as const;
+
+const ANDROID_ENGINE_KEYS = [
+  "notifyEnabled",
+  "notifyIntervalMinutes",
+  "notifyNightSleep",
+  "notifyNightSleepStart",
+  "notifyNightSleepEnd",
+] as const;
+
+type AndroidSyncValue = boolean | number;
+
 function pickNotificationSettings(
   settings: typeof DEFAULT_SETTINGS,
-): Record<(typeof NOTIFICATION_SETTING_KEYS)[number], boolean> {
+): Record<(typeof ANDROID_SYNC_KEYS)[number], AndroidSyncValue> {
   return {
     notifyMessages: settings.notifyMessages,
     notifyGrades: settings.notifyGrades,
     notifyDeadlines: settings.notifyDeadlines,
     notifyCalendar: settings.notifyCalendar,
     notifyAutoDnd: settings.notifyAutoDnd,
+    notifyEnabled: settings.notifyEnabled,
+    notifyIntervalMinutes: settings.notifyIntervalMinutes,
+    notifyNightSleep: settings.notifyNightSleep,
+    notifyNightSleepStart: settings.notifyNightSleepStart,
+    notifyNightSleepEnd: settings.notifyNightSleepEnd,
   };
+}
+
+function isAndroidTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    !!(window as any).__TAURI__ &&
+    /Android/i.test(navigator.userAgent)
+  );
 }
 
 if (typeof window !== "undefined") {
   let lastSyncedNotifPrefs: Record<
-    (typeof NOTIFICATION_SETTING_KEYS)[number],
-    boolean
+    (typeof ANDROID_SYNC_KEYS)[number],
+    AndroidSyncValue
   > | null = null;
 
   userSettings.subscribe((val) => {
@@ -368,20 +439,33 @@ if (typeof window !== "undefined") {
     // Sync notification preferences to Android only when an actual
     // notification-related value changed (not on every settings write).
     const notifPrefs = pickNotificationSettings(val);
+    const firstSync = lastSyncedNotifPrefs === null;
     const changed =
-      lastSyncedNotifPrefs === null ||
-      NOTIFICATION_SETTING_KEYS.some(
+      firstSync ||
+      ANDROID_SYNC_KEYS.some(
         (key) => notifPrefs[key] !== lastSyncedNotifPrefs![key],
       );
     if (changed) {
+      const engineChanged =
+        !firstSync &&
+        ANDROID_ENGINE_KEYS.some(
+          (key) => notifPrefs[key] !== lastSyncedNotifPrefs![key],
+        );
       lastSyncedNotifPrefs = notifPrefs;
-      syncPreferencesToAndroid(val);
+      // The first sync keeps the old behavior (only the five type toggles) so
+      // a fresh install cannot overwrite Android's native night/master values
+      // with local defaults before Settings has read them. The engine keys are
+      // only sent when one of them actually changed.
+      syncPreferencesToAndroid(val, engineChanged);
     }
   });
 }
 
 // Sync preferences to Android via Tauri bridge
-function syncPreferencesToAndroid(settings: typeof DEFAULT_SETTINGS) {
+function syncPreferencesToAndroid(
+  settings: typeof DEFAULT_SETTINGS,
+  includeEngineSettings: boolean,
+) {
   // Store in localStorage for Android to read
   localStorage.setItem(
     "friday_notification_prefs",
@@ -391,61 +475,85 @@ function syncPreferencesToAndroid(settings: typeof DEFAULT_SETTINGS) {
       notifyDeadlines: settings.notifyDeadlines ?? true,
       notifyCalendar: settings.notifyCalendar ?? true,
       notifyAutoDnd: settings.notifyAutoDnd ?? false,
+      notifyEnabled: settings.notifyEnabled !== false,
+      notifyIntervalMinutes: settings.notifyIntervalMinutes ?? 15,
+      notifyNightSleep: settings.notifyNightSleep === true,
+      notifyNightSleepStart: settings.notifyNightSleepStart ?? 22,
+      notifyNightSleepEnd: settings.notifyNightSleepEnd ?? 7,
     }),
   );
 
-  // Also sync via Tauri command
-  if (typeof window !== "undefined" && (window as any).__TAURI__) {
-    import("./api")
-      .then(async (api) => {
-        const params = {
-          notifyMessages: settings.notifyMessages ?? true,
-          notifyGrades: settings.notifyGrades ?? true,
-          notifyDeadlines: settings.notifyDeadlines ?? true,
-          notifyCalendar: settings.notifyCalendar ?? true,
-          notifyAutoDnd: settings.notifyAutoDnd ?? false,
-        };
+  // The native commands only exist on Android; desktop/web keep these settings
+  // in the shared engine (desktop) or skip polling (web).
+  if (!isAndroidTauriRuntime()) return;
 
-        const maxAttempts = 3;
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-          try {
-            await api.syncNotificationPreferences(
-              params.notifyMessages,
-              params.notifyGrades,
-              params.notifyDeadlines,
-              params.notifyCalendar,
-              params.notifyAutoDnd,
-            );
+  import("./api")
+    .then(async (api) => {
+      const params = {
+        notifyMessages: settings.notifyMessages ?? true,
+        notifyGrades: settings.notifyGrades ?? true,
+        notifyDeadlines: settings.notifyDeadlines ?? true,
+        notifyCalendar: settings.notifyCalendar ?? true,
+        notifyAutoDnd: settings.notifyAutoDnd ?? false,
+      };
 
-            // After successfully syncing preferences, trigger an immediate background sync
-            // so the Android background worker can re-evaluate DND scheduling.
+      const maxAttempts = 3;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          await api.syncNotificationPreferences(
+            params.notifyMessages,
+            params.notifyGrades,
+            params.notifyDeadlines,
+            params.notifyCalendar,
+            params.notifyAutoDnd,
+          );
+
+          if (includeEngineSettings) {
             try {
-              await api.triggerSync();
+              await api.setDisableAllNotifications(
+                settings.notifyEnabled === false,
+              );
+              await api.setNightSleepConfig(
+                settings.notifyNightSleep === true,
+                settings.notifyNightSleepStart ?? 22,
+                settings.notifyNightSleepEnd ?? 7,
+              );
+              await api.setSyncInterval(
+                Math.max(900, (settings.notifyIntervalMinutes ?? 15) * 60),
+              );
             } catch (e) {
-              console.warn("triggerSync failed", e);
+              console.warn("Could not mirror notification engine settings", e);
             }
-            return;
-          } catch (e) {
-            console.warn(
-              `syncNotificationPreferences attempt ${attempt} failed`,
-              e,
-            );
-            if (attempt < maxAttempts) {
-              // exponential-ish backoff
-              await new Promise((res) => setTimeout(res, attempt * 300));
-              continue;
-            }
-            console.error(
-              "Failed to sync notification preferences after retries",
-              e,
-            );
           }
+
+          // After successfully syncing preferences, trigger an immediate background sync
+          // so the Android background worker can re-evaluate DND scheduling.
+          try {
+            await api.triggerSync();
+          } catch (e) {
+            console.warn("triggerSync failed", e);
+          }
+          return;
+        } catch (e) {
+          console.warn(
+            `syncNotificationPreferences attempt ${attempt} failed`,
+            e,
+          );
+          if (attempt < maxAttempts) {
+            // exponential-ish backoff
+            await new Promise((res) => setTimeout(res, attempt * 300));
+            continue;
+          }
+          console.error(
+            "Failed to sync notification preferences after retries",
+            e,
+          );
         }
-      })
-      .catch((e) => {
-        console.error("Failed to import api for notification sync", e);
-      });
-  }
+      }
+    })
+    .catch((e) => {
+      console.error("Failed to import api for notification sync", e);
+    });
 }
 
 /**

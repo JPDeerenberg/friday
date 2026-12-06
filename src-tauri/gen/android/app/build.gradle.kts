@@ -29,6 +29,15 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
     }
+    androidResources {
+        // Friday is Dutch; keep English as the framework fallback. Without
+        // this every Material/AppCompat/WorkManager translation ships.
+        localeFilters += listOf("nl", "en")
+    }
+    // Native libraries stay uncompressed in the APK on purpose.
+    // `jniLibs.useLegacyPackaging = true` halves the download, but Android
+    // extracts the ~20 MB .so on install, so the installed size grows. The
+    // owner chose installed size; see fixes/app-size/baseline.md Phase 1.
     buildTypes {
         getByName("debug") {
             manifestPlaceholders["usesCleartextTraffic"] = "true"
@@ -44,6 +53,7 @@ android {
         }
         getByName("release") {
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 *fileTree(".") { include("**/*.pro") }
                     .plus(getDefaultProguardFile("proguard-android-optimize.txt"))

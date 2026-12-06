@@ -1,4 +1,5 @@
 import { writable } from "svelte/store";
+import { isDemoMode } from "./demo-mode.ts";
 
 // GitHub repo hosting the published releases (assets: .exe/.msi/.deb/.AppImage/.apk).
 // NOTE: the local git remote still points at the old `agenda-tauri` name —
@@ -87,7 +88,8 @@ export function parseRelease(
     current: normalizeVersion(current),
     latest,
     tag,
-    htmlUrl: json.html_url ?? `https://github.com/${UPDATE_REPO}/releases/latest`,
+    htmlUrl:
+      json.html_url ?? `https://github.com/${UPDATE_REPO}/releases/latest`,
     notes: typeof json.body === "string" ? json.body : "",
     publishedAt: typeof json.published_at === "string" ? json.published_at : "",
     updateAvailable: isNewerVersion(latest, current),
@@ -149,7 +151,22 @@ export interface CheckOptions {
  * Draft releases never appear here — the /latest endpoint only returns
  * published, non-draft, non-prerelease releases.
  */
-export async function checkForUpdates(options: CheckOptions = {}): Promise<UpdateCheckResult> {
+export async function checkForUpdates(
+  options: CheckOptions = {},
+): Promise<UpdateCheckResult> {
+  // Demo: never call GitHub. Present a quiet "up to date" state.
+  if (isDemoMode()) {
+    return {
+      current: "demo",
+      latest: "demo",
+      tag: "demo",
+      htmlUrl: "https://fridayapp.nl/",
+      notes: "",
+      publishedAt: "",
+      updateAvailable: false,
+      checkedAt: Date.now(),
+    };
+  }
   const cached = options.force ? null : readCache();
   if (cached && isCacheFresh(cached)) return cached;
 
@@ -161,13 +178,17 @@ export async function checkForUpdates(options: CheckOptions = {}): Promise<Updat
       headers: { Accept: "application/vnd.github+json" },
     });
   } catch {
-    throw new Error("Geen verbinding met GitHub. Controleer je internet en probeer opnieuw.");
+    throw new Error(
+      "Geen verbinding met GitHub. Controleer je internet en probeer opnieuw.",
+    );
   }
   if (res.status === 403 || res.status === 429) {
     throw new Error("GitHub-limiet bereikt. Probeer het later opnieuw.");
   }
   if (!res.ok) {
-    throw new Error(`GitHub gaf status ${res.status}. Probeer het later opnieuw.`);
+    throw new Error(
+      `GitHub gaf status ${res.status}. Probeer het later opnieuw.`,
+    );
   }
   const json = (await res.json()) as {
     tag_name?: string;
@@ -176,7 +197,9 @@ export async function checkForUpdates(options: CheckOptions = {}): Promise<Updat
     published_at?: string | null;
   };
   if (!json || typeof json.tag_name !== "string" || !json.tag_name) {
-    throw new Error("GitHub gaf een onverwacht antwoord. Probeer het later opnieuw.");
+    throw new Error(
+      "GitHub gaf een onverwacht antwoord. Probeer het later opnieuw.",
+    );
   }
   const result = parseRelease(json, current);
   writeCache(result);
@@ -203,7 +226,10 @@ export async function ensureAutoUpdateCheck(): Promise<void> {
         : { status: "up-to-date", result },
     );
   } catch (e) {
-    updateStatus.set({ status: "error", error: e instanceof Error ? e.message : String(e) });
+    updateStatus.set({
+      status: "error",
+      error: e instanceof Error ? e.message : String(e),
+    });
   }
 }
 
@@ -218,6 +244,9 @@ export async function refreshUpdateStatus(): Promise<void> {
         : { status: "up-to-date", result },
     );
   } catch (e) {
-    updateStatus.set({ status: "error", error: e instanceof Error ? e.message : String(e) });
+    updateStatus.set({
+      status: "error",
+      error: e instanceof Error ? e.message : String(e),
+    });
   }
 }

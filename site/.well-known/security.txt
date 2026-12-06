@@ -1,0 +1,9 @@
+Contact: mailto:security@fridayapp.nl
+Expires: 2027-12-05T00:00:00.000Z
+Preferred-Languages: nl, en
+Canonical: https://fridayapp.nl/.well-known/security.txt
+Policy: https://github.com/JPDeerenberg/friday/security/policy
+Policy: https://github.com/JPDeerenberg/friday/blob/main/SECURITY.md
+
+# Friday is an unofficial Magister client. Do not include real passwords,
+# tokens, grades, messages or other students' data in a report.

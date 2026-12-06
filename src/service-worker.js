@@ -6,7 +6,14 @@
 // Friday PWA service worker (SvelteKit built-in — auto-registered).
 //
 // Caching contract:
-// - App shell (`immutable` + `assets`): precached on install, served cache-first.
+// - App shell + every page route chunk (`immutable` + `assets`): precached on
+//   install, served cache-first. Route chunks are needed for offline use of
+//   all pages; they are small compared to the libraries below.
+// - Heavy, rarely used libraries (AI PDF/DOCX text extraction): never
+//   precached. `vendor-pdf-*` (pdfjs-dist), `vendor-docx-*` (mammoth/jszip)
+//   and the pdf.js worker (`pdf.worker.min.*`, ~1.2 MB) are named in
+//   `vite.config.js` so they can be filtered out here. They fall through to
+//   the network-first path below and are cached only after first use.
 // - Navigations: network-first, cache fallback (fresh HTML when online).
 // - `/api/*` (web-api + Magister data): NEVER cached here. API freshness is
 //   owned by IndexedDB (`cache.ts` TTL + stale-while-revalidate); a second,
@@ -29,11 +36,20 @@ const ASSETS = new Set([
   ...immutable.map((asset) => resolvePath(asset.path)),
   ...assets.map((asset) => resolvePath(asset.path)),
 ]);
+// Keep the first visit small: these are only needed when the AI reads a PDF
+// or DOCX attachment. Everything else (shell, CSS, fonts, route chunks) stays
+// in the install-time precache so every page still works offline.
+const HEAVY_LAZY = /(?:^|\/)vendor-(?:pdf|docx)|(?:^|\/)pdf\.worker\.min\./;
+/** @type {string[]} */
+const PRECACHE = [...ASSETS].filter((path) => !HEAVY_LAZY.test(path));
+// App scope root (base-aware: '/' locally, '/friday/' on Pages). Shared by the
+// fetch fallback and the notification-click deep link below.
+const scopeRoot = new URL(self.registration.scope).pathname;
 
 self.addEventListener("install", (event) => {
   async function addFilesToCache() {
     const cache = await caches.open(CACHE);
-    await cache.addAll([...ASSETS]);
+    await cache.addAll(PRECACHE);
   }
   event.waitUntil(addFilesToCache());
 });
@@ -46,6 +62,46 @@ self.addEventListener("activate", (event) => {
     await self.clients.claim();
   }
   event.waitUntil(deleteOldCaches());
+});
+
+// Web notifications are foreground-only (the app polls Magister while open),
+// but the OS notification can outlive the tab. This fallback opens/focuses the
+// app on the right page. There is no push: no VAPID, no server-held tokens.
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const data = event.notification.data || {};
+  const page = typeof data.page === "string" ? data.page : "";
+  const target = `${scopeRoot}${page ? `?page=${encodeURIComponent(page)}` : ""}`;
+  event.waitUntil(
+    (async () => {
+      const clients = await self.clients.matchAll({
+        type: "window",
+        includeUncontrolled: true,
+      });
+      for (const client of clients) {
+        if ("focus" in client) {
+          try {
+            await client.focus();
+          } catch {
+            // Focus can fail for an about-to-close tab; postMessage may still work.
+          }
+        }
+        try {
+          client.postMessage({
+            type: "friday-notification-click",
+            page,
+            notificationType:
+              typeof data.type === "string" ? data.type : "calendar",
+            id: typeof data.id === "string" ? data.id : undefined,
+          });
+        } catch {
+          // The page may have navigated away between matchAll and postMessage.
+        }
+        return;
+      }
+      await self.clients.openWindow(target);
+    })(),
+  );
 });
 
 self.addEventListener("fetch", (event) => {
@@ -71,7 +127,6 @@ self.addEventListener("fetch", (event) => {
   // APKs) — never cache those either.
   if (segments.includes("fdroid")) return;
   // App scope root (base-aware: '/' locally, '/friday/' on Pages).
-  const scopeRoot = new URL(self.registration.scope).pathname;
 
   async function respond() {
     const cache = await caches.open(CACHE);

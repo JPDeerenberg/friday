@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import org.json.JSONObject
 
 class BatteryReceiver : BroadcastReceiver() {
     companion object {
@@ -20,15 +21,19 @@ class BatteryReceiver : BroadcastReceiver() {
         }
     }
 
+    private fun setPaused(context: Context, paused: Boolean) {
+        // notification_prefs.json is the source the :sync process reads (E1e).
+        SyncPrefs.merge(context, JSONObject().put("syncPausedStorage", paused))
+        SyncPrefs.mirror(context, "sync_paused_storage", paused)
+    }
+
     private fun handleStorageLow(context: Context) {
         Log.w(TAG, "Storage low - pausing sync")
-        val prefs = context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putBoolean("sync_paused_storage", true).apply()
+        setPaused(context, true)
     }
 
     private fun handleStorageOk(context: Context) {
         Log.d(TAG, "Storage ok - resuming sync")
-        val prefs = context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putBoolean("sync_paused_storage", false).apply()
+        setPaused(context, false)
     }
 }

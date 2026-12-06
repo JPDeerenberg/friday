@@ -10,10 +10,12 @@
       for self-hosted deploys). Deliberately moderate: SvelteKit's boot
       needs inline scripts, and connect-src stays broad because self-hosters
       point the app at their own backend URL. Still blocks objects/frames
-      and restricts where images, media and workers may load from. -->
+      and restricts where images, media and workers may load from. Remote
+      images are excluded on purpose: sanitize.ts turns them into links so a
+      message or AI reply cannot leak data via a tracking pixel. -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' https: wss:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' https: wss:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; frame-src 'none'; form-action 'self'"
     />
     <!-- iOS home-screen app -->
     <link rel="apple-touch-icon" href="%sveltekit.assets%/apple-touch-icon.png" />
@@ -21,8 +23,44 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Friday" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-    <title>Magister Agenda</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Friday: open-source Magister-app voor rooster, cijfers en meer</title>
+    <meta
+      name="description"
+      content="Friday is een gratis, open-source Magister-app met je rooster, cijfers als kaarten, berichten, huiswerk, Wrapped, XP en vrienden. Voor Android, Windows, Linux en web."
+    />
+    <link rel="canonical" href="https://fridayapp.nl/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://fridayapp.nl/" />
+    <meta property="og:title" content="Friday: open-source Magister-app" />
+    <meta
+      property="og:description"
+      content="Rooster, cijfers als kaarten, berichten, huiswerk, Wrapped, XP en vrienden. Gratis en open source, voor Android, Windows, Linux en web."
+    />
+    <meta property="og:locale" content="nl_NL" />
+    <meta property="og:image" content="https://fridayapp.nl/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Friday: open-source Magister-app" />
+    <meta
+      name="twitter:description"
+      content="Rooster, cijfers als kaarten, berichten, huiswerk, Wrapped, XP en vrienden. Gratis en open source."
+    />
+    <meta name="twitter:image" content="https://fridayapp.nl/og.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Friday",
+        "applicationCategory": "EducationalApplication",
+        "operatingSystem": "Android, Windows, Linux, Web",
+        "url": "https://fridayapp.nl/",
+        "description": "Gratis, open-source Magister-app met rooster, cijfers als kaarten, berichten, huiswerk, Wrapped, XP en vrienden.",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" },
+        "license": "https://opensource.org/licenses/MIT"
+      }
+    </script>
     <!-- Apply the saved background mode before first paint (no dark flash in light mode). -->
     <script>
       (function () {

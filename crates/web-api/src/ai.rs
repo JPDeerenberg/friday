@@ -31,6 +31,11 @@ pub struct ToolCallIn {
     pub name: String,
     #[serde(alias = "args")]
     pub arguments: serde_json::Value,
+    /// Gemini 3 "thought signature" returned next to a `functionCall` part.
+    /// Echoed verbatim on the assistant replay (Gemini rejects a follow-up
+    /// without it); absent for every other provider.
+    #[serde(default)]
+    pub thought_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -66,6 +71,14 @@ pub struct ChatRequest {
     /// `false` forces sequential tool calls; omitted keeps provider default.
     #[serde(default)]
     pub parallel_tool_calls: Option<bool>,
+    /// Per-chat id the browser sends as `chatId`. Only OpenCode's proxy needs
+    /// it (`x-opencode-session`); never logged, never stored.
+    #[serde(default, alias = "chatId")]
+    pub session_id: Option<String>,
+    /// Profile context target (`inputTargetTokens`, 0 = unset). The Groq wire
+    /// trim uses it exactly like the native `openai.rs` path.
+    #[serde(default)]
+    pub input_target_tokens: Option<u32>,
 }
 
 impl ChatRequest {
@@ -84,6 +97,10 @@ pub struct ToolCallOut {
     pub id: String,
     pub name: String,
     pub arguments: serde_json::Value,
+    /// Gemini's `thoughtSignature`, forwarded verbatim so the browser loop can
+    /// echo it in the next assistant turn. Omitted for other providers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,6 +119,10 @@ pub struct ValidateRequest {
     #[serde(default)]
     pub model: String,
     pub api_key: String,
+    /// Same per-chat id as [`ChatRequest::session_id`]; model listing on
+    /// OpenCode needs the session header too.
+    #[serde(default, alias = "chatId")]
+    pub session_id: Option<String>,
 }
 
 fn default_base_url(provider: &str) -> &'static str {
@@ -115,9 +136,11 @@ fn default_base_url(provider: &str) -> &'static str {
     }
 }
 
-/// Custom endpoints exist for local/compatible providers (Ollama, Groq,
-/// OpenRouter) — but an API key over plaintext HTTP is only acceptable on
-/// loopback. Anything else must be https.
+/// Validate a user-supplied AI endpoint. On the server only `https` and an
+/// exact hostname from [`crate::net_guard`]'s allowlist are accepted: the
+/// server's localhost is never the user's Ollama, and an unrestricted proxy
+/// would be an SSRF relay. The native app stays permissive; this gate is
+/// server-only.
 pub fn check_base_url(provider: &str, base_url: &str) -> Result<String, String> {
     // Anthropic/Gemini endpoints are hardcoded upstream (like desktop) —
     // a custom base is accepted syntactically but never used.
@@ -130,80 +153,473 @@ pub fn check_base_url(provider: &str, base_url: &str) -> Result<String, String> 
         base_url.trim().trim_end_matches('/').to_string()
     };
     let parsed = url::Url::parse(&base).map_err(|_| "Ongeldige provider-URL.".to_string())?;
-    let is_loopback = matches!(
-        parsed.host_str().unwrap_or_default(),
-        "localhost" | "127.0.0.1" | "::1"
-    );
-    match parsed.scheme() {
-        "https" => Ok(base),
-        "http" if is_loopback => Ok(base),
-        "http" => Err("Alleen https of lokale (localhost) provider-URL's.".to_string()),
-        _ => Err("Ongeldige provider-URL.".to_string()),
+    if parsed.scheme() != "https" {
+        return Err("Alleen https-provider-URL's zijn toegestaan.".to_string());
     }
+    let host = parsed.host_str().unwrap_or_default();
+    // IP literals bypass reqwest's DNS resolver entirely, so they could skip
+    // the private-IP check. Require a hostname; the allowlist decides which.
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return Err("Gebruik een provider-URL met een hostnaam (geen IP-adres).".to_string());
+    }
+    if !crate::net_guard::allowlist().contains(host) {
+        return Err("Deze AI-provider is niet toegestaan op deze server. Gebruik een bekende \
+                    provider of laat de beheerder AI_EXTRA_HOSTS instellen."
+            .to_string());
+    }
+    Ok(base)
 }
 
 fn is_openai_family(provider: &str) -> bool {
     matches!(provider, "openai" | "openai_compatible" | "deepseek" | "mistral")
 }
 
-fn extract_error_message(raw: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(raw)
-        .ok()
-        .and_then(|b| {
-            b.get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-                .map(|s| s.to_string())
-        })
-        .unwrap_or_else(|| {
-            let t: String = raw.chars().take(500).collect();
-            format!("Onverwacht foutformaat: {t}")
-        })
+/// Lowercased host of a base URL, without a trailing dot.
+fn host_of(base_url: &str) -> Option<String> {
+    url::Url::parse(base_url).ok().and_then(|u| {
+        u.host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    })
 }
 
+fn is_groq(base_url: &str) -> bool {
+    host_of(base_url).as_deref() == Some("api.groq.com")
+}
+
+/// OpenCode's Zen proxy (`opencode.ai` or a subdomain of it).
+fn is_opencode(base_url: &str) -> bool {
+    host_of(base_url)
+        .map(|h| h == "opencode.ai" || h.ends_with(".opencode.ai"))
+        .unwrap_or(false)
+}
+
+/// Header-safe value: printable ASCII only (no CR/LF/control bytes, so a
+/// hostile `chatId` can never inject a header), at most 128 chars. Empty or
+/// whitespace-only values mean "no session supplied".
+fn sanitize_header_value(raw: &str) -> Option<String> {
+    let value: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(128)
+        .collect();
+    let value = value.trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Stable `ses_<32hex>` id from a seed. The native app uses SHA-256; the
+/// server-side proxy has no hash dependency, so it uses two FNV-1a passes
+/// (same shape and determinism: a retry of the same turn reuses the session).
+fn hash_session_seed(seed: &str) -> String {
+    fn fnv1a(seed: &str, offset: u64) -> u64 {
+        let mut hash = offset;
+        for byte in seed.as_bytes() {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+    format!(
+        "ses_{:016x}{:016x}",
+        fnv1a(seed, 0xcbf2_9ce4_8422_2325),
+        fnv1a(seed, 0x8422_2325_cbf2_9ce4)
+    )
+}
+
+/// `x-opencode-session` for an OpenCode call. The browser's `chatId` wins;
+/// otherwise a deterministic fallback (base URL + first user question) keeps
+/// listing/older clients working, exactly like the native provider.
+fn opencode_session_header(
+    session_id: Option<&str>,
+    base_url: &str,
+    messages: &[AiMessageIn],
+) -> Option<(&'static str, String)> {
+    if !is_opencode(base_url) {
+        return None;
+    }
+    if let Some(id) = session_id.and_then(sanitize_header_value) {
+        return Some(("x-opencode-session", id));
+    }
+    let first_user = messages
+        .iter()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    let seed = format!("{}\n{}", base_url.trim_end_matches('/'), first_user);
+    Some(("x-opencode-session", hash_session_seed(&seed)))
+}
+
+// ─── Provider error taxonomy ────────────────────────────────────────────────
+// Mirrors `classifyAiError` in `src/lib/ai-errors.ts` and
+// `commands/ai.rs::classify_error_kind`; the shared `error-cases.json`
+// fixtures run against all three. The browser only ever sees a Dutch message
+// plus the machine `(type=…, code=…)` suffix — never the raw provider body.
+
+/// Longest automatic wait; longer/day limits stop with a clear message.
+pub const MAX_RATE_LIMIT_WAIT_MS: u64 = 90_000;
+pub const RATE_LIMIT_DAILY_MESSAGE: &str =
+    "Je dagelijkse limiet bij deze provider is bereikt. Probeer het later opnieuw of kies een ander model in de AI-instellingen.";
+pub const RATE_LIMIT_WINDOW_MESSAGE: &str =
+    "De tokenlimiet voor dit moment is bereikt. Wacht ongeveer een minuut en probeer het opnieuw, of kies een zuiniger model in de AI-instellingen.";
+pub const TOKEN_LIMIT_MESSAGE: &str =
+    "Dit verzoek is te groot voor dit model. Ik kort het gesprek in; start anders een nieuwe chat of kies een zuiniger model in Instellingen > AI.";
+pub const MISSING_SESSION_MESSAGE: &str =
+    "De provider mist een sessie-ID. Start een nieuwe chat of kies een andere provider in Instellingen > AI.";
+pub const PROVIDER_REJECTED_MESSAGE: &str =
+    "De provider wees het verzoek af. Controleer je model en instellingen, of kies een ander model in Instellingen > AI.";
+
+/// Provider error bodies are normally `{"error": {...}}`. Google occasionally
+/// wraps the same object in a root array (`[{"error": {...}}]`), and some
+/// providers (Mistral) put `message`/`type` at the root; unwrap all three.
+fn error_object(parsed: &serde_json::Value) -> Option<&serde_json::Value> {
+    match parsed {
+        serde_json::Value::Array(items) => items.iter().find_map(error_object),
+        serde_json::Value::Object(_) => {
+            if let Some(err) = parsed.get("error") {
+                return Some(err);
+            }
+            parsed
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(|_| parsed)
+        }
+        _ => None,
+    }
+}
+
+/// Machine-readable `(type, code)`. Google uses `status`
+/// (`RESOURCE_EXHAUSTED`) instead of `type`; Mistral/OpenAI use `type`. This
+/// suffix is what the client taxonomy reads, so no raw text is forwarded.
 fn extract_error_type(raw: &str) -> Option<(String, String)> {
-    let err = serde_json::from_str::<serde_json::Value>(raw).ok()?.get("error")?.clone();
-    let t = err.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let err = error_object(&parsed)?;
+    let t = err
+        .get("type")
+        .and_then(|v| v.as_str())
+        .or_else(|| err.get("status").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
     if t.is_empty() {
         return None;
     }
     let code = err
         .get("code")
-        .map(|v| {
-            if let Some(s) = v.as_str() {
-                s.to_string()
-            } else {
-                v.to_string()
-            }
+        .map(|v| match v.as_str() {
+            Some(s) => s.to_string(),
+            None => v.to_string(),
         })
         .unwrap_or_default();
     Some((t, code))
 }
 
-fn provider_error(provider: &str, status: u16, raw: &str) -> String {
-    let label = match provider {
+/// Rate-limit metadata from a provider 429 body. Mirrors `parseRateLimit` in
+/// `src/lib/ai-errors.ts` without a regex dependency: the server only needs
+/// the kind + wait to choose between "wait and retry" and a stop message.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RateLimitInfo {
+    /// "tpm" | "tpd" | "rpm" | "rpd" | "unknown"
+    pub kind: &'static str,
+    pub limit: Option<u64>,
+    pub used: Option<u64>,
+    pub requested: Option<u64>,
+    pub wait_ms: Option<u64>,
+}
+
+/// First number following `key` (`limit`, `used`, `requested`), allowing a
+/// colon and whitespace in between. Prose hits ("rate limit reached") that
+/// are not followed by digits are skipped.
+fn number_after(text_lower: &str, key: &str) -> Option<u64> {
+    let bytes = text_lower.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = text_lower[from..].find(key) {
+        let mut i = from + pos + key.len();
+        while i < bytes.len() && (bytes[i] == b':' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > start {
+            return text_lower[start..i].parse().ok();
+        }
+        from += pos + key.len();
+    }
+    None
+}
+
+/// `try again in 34.98s / 1m3.5s / 850ms / 6h12m` → milliseconds. Mirrors
+/// `parseWaitMs` in `src/lib/ai-errors.ts`.
+fn parse_wait_ms(text: &str) -> Option<u64> {
+    let lower = text.to_lowercase();
+    let marker = "try again in";
+    let start = lower.find(marker)? + marker.len();
+    let rest = &lower[start..];
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut total = 0f64;
+    let mut found = false;
+    while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+        i += 1;
+    }
+    loop {
+        let num_start = i;
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+                i += 1;
+            }
+        }
+        if i == num_start {
+            break;
+        }
+        let Ok(n) = rest[num_start..i].parse::<f64>() else {
+            break;
+        };
+        let unit_start = i;
+        while bytes.get(i).is_some_and(|b| b.is_ascii_alphabetic()) {
+            i += 1;
+        }
+        let multiplier = match &rest[unit_start..i] {
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            _ => break,
+        };
+        found = true;
+        total += n * multiplier;
+        while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            break;
+        }
+    }
+    found.then_some(total.round() as u64)
+}
+
+pub fn parse_rate_limit(text: &str) -> Option<RateLimitInfo> {
+    let lower = text.to_lowercase();
+    if !(lower.contains("rate limit")
+        || lower.contains("tokens per minute")
+        || lower.contains("tokens per day")
+        || lower.contains("requests per minute")
+        || lower.contains("requests per day")
+        || lower.contains("resource_exhausted")
+        || lower.contains("429"))
+    {
+        return None;
+    }
+    let kind = if lower.contains("tokens per minute") || lower.contains("(tpm)") {
+        "tpm"
+    } else if lower.contains("tokens per day") || lower.contains("(tpd)") {
+        "tpd"
+    } else if lower.contains("requests per minute") || lower.contains("(rpm)") {
+        "rpm"
+    } else if lower.contains("requests per day") || lower.contains("(rpd)") {
+        "rpd"
+    } else {
+        "unknown"
+    };
+    Some(RateLimitInfo {
+        kind,
+        limit: number_after(&lower, "limit"),
+        used: number_after(&lower, "used"),
+        requested: number_after(&lower, "requested"),
+        wait_ms: parse_wait_ms(text),
+    })
+}
+
+/// Stop message for a limit that must not be retried: TPD/RPD are daily
+/// limits, and TPM/RPM waits above the automatic ceiling block too long.
+/// `None` means "wait and retry normally". Mirrors `rateLimitMessage` in TS.
+pub fn rate_limit_message(info: &RateLimitInfo) -> Option<&'static str> {
+    let too_long = info.wait_ms.unwrap_or(0) > MAX_RATE_LIMIT_WAIT_MS;
+    match info.kind {
+        "tpd" | "rpd" => Some(RATE_LIMIT_DAILY_MESSAGE),
+        "tpm" | "rpm" if too_long => Some(RATE_LIMIT_WINDOW_MESSAGE),
+        "unknown" if too_long => Some(RATE_LIMIT_DAILY_MESSAGE),
+        _ => None,
+    }
+}
+
+/// Standalone number (`429`, never the `429` inside `14290`).
+fn contains_status(hay: &str, code: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = hay[start..].find(code) {
+        let i = start + pos;
+        let before_ok = i == 0 || !hay.as_bytes()[i - 1].is_ascii_digit();
+        let after_ok = hay
+            .as_bytes()
+            .get(i + code.len())
+            .map(|b| !b.is_ascii_digit())
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = i + 1;
+    }
+    false
+}
+
+/// Phrases that mean "request too big for the model". Groq's gpt-oss models
+/// answer 413 / "Request too large"; other providers use context/token wording
+/// on a 400. Such a failure gets exactly one history trim in the browser loop —
+/// never a blind retry.
+fn has_context_overflow_text(m: &str) -> bool {
+    [
+        "maximum context",
+        "context length",
+        "context_length",
+        "context window",
+        "token limit",
+        "max tokens",
+        "too many tokens",
+        "too long",
+        "request too large",
+        "payload too large",
+        "request entity too large",
+    ]
+    .iter()
+    .any(|phrase| m.contains(phrase))
+}
+
+/// The status the browser sees: a context/token overflow becomes a 413 so
+/// `classifyAiError` maps it to `token_limit` (one trim) regardless of the
+/// upstream code. Only 400/422 are remapped — a 429 stays a rate limit even
+/// if its prose mentions tokens.
+fn client_status(status: u16, raw: &str) -> u16 {
+    let too_big = status == 413
+        || (matches!(status, 400 | 422) && has_context_overflow_text(&raw.to_lowercase()));
+    if too_big {
+        413
+    } else {
+        status
+    }
+}
+
+/// Pure provider-error classifier. Mirrors `classify_error_kind` in
+/// `commands/ai.rs` (and TS `classifyAiError`); the shared
+/// `shared/ai-spec/error-cases.json` fixtures run against it.
+pub fn classify_error_kind(msg: &str) -> &'static str {
+    let m = msg.to_lowercase();
+    if m.contains("abort") {
+        "aborted"
+    } else if m.contains("niet geconfigureerd") {
+        "not_configured"
+    } else if m.contains("missingsessionid")
+        || m.contains("missing x-opencode-session")
+        || m.contains("missing session")
+    {
+        "missing_session"
+    } else if contains_status(&m, "401")
+        || contains_status(&m, "403")
+        || m.contains("invalid_api_key")
+        || m.contains("unauthorized")
+    {
+        "invalid_key"
+    } else if contains_status(&m, "404")
+        || m.contains("model_not_found")
+        || m.contains("model not found")
+    {
+        "model_not_found"
+    } else if contains_status(&m, "429")
+        || m.contains("te veel verzoeken")
+        || m.contains("rate limit")
+        || m.contains("too many requests")
+        || m.contains("resource_exhausted")
+        || m.contains("dagelijkse limiet")
+        || m.contains("tokenlimiet")
+    {
+        "rate_limited"
+    } else if contains_status(&m, "413")
+        || m.contains("request too large")
+        || m.contains("payload too large")
+        || m.contains("request entity too large")
+    {
+        "token_limit"
+    } else if has_context_overflow_text(&m) {
+        "context_too_long"
+    } else if m.contains("invalid_request_assistant_message")
+        || m.contains("either content or tool_calls")
+    {
+        "invalid_assistant_message"
+    } else if contains_status(&m, "400")
+        || m.contains("invalid_request")
+        || m.contains("thought_signature")
+        || m.contains("function calling is not enabled")
+    {
+        "provider_rejected"
+    } else if contains_status(&m, "408")
+        || contains_status(&m, "502")
+        || contains_status(&m, "503")
+        || contains_status(&m, "504")
+    {
+        "server_busy"
+    } else if m.contains("connection")
+        || m.contains("network")
+        || m.contains("dns")
+        || m.contains("timed out")
+        || m.contains("timeout")
+        || m.contains("geen verbinding")
+        || m.contains("failed to fetch")
+        || m.contains("econn")
+        || m.contains("enotfound")
+    {
+        "offline"
+    } else {
+        "unknown"
+    }
+}
+
+fn provider_label(provider: &str) -> &'static str {
+    match provider {
         "anthropic" => "Anthropic",
         "gemini" => "Gemini",
         _ => "AI",
+    }
+}
+
+/// User-safe Dutch message for an upstream AI failure + the status the browser
+/// should see. The raw provider body stays on the server (it can echo user
+/// content); only the machine `(type=…, code=…)` suffix travels along, because
+/// the client taxonomy reads that.
+fn provider_error(provider: &str, status: u16, raw: &str) -> (u16, String) {
+    let label = provider_label(provider);
+    let status = client_status(status, raw);
+    let suffix = match extract_error_type(raw) {
+        Some((t, c)) if !c.is_empty() => format!(" (type={t}, code={c})"),
+        Some((t, _)) => format!(" (type={t})"),
+        None => String::new(),
     };
-    if status == 401 || status == 403 {
-        return format!("{label}: ongeldige API-sleutel (HTTP {status}).");
-    }
-    if status == 429 {
-        return format!("{label}: te veel verzoeken, wacht even (HTTP 429).");
-    }
-    let base = format!(
-        "{label}-fout (HTTP {status}): {}",
-        extract_error_message(raw)
-    );
-    // Keep the provider's machine-readable type/code (e.g. Mistral's
-    // `invalid_request_assistant_message`/3240) so the client can classify
-    // the failure and log it in diagnostics. No content, no keys.
-    match extract_error_type(raw) {
-        Some((t, c)) if !c.is_empty() => format!("{base} (type={t}, code={c})"),
-        Some((t, _)) => format!("{base} (type={t})"),
-        None => base,
-    }
+    let kind = classify_error_kind(&format!("HTTP {status} {raw}"));
+    let message = match kind {
+        "invalid_key" => format!("{label}: ongeldige API-sleutel (HTTP {status})."),
+        "missing_session" => {
+            // The lowercase marker is what `classifyAiError` matches; the
+            // Dutch sentence is what the user sees.
+            format!("{MISSING_SESSION_MESSAGE} (missing session id)")
+        }
+        "model_not_found" => "Model niet gevonden bij deze provider.".to_string(),
+        "rate_limited" => match parse_rate_limit(raw).as_ref().and_then(rate_limit_message) {
+            Some(stop) => stop.to_string(),
+            None => format!("{label}: te veel verzoeken, wacht even (HTTP {status})."),
+        },
+        "token_limit" | "context_too_long" => TOKEN_LIMIT_MESSAGE.to_string(),
+        "invalid_assistant_message" => {
+            "De provider wees het verzoek af (leeg assistant-bericht) — ik ruim het \
+             gesprek op en probeer het opnieuw."
+                .to_string()
+        }
+        "provider_rejected" => PROVIDER_REJECTED_MESSAGE.to_string(),
+        "server_busy" => format!("{label}: de server is even druk (HTTP {status})."),
+        _ => format!("{label}: verzoek mislukt (HTTP {status})."),
+    };
+    (status, format!("{message}{suffix}"))
 }
 
 /// Shape of one message for 4xx diagnostics, e.g. `assistant(c0,t1)`.
@@ -328,6 +744,229 @@ fn openai_messages(messages: &[AiMessageIn]) -> Vec<serde_json::Value> {
     out
 }
 
+/// Groq's gpt-oss models live in an 8,000 token per minute budget. The output
+/// cap keeps room for the prompt; the wire trim fits prompt + tools into what
+/// is left. Mirrors `src-tauri/src/ai/providers/openai.rs` exactly.
+pub const GROQ_INPUT_TOKEN_CAP: u64 = 8_000;
+pub const GROQ_MAX_OUTPUT_TOKENS: u32 = 2_048;
+
+/// Approximate tokens for a string: ~3.5 characters per token. Mirrors
+/// `estimate_tokens_chars` in the native providers and `estimateTokens` in TS.
+fn estimate_tokens_chars(s: &str) -> u64 {
+    ((s.chars().count() as f64) / 3.5).ceil() as u64
+}
+
+/// Tokens Groq counts against its per-minute cap: messages (prompt + history)
+/// and tool definitions.
+fn wire_input_tokens(body: &serde_json::Value) -> u64 {
+    let messages = body
+        .get("messages")
+        .map(|v| serde_json::to_string(v).unwrap_or_default())
+        .unwrap_or_default();
+    let tools = body
+        .get("tools")
+        .map(|v| serde_json::to_string(v).unwrap_or_default())
+        .unwrap_or_default();
+    estimate_tokens_chars(&messages) + estimate_tokens_chars(&tools)
+}
+
+/// Groq input budget: the browser's profile target (`inputTargetTokens`,
+/// default/capped at 8,000 — gpt-oss rejects larger input outright) minus the
+/// output cap. Never negative.
+fn groq_input_budget(input_target_tokens: Option<u32>, max_tokens: u32) -> u64 {
+    let target = input_target_tokens
+        .filter(|t| *t > 0)
+        .unwrap_or(GROQ_INPUT_TOKEN_CAP as u32)
+        .min(GROQ_INPUT_TOKEN_CAP as u32) as u64;
+    target.saturating_sub(max_tokens as u64)
+}
+
+/// Mirror of the `ai-loop.ts` orphan-tool guard after a wire-boundary trim:
+/// an assistant message may only keep the tool ids it declares, and every
+/// tool result must have a preceding call. Blank assistant messages without
+/// calls are dropped too (strict providers reject them).
+fn sanitize_wire_messages(messages: &mut Vec<serde_json::Value>) {
+    let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(messages.len());
+    for msg in messages.drain(..) {
+        match msg.get("role").and_then(|v| v.as_str()).unwrap_or("") {
+            "assistant" => {
+                let mut declared = 0usize;
+                if let Some(calls) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for call in calls {
+                        if let Some(id) = call.get("id").and_then(|v| v.as_str()) {
+                            if !id.is_empty() {
+                                known.insert(id.to_string());
+                                declared += 1;
+                            }
+                        }
+                    }
+                }
+                let has_content = msg
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(|c| !c.trim().is_empty())
+                    .unwrap_or(false);
+                if has_content || declared > 0 {
+                    out.push(msg);
+                }
+            }
+            "tool" => {
+                let id = msg.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
+                if !id.is_empty() && known.contains(id) {
+                    out.push(msg);
+                }
+            }
+            _ => out.push(msg),
+        }
+    }
+    *messages = out;
+}
+
+/// Trim a Groq request at the wire boundary: oldest history first (with the
+/// orphan guard), then tool definitions, then the system prompt. One pass, no
+/// retry loop; the cap is `input_target_tokens - max_tokens`.
+///
+/// Ported from `src-tauri/src/ai/providers/openai.rs::fit_wire_budget`. One
+/// deliberate hardening over the native copy: history pruning stops at the
+/// newest user message, so the current question can never be dropped (the
+/// native cut keeps the newest *message*, which is a tool result mid-round).
+fn fit_wire_budget(body: &mut serde_json::Value, budget_tokens: u64) {
+    if wire_input_tokens(body) <= budget_tokens {
+        return;
+    }
+    // 1. Drop the oldest non-system history message until it fits.
+    loop {
+        if wire_input_tokens(body) <= budget_tokens {
+            break;
+        }
+        let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) else {
+            break;
+        };
+        let non_system = messages
+            .iter()
+            .filter(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
+            .count();
+        if non_system <= 1 {
+            break;
+        }
+        // Never drop the current question: shrink tools/system instead.
+        let Some(keep_from) = messages
+            .iter()
+            .rposition(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+        else {
+            break;
+        };
+        let Some(index) = messages
+            .iter()
+            .position(|m| m.get("role").and_then(|v| v.as_str()) != Some("system"))
+        else {
+            break;
+        };
+        if index >= keep_from {
+            break;
+        }
+        messages.remove(index);
+        sanitize_wire_messages(messages);
+    }
+    // 2. Drop the least-important (last) tool definitions.
+    loop {
+        if wire_input_tokens(body) <= budget_tokens {
+            break;
+        }
+        let Some(tools) = body.get_mut("tools").and_then(|v| v.as_array_mut()) else {
+            break;
+        };
+        if tools.pop().is_none() {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("tools");
+                obj.remove("tool_choice");
+                obj.remove("parallel_tool_calls");
+            }
+            break;
+        }
+    }
+    // 3. Last resort: shorten the system prompt itself.
+    while wire_input_tokens(body) > budget_tokens {
+        let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) else {
+            break;
+        };
+        let Some(system) = messages
+            .iter_mut()
+            .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("system"))
+            .max_by_key(|m| {
+                m.get("content")
+                    .and_then(|v| v.as_str())
+                    .map(|c| c.chars().count())
+                    .unwrap_or(0)
+            })
+        else {
+            break;
+        };
+        let content = system
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let chars = content.chars().count();
+        if chars <= 1 {
+            break;
+        }
+        let keep = chars * 4 / 5;
+        let cut: String = content.chars().take(keep).collect();
+        system["content"] = serde_json::Value::String(format!("{cut}… (ingekort)"));
+    }
+}
+
+/// `/chat/completions` body shared by chat and streaming. Groq gets the output
+/// cap + one preflight trim: a 413 after this is surfaced as a token limit
+/// (the browser trims its history once) instead of being retried here.
+fn openai_body(req: &ChatRequest, base: &str, stream: bool) -> serde_json::Value {
+    let groq = is_groq(base);
+    let max_tokens = if groq {
+        req.max_tokens().min(GROQ_MAX_OUTPUT_TOKENS)
+    } else {
+        req.max_tokens()
+    };
+    let mut body = serde_json::json!({
+        "model": req.model,
+        "messages": openai_messages(&req.messages),
+        "max_tokens": max_tokens,
+        "temperature": req.temperature(),
+    });
+    if !req.tools.is_empty() {
+        let tools: Vec<serde_json::Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters
+                    }
+                })
+            })
+            .collect();
+        body["tools"] = serde_json::Value::Array(tools);
+        body["tool_choice"] = serde_json::Value::String("auto".to_string());
+        if let Some(parallel) = req.parallel_tool_calls {
+            body["parallel_tool_calls"] = serde_json::Value::Bool(parallel);
+        }
+    }
+    if stream {
+        body["stream"] = serde_json::Value::Bool(true);
+    }
+    if groq {
+        fit_wire_budget(
+            &mut body,
+            groq_input_budget(req.input_target_tokens, max_tokens),
+        );
+    }
+    body
+}
+
 fn parse_openai_response(body: &serde_json::Value) -> Result<(String, Vec<ToolCallOut>), String> {
     let choice = body
         .get("choices")
@@ -355,6 +994,7 @@ fn parse_openai_response(body: &serde_json::Value) -> Result<(String, Vec<ToolCa
                 // bad arguments instead of executing a null call.
                 arguments: serde_json::from_str(args_str)
                     .unwrap_or_else(|_| serde_json::Value::String(args_str.to_string())),
+                thought_signature: None,
             });
         }
     }
@@ -423,6 +1063,7 @@ fn parse_anthropic_response(body: &serde_json::Value) -> Result<(String, Vec<Too
                     id: block.get("id").and_then(|v| v.as_str()).unwrap_or("toolu_unknown").to_string(),
                     name: block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     arguments: block.get("input").cloned().unwrap_or(serde_json::Value::Null),
+                    thought_signature: None,
                 }),
                 _ => {}
             }
@@ -432,6 +1073,47 @@ fn parse_anthropic_response(body: &serde_json::Value) -> Result<(String, Vec<Too
 }
 
 // ─── Gemini ────────────────────────────────────────────────────────────────
+
+const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com";
+
+/// Gemini 3 tool calls ("thought signatures") are only supported on v1beta;
+/// v1 rejects function calling ("Function calling is not enabled for api
+/// version v1"). Always use v1beta for generateContent, with or without tools.
+/// Mirrors `generate_url` in `src-tauri/src/ai/providers/gemini.rs`.
+pub fn gemini_generate_url(model: &str) -> String {
+    let model = model.strip_prefix("models/").unwrap_or(model);
+    format!("{GEMINI_API_BASE}/v1beta/models/{model}:generateContent")
+}
+
+pub fn gemini_models_url() -> String {
+    format!("{GEMINI_API_BASE}/v1beta/models")
+}
+
+/// `list_models` response: keep only models that can generate content and
+/// strip the `models/` prefix (what the Settings field expects), then sort.
+pub fn parse_gemini_models(body: &serde_json::Value) -> Vec<String> {
+    let mut models: Vec<String> = body
+        .get("models")
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|model| {
+                    let methods = model
+                        .get("supportedGenerationMethods")
+                        .and_then(|v| v.as_array())?;
+                    if !methods.iter().any(|m| m.as_str() == Some("generateContent")) {
+                        return None;
+                    }
+                    let name = model.get("name").and_then(|v| v.as_str())?;
+                    let id = name.strip_prefix("models/").unwrap_or(name);
+                    (!id.is_empty()).then(|| id.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort();
+    models
+}
 
 fn gemini_contents(messages: &[AiMessageIn]) -> (Vec<String>, Vec<serde_json::Value>) {
     let system: Vec<String> = messages.iter().filter(|m| m.role == "system").map(|m| m.content.clone()).collect();
@@ -465,9 +1147,18 @@ fn gemini_contents(messages: &[AiMessageIn]) -> (Vec<String>, Vec<serde_json::Va
                 };
                 if let Some(tcs) = &m.tool_calls {
                     for tc in tcs {
-                        parts.push(serde_json::json!({
+                        let mut part = serde_json::json!({
                             "functionCall": { "name": tc.name, "args": tc.arguments }
-                        }));
+                        });
+                        // Gemini 3 requires the signature back verbatim on the
+                        // follow-up ("Function call is missing a
+                        // thought_signature").
+                        if let Some(signature) =
+                            tc.thought_signature.as_deref().filter(|s| !s.is_empty())
+                        {
+                            part["thoughtSignature"] = serde_json::Value::String(signature.to_string());
+                        }
+                        parts.push(part);
                     }
                 }
                 serde_json::json!({ "role": role, "parts": parts })
@@ -504,6 +1195,13 @@ fn parse_gemini_response(body: &serde_json::Value) -> Result<(String, Vec<ToolCa
                 id: format!("gemini-call-{counter}"),
                 name: fc.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 arguments: fc.get("args").cloned().unwrap_or(serde_json::Value::Null),
+                // Forward the signature untouched; the browser loop echoes it
+                // in the assistant replay.
+                thought_signature: part
+                    .get("thoughtSignature")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
             });
         }
     }
@@ -511,6 +1209,27 @@ fn parse_gemini_response(body: &serde_json::Value) -> Result<(String, Vec<ToolCa
 }
 
 // ─── Entry points (called from main.rs handlers) ───────────────────────────
+
+/// Upper bound for non-streaming upstream bodies. A chat answer is capped at
+/// 8192 tokens (~32 KB) and a model list stays well below this; the cap only
+/// stops an endpoint from making the server buffer arbitrary amounts.
+const MAX_AI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Read a response body with a hard size cap. `content_length` is only a
+/// hint (it can lie), so the chunk loop enforces the cap as well.
+async fn read_body_capped(mut resp: reqwest::Response, max: usize) -> Result<String, &'static str> {
+    if resp.content_length().is_some_and(|len| len > max as u64) {
+        return Err("AI-antwoord is te groot.");
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| "AI-verbinding mislukt.")? {
+        if buf.len() + chunk.len() > max {
+            return Err("AI-antwoord is te groot.");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 
 pub async fn chat(http: &reqwest::Client, mut req: ChatRequest) -> Result<ChatResponse, (u16, String)> {
     // Defensive trim: pasted keys/URLs/models with stray whitespace fail with
@@ -525,64 +1244,38 @@ pub async fn chat(http: &reqwest::Client, mut req: ChatRequest) -> Result<ChatRe
         return Err((400, "Geen model gekozen.".to_string()));
     }
     let base = check_base_url(&req.provider, &req.base_url).map_err(|m| (400, m))?;
-
-    let openai_tools: Vec<serde_json::Value> = req
-        .tools
-        .iter()
-        .map(|t| {
-            serde_json::json!({
-                "type": "function",
-                "function": { "name": t.name, "description": t.description, "parameters": t.parameters }
-            })
-        })
-        .collect();
+    let session = opencode_session_header(req.session_id.as_deref(), &base, &req.messages);
 
     enum Target {
-        OpenAI { url: String, key: String },
-        Anthropic { key: String },
-        Gemini { url: String, key: String },
+        OpenAI { url: String },
+        Anthropic,
+        Gemini { url: String },
     }
     let target = match req.provider.as_str() {
-        "anthropic" => Target::Anthropic { key: req.api_key.clone() },
+        "anthropic" => Target::Anthropic,
         "gemini" => Target::Gemini {
-            url: format!(
-                "https://generativelanguage.googleapis.com/v1/models/{}:generateContent",
-                req.model
-            ),
-            key: req.api_key.clone(),
+            // v1beta always: Gemini 3 tool calls need it (see `gemini_generate_url`).
+            url: gemini_generate_url(&req.model),
         },
         _ => Target::OpenAI {
             url: format!("{}/chat/completions", base.trim_end_matches('/')),
-            key: req.api_key.clone(),
         },
     };
 
     // Build the provider-specific request. The key travels only in the
     // Authorization/header below — request bodies are never logged.
     let http_req = match &target {
-        Target::OpenAI { url, key } => {
-            let max_tokens = req.max_tokens();
-            let temperature = req.temperature();
-            let mut body = serde_json::json!({
-                "model": req.model,
-                "messages": openai_messages(&req.messages),
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-            });
-            if !openai_tools.is_empty() {
-                body["tools"] = serde_json::Value::Array(openai_tools);
-                body["tool_choice"] = serde_json::Value::String("auto".to_string());
-                if let Some(parallel) = req.parallel_tool_calls {
-                    body["parallel_tool_calls"] = serde_json::Value::Bool(parallel);
-                }
-            }
-            http
+        Target::OpenAI { url } => {
+            let mut request = http
                 .post(url)
-                .header("Authorization", format!("Bearer {key}"))
-                .header("Content-Type", "application/json")
-                .json(&body)
+                .header("Authorization", format!("Bearer {}", req.api_key))
+                .header("Content-Type", "application/json");
+            if let Some((name, value)) = &session {
+                request = request.header(*name, value);
+            }
+            request.json(&openai_body(&req, &base, false))
         }
-        Target::Anthropic { key } => {
+        Target::Anthropic => {
             let (system, rest) = anthropic_messages(&req.messages);
             let max_tokens = req.max_tokens();
             let temperature = req.temperature();
@@ -611,12 +1304,12 @@ pub async fn chat(http: &reqwest::Client, mut req: ChatRequest) -> Result<ChatRe
             }
             http
                 .post("https://api.anthropic.com/v1/messages")
-                .header("x-api-key", key)
+                .header("x-api-key", &req.api_key)
                 .header("anthropic-version", "2023-06-01")
                 .header("Content-Type", "application/json")
                 .json(&body)
         }
-        Target::Gemini { url, key } => {
+        Target::Gemini { url } => {
             let (system, contents) = gemini_contents(&req.messages);
             let max_tokens = req.max_tokens();
             let temperature = req.temperature();
@@ -640,7 +1333,7 @@ pub async fn chat(http: &reqwest::Client, mut req: ChatRequest) -> Result<ChatRe
                 }]);
             }
             http.post(url)
-                .header("x-goog-api-key", key)
+                .header("x-goog-api-key", &req.api_key)
                 .header("Content-Type", "application/json")
                 .json(&body)
         }
@@ -648,7 +1341,9 @@ pub async fn chat(http: &reqwest::Client, mut req: ChatRequest) -> Result<ChatRe
 
     let resp = http_req.send().await.map_err(|_| (502, "AI-verbinding mislukt.".to_string()))?;
     let status = resp.status().as_u16();
-    let raw = resp.text().await.unwrap_or_default();
+    let raw = read_body_capped(resp, MAX_AI_RESPONSE_BYTES)
+        .await
+        .map_err(|m| (502, m.to_string()))?;
     if status < 200 || status >= 300 {
         // Message *shapes* only (roles + content/tool-call counts) — never
         // content, never keys. Diagnoses 400s like Mistral's
@@ -659,7 +1354,7 @@ pub async fn chat(http: &reqwest::Client, mut req: ChatRequest) -> Result<ChatRe
             status,
             history_shape(&req.messages)
         );
-        return Err((status, provider_error(&req.provider, status, &raw)));
+        return Err(provider_error(&req.provider, status, &raw));
     }
     let parsed: serde_json::Value =
         serde_json::from_str(&raw).map_err(|_| (502, "Kon AI-antwoord niet lezen.".to_string()))?;
@@ -696,7 +1391,7 @@ pub async fn validate(http: &reqwest::Client, mut req: ValidateRequest) -> Resul
                 .await
         }
         "gemini" => {
-            http.get("https://generativelanguage.googleapis.com/v1/models")
+            http.get(gemini_models_url())
                 .header("x-goog-api-key", &req.api_key)
                 .send()
                 .await
@@ -714,8 +1409,10 @@ pub async fn validate(http: &reqwest::Client, mut req: ValidateRequest) -> Resul
         return Err((401, "Ongeldige API-sleutel.".to_string()));
     }
     if !(200..300).contains(&status) {
-        let raw = resp.text().await.unwrap_or_default();
-        return Err((status, provider_error(&req.provider, status, &raw)));
+        let raw = read_body_capped(resp, MAX_AI_RESPONSE_BYTES)
+            .await
+            .map_err(|m| (status, m.to_string()))?;
+        return Err(provider_error(&req.provider, status, &raw));
     }
     Ok(true)
 }
@@ -726,22 +1423,40 @@ pub async fn list_models(http: &reqwest::Client, mut req: ValidateRequest) -> Re
     if req.api_key.is_empty() {
         return Err((400, "Geen API-sleutel ingesteld.".to_string()));
     }
-    if !is_openai_family(&req.provider) {
-        return Ok(vec![]); // mirrors desktop default (only OpenAI-family lists)
-    }
     let base = check_base_url(&req.provider, &req.base_url).map_err(|m| (400, m))?;
-    let resp = http
-        .get(format!("{}/models", base.trim_end_matches('/')))
-        .header("Authorization", format!("Bearer {}", req.api_key))
+    let request = if req.provider == "gemini" {
+        http.get(gemini_models_url()).header("x-goog-api-key", &req.api_key)
+    } else if is_openai_family(&req.provider) {
+        let mut request = http
+            .get(format!("{}/models", base.trim_end_matches('/')))
+            .header("Authorization", format!("Bearer {}", req.api_key));
+        if let Some((name, value)) = opencode_session_header(req.session_id.as_deref(), &base, &[]) {
+            request = request.header(name, value);
+        }
+        request
+    } else {
+        // Mirrors desktop default: only OpenAI-family and Gemini list models.
+        return Ok(vec![]);
+    };
+    let resp = request
         .send()
         .await
         .map_err(|_| (502, "AI-verbinding mislukt.".to_string()))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        let raw = resp.text().await.unwrap_or_default();
-        return Err((status, provider_error(&req.provider, status, &raw)));
+        let raw = read_body_capped(resp, MAX_AI_RESPONSE_BYTES)
+            .await
+            .map_err(|m| (status, m.to_string()))?;
+        return Err(provider_error(&req.provider, status, &raw));
     }
-    let body: serde_json::Value = resp.json().await.map_err(|_| (502, "Kon antwoord niet lezen.".to_string()))?;
+    let raw = read_body_capped(resp, MAX_AI_RESPONSE_BYTES)
+        .await
+        .map_err(|m| (502, m.to_string()))?;
+    let body: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|_| (502, "Kon antwoord niet lezen.".to_string()))?;
+    if req.provider == "gemini" {
+        return Ok(parse_gemini_models(&body));
+    }
     let mut models: Vec<String> = body
         .get("data")
         .and_then(|d| d.as_array())
@@ -895,6 +1610,7 @@ fn assemble_tool_calls(calls: std::collections::BTreeMap<u32, PendingToolCall>) 
             id,
             name: c.name,
             arguments,
+            thought_signature: None,
         });
     }
     out
@@ -974,52 +1690,34 @@ pub async fn chat_stream(
     }
 
     let base = check_base_url(&req.provider, &req.base_url).map_err(|m| (400, m))?;
-    let openai_tools: Vec<serde_json::Value> = req
-        .tools
-        .iter()
-        .map(|t| {
-            serde_json::json!({
-                "type": "function",
-                "function": { "name": t.name, "description": t.description, "parameters": t.parameters }
-            })
-        })
-        .collect();
-    let max_tokens = req.max_tokens();
-    let temperature = req.temperature();
-    let mut body = serde_json::json!({
-        "model": req.model,
-        "messages": openai_messages(&req.messages),
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "stream": true,
-    });
-    if !openai_tools.is_empty() {
-        body["tools"] = serde_json::Value::Array(openai_tools);
-        body["tool_choice"] = serde_json::Value::String("auto".to_string());
-        if let Some(parallel) = req.parallel_tool_calls {
-            body["parallel_tool_calls"] = serde_json::Value::Bool(parallel);
-        }
-    }
+    let session = opencode_session_header(req.session_id.as_deref(), &base, &req.messages);
+    let body = openai_body(&req, &base, true);
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
-    let mut resp = http
+    let mut request = http
         .post(&url)
         .header("Authorization", format!("Bearer {}", req.api_key))
         .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
+        .header("Accept", "text/event-stream");
+    if let Some((name, value)) = &session {
+        request = request.header(*name, value);
+    }
+    let mut resp = request
         .json(&body)
         .send()
         .await
         .map_err(|_| (502, "AI-verbinding mislukt.".to_string()))?;
     let status = resp.status().as_u16();
     if status < 200 || status >= 300 {
-        let raw = resp.text().await.unwrap_or_default();
+        let raw = read_body_capped(resp, MAX_AI_RESPONSE_BYTES)
+            .await
+            .map_err(|m| (status, m.to_string()))?;
         eprintln!(
             "ai proxy: {} -> HTTP {} shape={:?}",
             req.provider,
             status,
             history_shape(&req.messages)
         );
-        return Err((status, provider_error(&req.provider, status, &raw)));
+        return Err(provider_error(&req.provider, status, &raw));
     }
 
     let stream = async_stream::stream! {
@@ -1167,6 +1865,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "get_grades".into(),
                     arguments: serde_json::json!({"top": 5}),
+                    thought_signature: None,
                 }]),
             },
             AiMessageIn {
@@ -1226,6 +1925,7 @@ mod tests {
                 id: "c1".into(),
                 name: "get_grades".into(),
                 arguments: serde_json::json!({}),
+                thought_signature: None,
             }]),
         }];
         let wire = openai_messages(&msgs);
@@ -1243,6 +1943,7 @@ mod tests {
                 id: "c2".into(),
                 name: "".into(),
                 arguments: serde_json::json!({}),
+                thought_signature: None,
             }]),
         }];
         let wire = openai_messages(&msgs);
@@ -1264,16 +1965,19 @@ mod tests {
                         id: "c1".into(),
                         name: "get_grades".into(),
                         arguments: serde_json::json!({}),
+                        thought_signature: None,
                     },
                     ToolCallIn {
                         id: "c1".into(),
                         name: "get_calendar_events".into(),
                         arguments: serde_json::json!({}),
+                        thought_signature: None,
                     },
                     ToolCallIn {
                         id: "".into(),
                         name: "get_messages".into(),
                         arguments: serde_json::json!({}),
+                        thought_signature: None,
                     },
                 ]),
             },
@@ -1344,6 +2048,7 @@ mod tests {
                     id: "c1".into(),
                     name: "t".into(),
                     arguments: serde_json::json!({}),
+                    thought_signature: None,
                 }]),
             },
             AiMessageIn {
@@ -1371,12 +2076,189 @@ mod tests {
     }
 
     #[test]
-    fn provider_error_keeps_type_and_code() {
+    fn provider_error_keeps_type_and_code_without_raw_text() {
         let raw = r#"{"object":"error","message":"Assistant message must have either content or tool_calls, but not none.","type":"invalid_request_assistant_message","code":"3240"}"#;
-        let msg = provider_error("mistral", 400, raw);
+        let (status, msg) = provider_error("mistral", 400, raw);
+        assert_eq!(status, 400);
+        // The client taxonomy reads the machine suffix, never the provider
+        // body (which can echo user content).
         assert!(msg.contains("invalid_request_assistant_message"));
         assert!(msg.contains("3240"));
-        assert!(msg.contains("Assistant message must have either content"));
+        assert!(!msg.contains("Assistant message must have either content"));
+        assert_eq!(
+            classify_error_kind(&format!("HTTP {status} {msg}")),
+            "invalid_assistant_message"
+        );
+    }
+
+    #[test]
+    fn provider_error_splits_daily_and_window_limits() {
+        // TPD → daily stop message (no auto-retry), with Google's status.
+        let tpd = r#"{"error":{"code":429,"message":"Rate limit reached on tokens per day (TPD): Limit 100000, Used 99000. Please try again in 6h12m.","status":"RESOURCE_EXHAUSTED"}}"#;
+        let (status, msg) = provider_error("gemini", 429, tpd);
+        assert_eq!(status, 429);
+        assert_eq!(
+            msg,
+            format!("{RATE_LIMIT_DAILY_MESSAGE} (type=RESOURCE_EXHAUSTED, code=429)")
+        );
+
+        // A short TPM wait stays retryable: no stop message.
+        let tpm = r#"{"error":{"message":"Rate limit reached on tokens per minute (TPM): Limit 8000, Used 7900. Please try again in 850ms."}}"#;
+        let (_, msg) = provider_error("openai_compatible", 429, tpm);
+        assert!(msg.contains("te veel verzoeken"));
+        assert!(!msg.contains(RATE_LIMIT_DAILY_MESSAGE));
+        assert!(!msg.contains(RATE_LIMIT_WINDOW_MESSAGE));
+
+        // A long TPM wait blocks the chat instead of sleeping for minutes.
+        let long = r#"{"error":{"message":"Rate limit reached on tokens per minute (TPM): Limit 8000, Used 9000. Please try again in 2m."}}"#;
+        let (_, msg) = provider_error("openai_compatible", 429, long);
+        assert!(msg.starts_with(RATE_LIMIT_WINDOW_MESSAGE));
+    }
+
+    #[test]
+    fn provider_error_classifies_token_limit_missing_session_and_rejection() {
+        // Groq gpt-oss 413 → token limit (one trim in the loop, no retry).
+        let (status, msg) = provider_error(
+            "openai_compatible",
+            413,
+            r#"{"error":{"message":"Request too large for model openai/gpt-oss-120b","type":"request_too_large"}}"#,
+        );
+        assert_eq!(status, 413);
+        assert!(msg.starts_with(TOKEN_LIMIT_MESSAGE));
+        assert!(msg.contains("type=request_too_large"));
+        assert_eq!(
+            classify_error_kind(&format!("HTTP {status} {msg}")),
+            "token_limit"
+        );
+
+        // A 400 that only means "too big" is surfaced as 413 so the browser
+        // trims once instead of treating it as a provider rejection.
+        let (status, msg) = provider_error(
+            "openai",
+            400,
+            r#"{"error":{"message":"This model's maximum context length is 128000 tokens"}}"#,
+        );
+        assert_eq!(status, 413);
+        assert!(msg.starts_with(TOKEN_LIMIT_MESSAGE));
+
+        // OpenCode missing session: Dutch message + the marker TS matches.
+        let (status, msg) = provider_error(
+            "openai_compatible",
+            400,
+            r#"{"error":{"message":"MissingSessionID: Request is missing x-opencode-session"}}"#,
+        );
+        assert_eq!(status, 400);
+        assert!(msg.starts_with(MISSING_SESSION_MESSAGE));
+        assert!(msg.contains("(missing session id)"));
+        assert_eq!(
+            classify_error_kind(&format!("HTTP {status} {msg}")),
+            "missing_session"
+        );
+
+        // Generic 400 → provider rejection; thought_signature and v1 function
+        // calling land here too (both are 400s).
+        let (status, msg) = provider_error(
+            "gemini",
+            400,
+            r#"{"error":{"code":400,"message":"Function call is missing a thought_signature","status":"INVALID_ARGUMENT"}}"#,
+        );
+        assert_eq!(status, 400);
+        assert!(msg.starts_with(PROVIDER_REJECTED_MESSAGE));
+        assert!(msg.contains("type=INVALID_ARGUMENT"));
+        assert_eq!(
+            classify_error_kind(&format!("HTTP {status} {msg}")),
+            "provider_rejected"
+        );
+    }
+
+    #[test]
+    fn root_array_google_error_yields_status_suffix() {
+        // Google sometimes wraps the error object in a root array.
+        let raw = r#"[{"error":{"code":429,"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED"}}]"#;
+        assert_eq!(
+            extract_error_type(raw),
+            Some(("RESOURCE_EXHAUSTED".to_string(), "429".to_string()))
+        );
+        let (status, msg) = provider_error("gemini", 429, raw);
+        assert_eq!(status, 429);
+        assert!(msg.contains("type=RESOURCE_EXHAUSTED"));
+        assert!(!msg.contains("You exceeded your current quota"));
+        assert_eq!(
+            classify_error_kind(&format!("HTTP {status} {msg}")),
+            "rate_limited"
+        );
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ErrorCase {
+        name: String,
+        text: String,
+        kind: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ErrorCases {
+        cases: Vec<ErrorCase>,
+    }
+
+    #[test]
+    fn shared_error_cases_classify_identically() {
+        // Same fixture the TS classifier and the native Rust loop run.
+        let cases: ErrorCases =
+            serde_json::from_str(include_str!("../../../shared/ai-spec/error-cases.json"))
+                .expect("error-cases.json must parse");
+        for case in cases.cases {
+            assert_eq!(
+                classify_error_kind(&case.text),
+                case.kind,
+                "{}: {}",
+                case.name,
+                case.text
+            );
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RateCaseExpected {
+        kind: String,
+        limit: Option<u64>,
+        used: Option<u64>,
+        requested: Option<u64>,
+        #[serde(rename = "waitMs")]
+        wait_ms: Option<u64>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RateCase {
+        name: String,
+        text: String,
+        expected: RateCaseExpected,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RateCases {
+        cases: Vec<RateCase>,
+    }
+
+    #[test]
+    fn shared_rate_limit_cases_parse_identically() {
+        let cases: RateCases = serde_json::from_str(include_str!(
+            "../../../shared/ai-spec/rate-limit-cases.json"
+        ))
+        .expect("rate-limit-cases.json must parse");
+        for case in cases.cases {
+            let got =
+                parse_rate_limit(&case.text).unwrap_or_else(|| panic!("{}: no parse", case.name));
+            assert_eq!(got.kind, case.expected.kind, "{}: kind", case.name);
+            assert_eq!(got.limit, case.expected.limit, "{}: limit", case.name);
+            assert_eq!(got.used, case.expected.used, "{}: used", case.name);
+            assert_eq!(
+                got.requested, case.expected.requested,
+                "{}: requested",
+                case.name
+            );
+            assert_eq!(got.wait_ms, case.expected.wait_ms, "{}: waitMs", case.name);
+        }
     }
 
     #[test]
@@ -1471,6 +2353,7 @@ mod tests {
                 id: "toolu_1".into(),
                 name: "get_grades".into(),
                 arguments: serde_json::json!({}),
+                thought_signature: None,
             }]),
         }];
         let (system, rest) = anthropic_messages(&msgs);
@@ -1518,13 +2401,444 @@ mod tests {
     }
 
     #[test]
-    fn base_url_gate() {
-        assert!(check_base_url("openai", "").is_ok());
+    fn gemini_urls_use_v1beta_and_strip_model_prefix() {
+        assert_eq!(
+            gemini_generate_url("gemini-2.5-flash"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+        assert_eq!(
+            gemini_generate_url("models/gemini-3-pro"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-pro:generateContent"
+        );
+        assert!(gemini_generate_url("x").contains("/v1beta/"));
+        assert!(!gemini_generate_url("x").contains("/v1/"));
+        assert_eq!(
+            gemini_models_url(),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+    }
+
+    #[test]
+    fn gemini_model_list_filters_generate_content_sorts_and_strips_prefix() {
+        let body = serde_json::json!({
+            "models": [
+                {"name": "models/gemini-3-pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent", "countTokens"]},
+                {"name": "models/no-methods"}
+            ]
+        });
+        assert_eq!(
+            parse_gemini_models(&body),
+            vec!["gemini-2.5-flash".to_string(), "gemini-3-pro".to_string()]
+        );
+        assert!(parse_gemini_models(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn gemini_thought_signature_roundtrip() {
+        // The assistant replay echoes the signature verbatim.
+        let msgs = vec![AiMessageIn {
+            role: "assistant".into(),
+            content: "".into(),
+            tool_call_id: None,
+            name: None,
+            tool_calls: Some(vec![ToolCallIn {
+                id: "gemini-call-1".into(),
+                name: "get_grades".into(),
+                arguments: serde_json::json!({"year": 2026}),
+                thought_signature: Some("sig-abc".into()),
+            }]),
+        }];
+        let (_, contents) = gemini_contents(&msgs);
+        assert_eq!(
+            contents[0]["parts"][0]["functionCall"]["name"],
+            "get_grades"
+        );
+        assert_eq!(contents[0]["parts"][0]["thoughtSignature"], "sig-abc");
+
+        // The response parser keeps it and forwards `thoughtSignature` to the
+        // browser loop (which keys on the camelCase name).
+        let body = serde_json::json!({
+            "candidates": [{"content": {"parts": [{
+                "functionCall": {"name": "get_grades", "args": {"year": 2026}},
+                "thoughtSignature": "sig-xyz"
+            }]}}]
+        });
+        let (content, calls) = parse_gemini_response(&body).unwrap();
+        assert_eq!(content, "");
+        assert_eq!(calls[0].thought_signature.as_deref(), Some("sig-xyz"));
+        let json = serde_json::to_value(&calls[0]).unwrap();
+        assert_eq!(json["thoughtSignature"], "sig-xyz");
+
+        // Other providers (and the stream assembler) omit the field entirely.
+        let json = serde_json::to_value(ToolCallOut {
+            id: "c".into(),
+            name: "n".into(),
+            arguments: serde_json::json!({}),
+            thought_signature: None,
+        })
+        .unwrap();
+        assert!(json.get("thoughtSignature").is_none());
+    }
+
+    #[test]
+    fn history_accepts_camel_thought_signature() {
+        let body: ChatRequest = serde_json::from_value(serde_json::json!({
+            "provider": "gemini",
+            "model": "gemini-3-pro",
+            "apiKey": "x",
+            "messages": [
+                {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "gemini-call-1",
+                    "name": "get_grades",
+                    "args": {},
+                    "thoughtSignature": "sig-1"
+                }]}
+            ]
+        }))
+        .expect("history must deserialize");
+        let tcs = body.messages[0].tool_calls.as_ref().unwrap();
+        assert_eq!(tcs[0].thought_signature.as_deref(), Some("sig-1"));
+    }
+
+    #[test]
+    fn opencode_session_header_is_scoped_and_stable() {
+        let msgs = vec![AiMessageIn {
+            role: "user".into(),
+            content: "hoi".into(),
+            tool_call_id: None,
+            name: None,
+            tool_calls: None,
+        }];
+        let (name, id) =
+            opencode_session_header(Some("ses_chat_123"), "https://opencode.ai/zen/v1", &msgs)
+                .expect("opencode header");
+        assert_eq!(name, "x-opencode-session");
+        assert_eq!(id, "ses_chat_123");
+
+        // Subdomains are OpenCode too; lookalikes are not.
+        assert!(
+            opencode_session_header(None, "https://api.opencode.ai/v1", &msgs).is_some()
+        );
+        assert!(
+            opencode_session_header(Some("ses_x"), "https://api.openai.com/v1", &msgs).is_none()
+        );
+        assert!(
+            opencode_session_header(Some("ses_x"), "https://notopencode.ai/v1", &msgs).is_none()
+        );
+        assert!(opencode_session_header(
+            Some("ses_x"),
+            "https://opencode.ai.evil.example/v1",
+            &msgs
+        )
+        .is_none());
+
+        // No chat id → deterministic fallback (same turn reuses the session).
+        let (_, fallback) =
+            opencode_session_header(None, "https://opencode.ai/zen/v1", &msgs).unwrap();
+        assert!(fallback.starts_with("ses_"));
+        assert_eq!(fallback.len(), 36);
+        assert!(fallback[4..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            fallback,
+            opencode_session_header(Some("  "), "https://opencode.ai/zen/v1", &msgs)
+                .unwrap()
+                .1,
+            "empty chatId falls back to the same deterministic id"
+        );
+        let other = vec![AiMessageIn {
+            role: "user".into(),
+            content: "andere vraag".into(),
+            tool_call_id: None,
+            name: None,
+            tool_calls: None,
+        }];
+        assert_ne!(
+            fallback,
+            opencode_session_header(None, "https://opencode.ai/zen/v1", &other)
+                .unwrap()
+                .1
+        );
+    }
+
+    #[test]
+    fn session_header_value_is_sanitized_bounded_and_never_empty() {
+        assert_eq!(
+            sanitize_header_value("  ses_abc123  ").as_deref(),
+            Some("ses_abc123")
+        );
+        assert_eq!(sanitize_header_value(""), None);
+        assert_eq!(sanitize_header_value(" \t "), None);
+        // CR/LF/control bytes can never inject a header.
+        assert_eq!(
+            sanitize_header_value("ses_ok\r\nX-Evil: 1").as_deref(),
+            Some("ses_okX-Evil: 1")
+        );
+        assert_eq!(
+            sanitize_header_value("ses_o\u{0}k").as_deref(),
+            Some("ses_ok")
+        );
+        // Max 128 chars.
+        let long = "a".repeat(500);
+        assert_eq!(sanitize_header_value(&long).unwrap().len(), 128);
+    }
+
+    #[test]
+    fn chat_request_accepts_frontend_chat_id_and_input_target() {
+        let req: ChatRequest = serde_json::from_value(serde_json::json!({
+            "provider": "openai_compatible",
+            "baseUrl": "https://opencode.ai/zen/v1",
+            "model": "m",
+            "apiKey": "k",
+            "messages": [],
+            "tools": [],
+            "chatId": "chat-1",
+            "inputTargetTokens": 2500
+        }))
+        .expect("web request must deserialize");
+        assert_eq!(req.session_id.as_deref(), Some("chat-1"));
+        assert_eq!(req.input_target_tokens, Some(2500));
+        // Old clients without the new fields still deserialize.
+        let req: ChatRequest = serde_json::from_value(serde_json::json!({
+            "provider": "openai", "model": "m", "apiKey": "k", "messages": []
+        }))
+        .unwrap();
+        assert!(req.session_id.is_none());
+        assert!(req.input_target_tokens.is_none());
+    }
+
+    fn groq_request(model: &str, input_target: Option<u32>) -> ChatRequest {
+        let mut messages = vec![serde_json::json!({"role": "system", "content": "s"})];
+        for i in 0..20 {
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": format!("{i} {}", "x".repeat(4000))
+            }));
+        }
+        messages.push(serde_json::json!({"role": "user", "content": "laatste vraag"}));
+        serde_json::from_value(serde_json::json!({
+            "provider": "openai_compatible",
+            "baseUrl": "https://api.groq.com/openai/v1",
+            "model": model,
+            "apiKey": "k",
+            "messages": messages,
+            "tools": [{
+                "name": "get_grades",
+                "description": "d",
+                "parameters": {"type": "object", "properties": {}}
+            }],
+            "maxTokens": 8192,
+            "inputTargetTokens": input_target
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn groq_caps_output_and_trims_to_the_input_budget() {
+        let req = groq_request("openai/gpt-oss-120b", None);
+        let body = openai_body(&req, "https://api.groq.com/openai/v1", false);
+        let max_tokens = body["max_tokens"].as_u64().unwrap();
+        assert_eq!(max_tokens, 2048, "Groq output is capped at 2048");
+        assert!(
+            wire_input_tokens(&body) <= GROQ_INPUT_TOKEN_CAP - max_tokens,
+            "input trimmed to the gpt-oss TPM budget"
+        );
+        // The newest user message (the actual question) survives trimming.
+        let wire = body["messages"].as_array().unwrap();
+        assert_eq!(wire.last().unwrap()["content"], "laatste vraag");
+        // The wire trim runs for streaming too.
+        let streamed = openai_body(&req, "https://api.groq.com/openai/v1", true);
+        assert_eq!(streamed["stream"], true);
+        assert!(wire_input_tokens(&streamed) <= GROQ_INPUT_TOKEN_CAP - max_tokens);
+    }
+
+    #[test]
+    fn groq_input_budget_uses_the_profile_target_with_an_8000_ceiling() {
+        assert_eq!(groq_input_budget(None, 2048), 5_952);
+        assert_eq!(groq_input_budget(Some(0), 2048), 5_952);
+        assert_eq!(groq_input_budget(Some(2_500), 768), 1_732);
+        // A hostile/unknown target can never disable the guard.
+        assert_eq!(groq_input_budget(Some(1_000_000), 1024), 6_976);
+    }
+
+    #[test]
+    fn non_groq_keeps_requested_output_and_full_history() {
+        let req: ChatRequest = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-4.1-mini",
+            "apiKey": "k",
+            "messages": (0..20)
+                .map(|i| serde_json::json!({"role": "user", "content": format!("{i} {}", "x".repeat(4000))}))
+                .collect::<Vec<_>>(),
+            "maxTokens": 8192,
+            "inputTargetTokens": 0
+        }))
+        .unwrap();
+        let body = openai_body(&req, "https://api.openai.com/v1", false);
+        assert_eq!(body["max_tokens"], 8192);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 20);
+        assert!(body.get("stream").is_none());
+    }
+
+    #[test]
+    fn groq_trim_keeps_tool_results_with_their_call() {
+        let messages = vec![
+            serde_json::json!({"role": "system", "content": "s"}),
+            serde_json::json!({
+                "role": "assistant", "content": "",
+                "tool_calls": [{"id": "c1", "name": "get_grades", "args": {}}]
+            }),
+            serde_json::json!({
+                "role": "tool", "content": "{}", "tool_call_id": "c1",
+                "name": "get_grades"
+            }),
+        ];
+        let mut huge = messages;
+        for i in 0..20 {
+            huge.push(serde_json::json!({
+                "role": "user",
+                "content": format!("{i} {}", "x".repeat(4000))
+            }));
+        }
+        let req: ChatRequest = serde_json::from_value(serde_json::json!({
+            "provider": "openai_compatible",
+            "baseUrl": "https://api.groq.com/openai/v1",
+            "model": "openai/gpt-oss-20b",
+            "apiKey": "k",
+            "messages": huge,
+            "maxTokens": 2048
+        }))
+        .unwrap();
+        let body = openai_body(&req, "https://api.groq.com/openai/v1", false);
+        let wire = body["messages"].as_array().unwrap();
+        let mut known = std::collections::HashSet::new();
+        for msg in wire {
+            match msg["role"].as_str() {
+                Some("assistant") => {
+                    if let Some(calls) = msg["tool_calls"].as_array() {
+                        for call in calls {
+                            if let Some(id) = call["id"].as_str() {
+                                known.insert(id.to_string());
+                            }
+                        }
+                    }
+                }
+                Some("tool") => {
+                    let id = msg["tool_call_id"].as_str().unwrap_or("");
+                    assert!(known.contains(id), "orphan tool result survived trim");
+                }
+                _ => {}
+            }
+        }
+        // The trim dropped the oldest history (including that tool pair), so
+        // the guard is what keeps the wire valid either way.
+        assert!(wire.len() < 23);
+    }
+
+    #[test]
+    fn groq_trim_never_drops_the_current_question() {
+        let mut messages = vec![serde_json::json!({"role": "system", "content": "s"})];
+        for i in 0..5 {
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": format!("{i} {}", "x".repeat(4000))
+            }));
+        }
+        messages.push(serde_json::json!({"role": "user", "content": "huidige vraag"}));
+        messages.push(serde_json::json!({
+            "role": "assistant", "content": "",
+            "tool_calls": [{"id": "c1", "name": "get_grades", "args": {}}]
+        }));
+        messages.push(serde_json::json!({
+            "role": "tool", "content": "x".repeat(20_000), "tool_call_id": "c1",
+            "name": "get_grades"
+        }));
+        let req: ChatRequest = serde_json::from_value(serde_json::json!({
+            "provider": "openai_compatible",
+            "baseUrl": "https://api.groq.com/openai/v1",
+            "model": "openai/gpt-oss-20b",
+            "apiKey": "k",
+            "messages": messages,
+            "maxTokens": 2048,
+            "inputTargetTokens": 2500
+        }))
+        .unwrap();
+        let body = openai_body(&req, "https://api.groq.com/openai/v1", false);
+        let wire = body["messages"].as_array().unwrap();
+        assert!(
+            wire.iter().any(|m| m["content"] == "huidige vraag"),
+            "the current question must survive the trim"
+        );
+        // Only the question + its tool round are left.
+        assert!(wire.len() <= 4, "old history must be gone: {wire:?}");
+    }
+
+    #[test]
+    fn base_url_gate_accepts_known_providers() {
+        assert_eq!(check_base_url("openai", ""), Ok("https://api.openai.com/v1".to_string()));
         assert!(check_base_url("openai", "https://api.groq.com/openai/v1/").is_ok());
-        assert!(check_base_url("openai", "http://api.example.com/v1").is_err());
-        assert!(check_base_url("openai", "http://localhost:11434/v1").is_ok());
-        assert!(check_base_url("openai", "not a url").is_err());
+        assert!(check_base_url("openai", "https://openrouter.ai/api/v1").is_ok());
+        assert!(check_base_url("openai_compatible", "https://API.OPENAI.COM./v1").is_ok());
+        // OpenCode Zen: the exact host is allowlisted (the session header is
+        // attached separately); a subdomain is not, by exact-host design.
+        assert!(check_base_url("openai_compatible", "https://opencode.ai/zen/v1").is_ok());
+        assert!(check_base_url("openai_compatible", "https://api.opencode.ai/v1").is_err());
+        assert!(check_base_url("deepseek", "").is_ok());
+        assert!(check_base_url("mistral", "").is_ok());
         // Anthropic/Gemini ignore custom base (hardcoded upstream, like desktop).
         assert_eq!(check_base_url("anthropic", "https://evil.example.com"), Ok("https://api.anthropic.com".to_string()));
+        assert_eq!(check_base_url("gemini", ""), Ok("https://generativelanguage.googleapis.com".to_string()));
+    }
+
+    #[test]
+    fn base_url_gate_rejects_http_localhost_and_private_targets() {
+        // The server's localhost is never the user's Ollama.
+        assert!(check_base_url("openai", "http://localhost:3000/v1").is_err());
+        assert!(check_base_url("openai", "http://localhost:11434/v1").is_err());
+        assert!(check_base_url("openai", "https://127.0.0.1.nip.io/v1").is_err());
+        assert!(check_base_url("openai", "https://[::1]/v1").is_err());
+        assert!(check_base_url("openai", "https://169.254.169.254/latest").is_err());
+        assert!(check_base_url("openai", "https://10.0.0.1/v1").is_err());
+        assert!(check_base_url("openai", "https://localhost./v1").is_err());
+        assert!(check_base_url("openai", "https://evil.example.com/v1").is_err());
+        assert!(check_base_url("openai", "https://sub.api.openai.com/v1").is_err());
+        assert!(check_base_url("openai", "http://api.example.com/v1").is_err());
+        assert!(check_base_url("openai", "not a url").is_err());
+    }
+
+    #[tokio::test]
+    async fn response_body_is_capped() {
+        use axum::routing::get;
+        use axum::{body::Body, response::Response};
+
+        let app = axum::Router::new()
+            .route("/small", get(|| async { "ok" }))
+            .route(
+                "/big",
+                get(|| async {
+                    let chunks = async_stream::stream! {
+                        for _ in 0..4 {
+                            yield Ok::<_, std::io::Error>(vec![b'x'; 1024]);
+                        }
+                    };
+                    Response::new(Body::from_stream(chunks))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let http = magister_core::tls::client_builder()
+            .build()
+            .expect("test client");
+        let small = http.get(format!("http://{addr}/small")).send().await.unwrap();
+        assert_eq!(
+            read_body_capped(small, MAX_AI_RESPONSE_BYTES).await,
+            Ok("ok".to_string())
+        );
+
+        let big = http.get(format!("http://{addr}/big")).send().await.unwrap();
+        assert_eq!(read_body_capped(big, 2048).await, Err("AI-antwoord is te groot."));
     }
 }

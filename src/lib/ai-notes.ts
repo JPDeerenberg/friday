@@ -8,6 +8,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { isDemoMode } from "./demo-mode.ts";
 import { loadNotesRecord, saveNotesRecord } from "./web-ai-notes-store.ts";
 
 export const NOTES_MAX_CHARS = 6000;
@@ -48,7 +49,10 @@ export interface NotesPrompt {
 }
 
 function isWeb(): boolean {
-  return typeof window !== "undefined" && !(window as any).__TAURI__;
+  return (
+    isDemoMode() ||
+    (typeof window !== "undefined" && !(window as any).__TAURI__)
+  );
 }
 
 function nowIso(): string {
@@ -133,6 +137,38 @@ export function editInContent(
     );
   }
   return content.replace(oldText, newText);
+}
+
+/**
+ * One-line Dutch preview of an AI notes write for the undo toast. Prefers the
+ * first line that is new in `after`; falls back to the first changed line.
+ * Returns null when nothing changed.
+ */
+export function noteChangePreview(
+  before: string,
+  after: string,
+  maxChars = 80,
+): string | null {
+  if (before === after) return null;
+  const beforeLines = new Set(
+    before
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean),
+  );
+  const afterLines = after
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const candidate =
+    afterLines.find((l) => !beforeLines.has(l)) ?? afterLines[0] ?? "";
+  const clean = candidate
+    .replace(/^[-*]\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return null;
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
 function pushHistory(notes: AiNotes): void {

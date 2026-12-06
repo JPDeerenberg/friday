@@ -1,6 +1,6 @@
 [package]
 name = "friday"
-version = "2.24.0"
+version = "2.25.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -27,7 +27,7 @@ ndk-context = "0.1.1"
 keyring = { version = "4.1", features = ["cli", "android-native-keyring-store"] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 # Shared Magister protocol logic (auth flow, TLS, tokens, jsparser).
 # src/auth.rs, src/tls.rs and TokenSet re-export from here so every
 # existing `crate::auth::` / `crate::tls::` / `crate::client::TokenSet`
@@ -42,21 +42,18 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # OS-level secure storage for secrets (Magister tokens, AI API key).
 keyring-core = "1.0"
-reqwest = { version = "0.13", features = ["json", "rustls", "stream", "multipart"], default-features = false }
-# Used directly by src/tls.rs to build a bundled-root TLS config (see that
-# file for why): both are already pulled in transitively by reqwest's
-# "rustls" feature, this just makes the version explicit since we now
-# reference their types ourselves rather than only letting reqwest use them
-# internally.
-rustls = "0.23"
+reqwest = { version = "0.13", features = ["json", "rustls-no-provider", "stream", "multipart"], default-features = false }
+# Used directly by magister-core/src/tls.rs to build a bundled-root TLS
+# config (see that file for why). `rustls-no-provider` keeps aws-lc-rs out
+# of the graph; the config installs the `ring` provider explicitly.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
 sha2 = "0.11"
 base64 = "0.23"
 rand = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
-# IANA time-zone database so AI "today" resolves in Europe/Amsterdam
-# (ai::time, Phase 1 of fixes/friday-ai-upgrade-plan.md) instead of UTC.
-chrono-tz = "0.10"
+# AI "today" resolves in Europe/Amsterdam through the small CET/CEST rule in
+# ai::time; the full chrono-tz database is not needed (and is unmaintained).
 # Model-profile auto-detection (shared/ai-spec/profiles.json) uses the same
 # small-model regex on both sides.
 regex = "1"
@@ -97,6 +94,12 @@ fs4 = "0.13"
 # Desktop (Linux/Windows/macOS): OS keychain via keyring's `v1` feature.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 keyring = { version = "4.1", features = ["v1"] }
+
+# Desktop-only lifecycle: native OS notifications, tray and start-at-login.
+# Kept out of Android builds (Kotlin remains the only Android notifier).
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-notification = "2.8.1"
+tauri-plugin-autostart = "2.7.0"
 
 # `devtools` pulls in the optional MCP automation bridge for `tauri dev`
 # (`pnpm tauri dev -- --features devtools`). Release builds (CI + local

@@ -36,7 +36,9 @@ export async function loadScheduleItems(): Promise<AiScheduleItem[]> {
   }
 }
 
-export async function saveScheduleItems(items: AiScheduleItem[]): Promise<void> {
+export async function saveScheduleItems(
+  items: AiScheduleItem[],
+): Promise<void> {
   const db = await getDb();
   const tx = db.transaction(STORE_NAME, "readwrite");
   await tx.store.clear();
@@ -55,10 +57,12 @@ function nowIso(): string {
 
 export function validateScheduleItem(item: AiScheduleItem): void {
   if (!item.title.trim()) throw new Error("Titel is verplicht.");
-  if (!(item.urgency >= 1 && item.urgency <= 5)) throw new Error("Urgency moet tussen 1 en 5 zijn.");
+  if (!(item.urgency >= 1 && item.urgency <= 5))
+    throw new Error("Urgency moet tussen 1 en 5 zijn.");
   const s = isoToWall(item.start);
   const e = isoToWall(item.end);
-  if (s == null || e == null) throw new Error("Ongeldige datum (verwacht ISO 8601).");
+  if (s == null || e == null)
+    throw new Error("Ongeldige datum (verwacht ISO 8601).");
   if (e <= s) throw new Error("Eind moet na start liggen.");
 }
 
@@ -96,9 +100,84 @@ function randomId(): string {
   return `ai-${Date.now()}-${r}`;
 }
 
-export function inRange(item: AiScheduleItem, startMs: number, endMs: number): boolean {
+export function inRange(
+  item: AiScheduleItem,
+  startMs: number,
+  endMs: number,
+): boolean {
   const s = isoToWall(item.start);
   const e = isoToWall(item.end);
   if (s == null || e == null) return false;
   return e >= startMs && s <= endMs;
+}
+
+// ─── Huiswerk-reconcile (parity with commands/ai_schedule.rs) ──────────────
+
+export interface HomeworkReconcileInput {
+  /** Ids of open assignments in the live list; null = fetch failed/unknown. */
+  liveAssignmentIds: ReadonlySet<number> | null;
+  /** Ids of open homework lessons in the live calendar; null = unknown. */
+  liveHomeworkEventIds: ReadonlySet<number> | null;
+}
+
+function hwCalEventId(item: AiScheduleItem): number | null {
+  if (item.related_calendar_event_id != null) {
+    return item.related_calendar_event_id;
+  }
+  const m = /^hw-cal-(\d+)$/.exec(item.id);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * Een plan is dood huiswerk als het automatisch is gepland, nog `planned` is
+ * en hoort bij een opdracht of huiswerkles die niet meer in de live lijst
+ * staat (afgesloten, verwijderd of opgeruimd). Completed/in_progress/
+ * dismissed en door de gebruiker gemaakte items blijven altijd staan.
+ *
+ * `null` betekent "die lijst is niet opgehaald": dan wordt niet gereconciled.
+ */
+export function isDeadHomeworkItem(
+  item: AiScheduleItem,
+  live: HomeworkReconcileInput,
+): boolean {
+  if (item.item_type !== "assignment_work") return false;
+  if (item.status !== "planned") return false;
+  if (item.source !== "ai_chat") return false;
+
+  if (item.related_assignment_id != null && live.liveAssignmentIds) {
+    if (!live.liveAssignmentIds.has(item.related_assignment_id)) return true;
+  }
+
+  if (item.id.startsWith("hw-cal-") && live.liveHomeworkEventIds) {
+    const eventId = hwCalEventId(item);
+    if (eventId != null) return !live.liveHomeworkEventIds.has(eventId);
+  }
+  return false;
+}
+
+/**
+ * Verwijder plannen voor verdwenen/afgesloten huiswerk. Geeft de opgeruimde
+ * ids terug zodat de aanroeper `created_at` kan bewaren voor een item dat
+ * dezelfde id later terugkrijgt.
+ */
+export function reconcileHomeworkItems(
+  items: AiScheduleItem[],
+  live: HomeworkReconcileInput,
+): { items: AiScheduleItem[]; removed: string[] } {
+  const removed: string[] = [];
+  const kept = items.filter((item) => {
+    if (!isDeadHomeworkItem(item, live)) return true;
+    removed.push(item.id);
+    return false;
+  });
+  return { items: kept, removed };
+}
+
+/** created_at per id, vóór het opruimen (voor herinsertie met dezelfde id). */
+export function createdAtById(items: AiScheduleItem[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const item of items) {
+    if (item.created_at) out.set(item.id, item.created_at);
+  }
+  return out;
 }

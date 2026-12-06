@@ -1777,7 +1777,7 @@
 
         <!-- Subject list -->
         <div class="space-y-2.5">
-          {#each getSortedSubjects() as subject}
+          {#each getSortedSubjects() as subject (subject.name)}
             {@const minForPass = getMinGradeForPass(subject)}
             {@const chronoVals = [...subject.grades]
               .filter(
@@ -2311,7 +2311,7 @@
                   {/if}
 
                   <div class="space-y-2">
-                    {#each subject.grades as grade}
+                    {#each subject.grades as grade (grade.CijferId)}
                       <div
                         class="p-3 rounded-xl border space-y-2 transition-colors duration-300 {highlightedGradeId ===
                         grade.CijferId
@@ -2453,7 +2453,7 @@
               >
             </div>
             <div class="space-y-2">
-              {#each subjects.filter((s) => s.seCount > 0) as s}
+              {#each subjects.filter((s) => s.seCount > 0) as s (s.name)}
                 <div
                   class="flex items-center justify-between p-3 rounded-xl bg-surface-800/50 border border-white/5"
                 >
@@ -2548,7 +2548,7 @@
           </div>
         {:else}
           <div class="space-y-2.5">
-            {#each getRecentGrades() as grade}
+            {#each getRecentGrades() as grade (grade.CijferId)}
               {@const d = new Date(grade.DatumIngevoerd ?? "")}
               <div
                 class="glass flex items-center justify-between p-4 rounded-2xl gap-3"
@@ -4919,7 +4919,7 @@
                       </p>
                     </div>
                     <div class="space-y-2 max-h-60 overflow-y-auto pr-1">
-                      {#each sub.grades.filter((g: any) => g.CijferStr && g.TeltMee) as grade}
+                      {#each sub.grades.filter((g: any) => g.CijferStr && g.TeltMee) as grade (grade.CijferId)}
                         {@const val = gradeValue(grade)}
                         {@const w =
                           typeof grade.Weging === "number" ? grade.Weging : 1}
