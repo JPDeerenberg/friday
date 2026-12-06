@@ -89,7 +89,7 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # (acquire_refresh_lock in client.rs). Uses flock(2) on Unix (incl. Android)
 # instead of the recently-stabilized std::fs::File::lock — well-tested
 # cross-platform behavior, called via UFCS since std has an inherent `lock`.
-fs4 = "0.13"
+fs4 = "1.1"
 
 # Desktop (Linux/Windows/macOS): OS keychain via keyring's `v1` feature.
 [target.'cfg(not(target_os = "android"))'.dependencies]
