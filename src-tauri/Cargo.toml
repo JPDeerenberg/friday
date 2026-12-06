@@ -1,6 +1,6 @@
 [package]
 name = "friday"
-version = "2.25.0"
+version = "2.25.1"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -78,7 +78,7 @@ tauri-plugin-deep-link = "2"
 # ignores debug_assertions for dep selection, hence the explicit feature.)
 tauri-plugin-mcp-bridge = { version = "0.13", optional = true }
 jni = "0.21.1"
-dirs = "6"
+dirs = "7"
 async-trait = "0.1"
 # Attachment text extraction for the AI `read_attachment_text` tool.
 # pdf-extract is pure-Rust (MIT), pulls in lopdf/cff-parser/postscript.
@@ -89,7 +89,7 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # (acquire_refresh_lock in client.rs). Uses flock(2) on Unix (incl. Android)
 # instead of the recently-stabilized std::fs::File::lock — well-tested
 # cross-platform behavior, called via UFCS since std has an inherent `lock`.
-fs4 = "0.13"
+fs4 = "1.1"
 
 # Desktop (Linux/Windows/macOS): OS keychain via keyring's `v1` feature.
 [target.'cfg(not(target_os = "android"))'.dependencies]

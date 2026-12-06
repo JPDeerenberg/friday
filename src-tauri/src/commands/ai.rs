@@ -3168,6 +3168,7 @@ mod tests {
                     name: "t".to_string(),
                     arguments: serde_json::json!({}),
                     status: crate::ai::providers::ToolCallStatus::Pending,
+                    thought_signature: None,
                 }]),
             },
             AiMessage {

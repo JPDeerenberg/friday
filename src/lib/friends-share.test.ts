@@ -293,6 +293,23 @@ describe("building from the agenda", () => {
     const decoded = await decodeSnapshot(await encodeSnapshot(snap));
     assert.deepEqual(decoded.lessons[0], snap.lessons[0]);
   });
+  it("unescapes HTML entities once, never twice", () => {
+    const snap = buildSnapshot({
+      id: "a1b2c3d4",
+      name: "Anna",
+      windowStart: WS,
+      events: [
+        event({
+          Id: 1,
+          InfoType: 1,
+          Inhoud: "<p>A &amp;lt; B &amp;amp; C</p>",
+        }),
+      ],
+    });
+    // &amp; is unescaped last, so `&amp;lt;` stays literal `&lt;` instead of
+    // becoming `<` (CodeQL js/double-escaping).
+    assert.equal(snap.lessons[0].homework, "A &lt; B &amp; C");
+  });
   it("converts back to absolute local times", () => {
     const snap = buildSnapshot({
       id: "a1b2c3d4",

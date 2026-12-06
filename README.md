@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="Licentie: MIT" /></a>
-  <img src="https://img.shields.io/badge/versie-2.25.0-blue" alt="Versie 2.25.0" />
+  <img src="https://img.shields.io/badge/versie-2.25.1-blue" alt="Versie 2.25.1" />
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android%20%7C%20Web-6f42c1" alt="Windows, Linux, Android en web" />
 </p>
 

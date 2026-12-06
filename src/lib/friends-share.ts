@@ -263,18 +263,22 @@ function cleanSubject(name: string): string {
 }
 
 function plainText(value: string | undefined | null): string {
-  return (value ?? "")
-    .replace(/<br\s*\/?>/gi, " ")
-    .replace(/<\/(p|div|li|tr)>/gi, " ")
-    .replace(/<[^>]*>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&#39;/gi, "'")
-    .replace(/&quot;/gi, '"')
-    .replace(/\s+/g, " ")
-    .trim();
+  return (
+    (value ?? "")
+      .replace(/<br\s*\/?>/gi, " ")
+      .replace(/<\/(p|div|li|tr)>/gi, " ")
+      .replace(/<[^>]*>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&#39;/gi, "'")
+      .replace(/&quot;/gi, '"')
+      // Ampersand goes last: unescaping it first would turn `&amp;lt;` into
+      // `<` (double-unescape), which CodeQL flags as js/double-escaping.
+      .replace(/&amp;/gi, "&")
+      .replace(/\s+/g, " ")
+      .trim()
+  );
 }
 
 function cleanText(value: string | undefined | null, max: number): string {

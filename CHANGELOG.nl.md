@@ -2,6 +2,17 @@
 
 Deze changelog is voor leerlingen geschreven. Nieuwe versies staan bovenaan.
 
+## 2.25.1
+
+Onderhoudsrelease met beveiligings- en bibliotheekupdates. Deze versie bevat ook
+alle verbeteringen uit 2.25.0: demo-modus, meldingen op de desktop en in de
+browser, een betere offline-modus en een kleinere Android-app.
+
+### Opgelost
+
+- **Veiliger roosters delen.** HTML-tekens in huiswerk en notities worden nog maar één keer uitgepakt, zodat een gedeelde link geen dubbele HTML-entities kan tonen.
+- **Bijgewerkte bibliotheken.** De frontend en de Rust-backend gebruiken weer de nieuwste veilige versies, en de release-acties zijn bijgewerkt.
+
 ## 2.25.0
 
 De grote opruim- en verbeterupdate: Friday is kleiner, veiliger en werkt op meer plekken.
