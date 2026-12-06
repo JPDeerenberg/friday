@@ -1,11 +1,219 @@
 use async_trait::async_trait;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::super::tools::ToolDef;
 use super::*;
 
 /// OpenAI-compatible provider (also works with Groq, DeepSeek, OpenRouter, Ollama).
 pub struct OpenAiProvider;
+
+/// Groq's gpt-oss models are capped at 8,000 tokens per minute. Keep the
+/// input target below that after reserving room for the output.
+const GROQ_INPUT_TOKEN_CAP: u64 = 8000;
+/// Groq rejects large output requests on small models; 2048 is the safe cap.
+const GROQ_MAX_OUTPUT_TOKENS: usize = 2048;
+
+fn host_of(base_url: &str) -> Option<String> {
+    url::Url::parse(base_url).ok().and_then(|u| {
+        u.host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+    })
+}
+
+fn is_groq(base_url: &str) -> bool {
+    host_of(base_url).as_deref() == Some("api.groq.com")
+}
+
+fn is_opencode(base_url: &str) -> bool {
+    host_of(base_url)
+        .map(|h| h == "opencode.ai" || h.ends_with(".opencode.ai"))
+        .unwrap_or(false)
+}
+
+/// Stable `ses_<32hex>` id from the base URL + first user content. OpenCode's
+/// proxy requires `x-opencode-session`; using a deterministic value means a
+/// retry of the same turn reuses the session instead of failing again.
+fn hash_session_seed(seed: &str) -> String {
+    use std::fmt::Write;
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        let _ = write!(hex, "{:02x}", byte);
+    }
+    format!("ses_{hex}")
+}
+
+/// Explicit per-chat id when the frontend supplied one; otherwise the
+/// deterministic fallback. Returns `None` for every other provider.
+fn opencode_session_id(config: &AiConfig, messages: &[AiMessage]) -> Option<String> {
+    if !is_opencode(&config.base_url) {
+        return None;
+    }
+    if let Some(id) = config
+        .chat_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_string());
+    }
+    let first_user = messages
+        .iter()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    let seed = format!("{}\n{}", config.base_url.trim_end_matches('/'), first_user);
+    Some(hash_session_seed(&seed))
+}
+
+/// Header pair for OpenCode requests (chat, stream and model listing).
+fn opencode_session_header(
+    config: &AiConfig,
+    messages: &[AiMessage],
+) -> Option<(&'static str, String)> {
+    opencode_session_id(config, messages).map(|id| ("x-opencode-session", id))
+}
+
+/// Estimated tokens of the parts Groq counts against its per-minute cap:
+/// system prompt + history (messages) and tool definitions.
+fn wire_input_tokens(body: &Value) -> u64 {
+    let messages = body
+        .get("messages")
+        .map(|v| serde_json::to_string(v).unwrap_or_default())
+        .unwrap_or_default();
+    let tools = body
+        .get("tools")
+        .map(|v| serde_json::to_string(v).unwrap_or_default())
+        .unwrap_or_default();
+    estimate_tokens_chars(&messages) + estimate_tokens_chars(&tools)
+}
+
+/// Mirror of the `ai-loop.ts` orphan-tool guard after a wire-boundary trim:
+/// an assistant message may only keep the tool ids it declares, and every
+/// tool result must have a preceding call. Blank assistant messages without
+/// calls are dropped too (strict providers reject them).
+fn sanitize_wire_messages(messages: &mut Vec<Value>) {
+    let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(messages.len());
+    for msg in messages.drain(..) {
+        match msg.get("role").and_then(Value::as_str).unwrap_or("") {
+            "assistant" => {
+                let mut declared = 0usize;
+                if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        if let Some(id) = call.get("id").and_then(Value::as_str) {
+                            if !id.is_empty() {
+                                known.insert(id.to_string());
+                                declared += 1;
+                            }
+                        }
+                    }
+                }
+                let has_content = msg
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(|c| !c.trim().is_empty())
+                    .unwrap_or(false);
+                if has_content || declared > 0 {
+                    out.push(msg);
+                }
+            }
+            "tool" => {
+                let id = msg
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !id.is_empty() && known.contains(id) {
+                    out.push(msg);
+                }
+            }
+            _ => out.push(msg),
+        }
+    }
+    *messages = out;
+}
+
+/// Trim a Groq request at the wire boundary: oldest history first (with the
+/// orphan guard), then tool definitions, then the system prompt. One pass, no
+/// retry loop; the cap is `~8000 - max_tokens` input tokens.
+fn fit_wire_budget(body: &mut Value, budget_tokens: u64) {
+    if wire_input_tokens(body) <= budget_tokens {
+        return;
+    }
+    // 1. Drop the oldest non-system history message until it fits.
+    loop {
+        if wire_input_tokens(body) <= budget_tokens {
+            break;
+        }
+        let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+            break;
+        };
+        let non_system = messages
+            .iter()
+            .filter(|m| m.get("role").and_then(Value::as_str) != Some("system"))
+            .count();
+        // Never drop the current question: shrink tools/system instead.
+        if non_system <= 1 {
+            break;
+        }
+        let Some(index) = messages
+            .iter()
+            .position(|m| m.get("role").and_then(Value::as_str) != Some("system"))
+        else {
+            break;
+        };
+        messages.remove(index);
+        sanitize_wire_messages(messages);
+    }
+    // 2. Drop the least-important (last) tool definitions.
+    loop {
+        if wire_input_tokens(body) <= budget_tokens {
+            break;
+        }
+        let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
+            break;
+        };
+        if tools.pop().is_none() {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("tools");
+                obj.remove("tool_choice");
+                obj.remove("parallel_tool_calls");
+            }
+            break;
+        }
+    }
+    // 3. Last resort: shorten the system prompt itself.
+    while wire_input_tokens(body) > budget_tokens {
+        let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+            break;
+        };
+        let Some(system) = messages
+            .iter_mut()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+            .max_by_key(|m| {
+                m.get("content")
+                    .and_then(Value::as_str)
+                    .map(|c| c.chars().count())
+                    .unwrap_or(0)
+            })
+        else {
+            break;
+        };
+        let content = system
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let chars = content.chars().count();
+        if chars <= 1 {
+            break;
+        }
+        let keep = chars * 4 / 5;
+        let cut: String = content.chars().take(keep).collect();
+        system["content"] = Value::String(format!("{cut}… (ingekort)"));
+    }
+}
 
 /// Build the `/chat/completions` URL + JSON body (shared by chat/stream).
 fn build_request_body(
@@ -100,10 +308,18 @@ fn build_request_body(
 
     let profile =
         crate::ai::profile::pick_profile(config.provider.as_key(), &config.model, &config.ai_mode);
+    let groq = is_groq(&config.base_url);
+    // gpt-oss on Groq lives in an 8,000 TPM budget; cap the output and trim
+    // the request before the first wire call instead of waiting for a 413.
+    let max_tokens = if groq {
+        profile.max_tokens.min(GROQ_MAX_OUTPUT_TOKENS)
+    } else {
+        profile.max_tokens
+    };
     let mut request_body = serde_json::json!({
         "model": config.model,
         "messages": chat_messages,
-        "max_tokens": profile.max_tokens,
+        "max_tokens": max_tokens,
         "temperature": profile.temperature,
     });
 
@@ -118,6 +334,10 @@ fn build_request_body(
     }
     if stream {
         request_body["stream"] = serde_json::Value::Bool(true);
+    }
+    if groq {
+        let budget = GROQ_INPUT_TOKEN_CAP.saturating_sub(max_tokens as u64);
+        fit_wire_budget(&mut request_body, budget);
     }
     (url, request_body)
 }
@@ -209,7 +429,7 @@ fn apply_stream_delta(
 impl AiProvider for OpenAiProvider {
     async fn validate_key(&self, config: &AiConfig) -> Result<bool, String> {
         let url = format!("{}/models", config.base_url.trim_end_matches('/'));
-        let client = crate::tls::new_client();
+        let client = super::ai_http_client();
         let resp = client
             .get(&url)
             .header("Authorization", format!("Bearer {}", config.api_key))
@@ -221,10 +441,14 @@ impl AiProvider for OpenAiProvider {
 
     async fn list_models(&self, config: &AiConfig) -> Result<Vec<String>, String> {
         let url = format!("{}/models", config.base_url.trim_end_matches('/'));
-        let client = crate::tls::new_client();
-        let resp = client
+        let client = super::ai_http_client();
+        let mut request = client
             .get(&url)
-            .header("Authorization", format!("Bearer {}", config.api_key))
+            .header("Authorization", format!("Bearer {}", config.api_key));
+        if let Some((name, value)) = opencode_session_header(config, &[]) {
+            request = request.header(name, value);
+        }
+        let resp = request
             .send()
             .await
             .map_err(|e| format!("Verbinding mislukt: {}", e))?;
@@ -257,12 +481,16 @@ impl AiProvider for OpenAiProvider {
         tools: &[ToolDef],
     ) -> Result<AiChatResult, String> {
         let (url, request_body) = build_request_body(config, messages, tools, false);
-        let client = crate::tls::new_client();
+        let client = super::ai_http_client();
 
-        let response = client
+        let mut request = client
             .post(&url)
             .header("Authorization", format!("Bearer {}", config.api_key))
-            .header("Content-Type", "application/json")
+            .header("Content-Type", "application/json");
+        if let Some((name, value)) = opencode_session_header(config, messages) {
+            request = request.header(name, value);
+        }
+        let response = request
             .json(&request_body)
             .send()
             .await
@@ -329,6 +557,7 @@ impl AiProvider for OpenAiProvider {
                     name,
                     arguments,
                     status: ToolCallStatus::Pending,
+                    thought_signature: None,
                 });
             }
         }
@@ -349,13 +578,17 @@ impl AiProvider for OpenAiProvider {
     ) -> Result<AiChatResult, String> {
         use futures::StreamExt;
         let (url, request_body) = build_request_body(config, messages, tools, true);
-        let client = crate::tls::new_client();
+        let client = super::ai_http_client();
 
-        let mut response = client
+        let mut request = client
             .post(&url)
             .header("Authorization", format!("Bearer {}", config.api_key))
             .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream")
+            .header("Accept", "text/event-stream");
+        if let Some((name, value)) = opencode_session_header(config, messages) {
+            request = request.header(name, value);
+        }
+        let mut response = request
             .json(&request_body)
             .send()
             .await
@@ -439,6 +672,7 @@ impl AiProvider for OpenAiProvider {
                 name: c.name,
                 arguments,
                 status: ToolCallStatus::Pending,
+                thought_signature: None,
             });
         }
 
@@ -465,6 +699,7 @@ mod tests {
             ai_notes_ai_can_edit: true,
             ai_notes_use_in_chats: true,
             ai_mode: "auto".to_string(),
+            chat_session_id: None,
         }
     }
 
@@ -476,6 +711,133 @@ mod tests {
         assert!(url.ends_with("/chat/completions"));
         assert_eq!(streamed["stream"], true);
         assert_eq!(streamed["model"], "gpt-4.1-mini");
+    }
+
+    #[test]
+    fn groq_caps_output_and_trims_to_tpm_budget() {
+        let mut cfg = test_config();
+        cfg.base_url = "https://api.groq.com/openai/v1".to_string();
+        cfg.provider = AiProviderType::OpenAICompatible;
+        cfg.model = "openai/gpt-oss-120b".to_string();
+        let mut msgs = vec![AiMessage::simple("system", "s")];
+        for i in 0..20 {
+            msgs.push(AiMessage::simple(
+                "user",
+                format!("{i} {}", "x".repeat(4000)),
+            ));
+        }
+        msgs.push(AiMessage::simple("user", "laatste vraag"));
+        let tools = vec![ToolDef {
+            name: "get_grades".to_string(),
+            pack: "grades".to_string(),
+            description: "d".to_string(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }];
+        let (_, body) = build_request_body(&cfg, &msgs, &tools, false);
+        let max_tokens = body["max_tokens"].as_u64().unwrap();
+        assert_eq!(max_tokens, 768, "lite profile max_tokens is the lower cap");
+        assert!(
+            wire_input_tokens(&body) <= GROQ_INPUT_TOKEN_CAP - max_tokens,
+            "input trimmed to the gpt-oss TPM budget"
+        );
+        // The newest user message survives trimming.
+        let wire = body["messages"].as_array().unwrap();
+        assert_eq!(wire.last().unwrap()["content"], "laatste vraag");
+    }
+
+    #[test]
+    fn non_groq_keeps_profile_max_tokens() {
+        let mut cfg = test_config();
+        cfg.ai_mode = "full".to_string();
+        let huge: Vec<AiMessage> = (0..20)
+            .map(|i| AiMessage::simple("user", format!("{i} {}", "x".repeat(4000))))
+            .collect();
+        let (_, body) = build_request_body(&cfg, &huge, &[], false);
+        assert_eq!(body["max_tokens"], 8192);
+        assert_eq!(body["messages"].as_array().unwrap().len(), huge.len());
+    }
+
+    #[test]
+    fn groq_trim_keeps_tool_results_with_their_call() {
+        let mut cfg = test_config();
+        cfg.base_url = "https://api.groq.com/openai/v1".to_string();
+        cfg.provider = AiProviderType::OpenAICompatible;
+        cfg.model = "gpt-oss-20b".to_string();
+        let mut msgs = vec![AiMessage::simple("system", "s")];
+        msgs.push(AiMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            tool_call_id: None,
+            name: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "c1".to_string(),
+                name: "get_grades".to_string(),
+                arguments: serde_json::json!({}),
+                status: ToolCallStatus::Pending,
+                thought_signature: None,
+            }]),
+        });
+        msgs.push(AiMessage {
+            role: "tool".to_string(),
+            content: "{}".to_string(),
+            tool_call_id: Some("c1".to_string()),
+            name: Some("get_grades".to_string()),
+            tool_calls: None,
+        });
+        for i in 0..20 {
+            msgs.push(AiMessage::simple(
+                "user",
+                format!("{i} {}", "x".repeat(4000)),
+            ));
+        }
+        let (_, body) = build_request_body(&cfg, &msgs, &[], false);
+        let wire = body["messages"].as_array().unwrap();
+        let mut known = std::collections::HashSet::new();
+        for msg in wire {
+            match msg["role"].as_str() {
+                Some("assistant") => {
+                    if let Some(calls) = msg["tool_calls"].as_array() {
+                        for call in calls {
+                            if let Some(id) = call["id"].as_str() {
+                                known.insert(id.to_string());
+                            }
+                        }
+                    }
+                }
+                Some("tool") => {
+                    let id = msg["tool_call_id"].as_str().unwrap_or("");
+                    assert!(known.contains(id), "orphan tool result survived trim");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn opencode_session_header_is_stable_and_scoped() {
+        let mut cfg = test_config();
+        cfg.base_url = "https://opencode.ai/zen/v1".to_string();
+        let msgs = vec![AiMessage::simple("user", "hoi")];
+        let (name, id) = opencode_session_header(&cfg, &msgs).expect("opencode header");
+        assert_eq!(name, "x-opencode-session");
+        assert!(id.starts_with("ses_"));
+        assert_eq!(id.len(), 36);
+        assert!(id[4..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            id,
+            opencode_session_header(&cfg, &msgs).unwrap().1,
+            "retry reuses the same session"
+        );
+        let other = vec![AiMessage::simple("user", "andere vraag")];
+        assert_ne!(id, opencode_session_header(&cfg, &other).unwrap().1);
+        cfg.chat_session_id = Some("ses_chat_123".to_string());
+        assert_eq!(
+            opencode_session_header(&cfg, &msgs).unwrap().1,
+            "ses_chat_123"
+        );
+        cfg.base_url = "https://api.openai.com/v1".to_string();
+        assert!(opencode_session_header(&cfg, &msgs).is_none());
+        assert!(is_opencode("https://api.opencode.ai/v1"));
     }
 
     #[test]
@@ -502,18 +864,21 @@ mod tests {
                         name: "get_grades".to_string(),
                         arguments: serde_json::json!({}),
                         status: ToolCallStatus::Pending,
+                        thought_signature: None,
                     },
                     ToolCall {
                         id: "c1".to_string(),
                         name: "get_messages".to_string(),
                         arguments: serde_json::json!({}),
                         status: ToolCallStatus::Pending,
+                        thought_signature: None,
                     },
                     ToolCall {
                         id: "".to_string(),
                         name: "".to_string(),
                         arguments: serde_json::json!({}),
                         status: ToolCallStatus::Pending,
+                        thought_signature: None,
                     },
                 ]),
             },

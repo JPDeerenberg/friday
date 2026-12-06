@@ -26,6 +26,9 @@
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/Theme.friday"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
         <!-- Keep WorkManager's native sync calls away from Tao's UI process.
              Both processes can use ndk-context, but it may only be initialized
@@ -61,13 +64,11 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="m6loapp" android:host="oauth2redirect" />
             </intent-filter>
-            <!-- m6loapp:// custom scheme for Magister OAuth2 callback -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="m6loapp" />
-            </intent-filter>
+            <!-- The hostless m6loapp filter was removed: callbacks are always
+                 m6loapp://oauth2redirect and the generated filter below covers
+                 it. A hostless filter lets any app on the device claim the
+                 scheme. PKCE (S256), a random state and a one-time nonce are
+                 verified in magister-core/src/auth.rs. -->
             <!-- https://fridayapp.nl/#friend=… is declared in tauri.conf.json
                  (plugins.deep-link.mobile), which generates the App Link filter
                  with autoVerify + static/.well-known/assetlinks.json below. -->
@@ -93,7 +94,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" />
                 <data android:host="fridayapp.nl" />
-                
+                <data android:path="/" />
                 
                 
                 
@@ -114,7 +115,7 @@
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -124,7 +125,7 @@
         <receiver
             android:name=".BatteryReceiver"
             android:enabled="true"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.DEVICE_STORAGE_LOW" />
                 <action android:name="android.intent.action.DEVICE_STORAGE_OK" />

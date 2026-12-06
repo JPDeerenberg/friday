@@ -26,8 +26,10 @@
     getProfilePicture,
     handleAuthCallback,
     logout,
+    getSyncHealth,
     type RestoreSessionStatus,
   } from "#lib/api.ts";
+  import { syncHealthBanner } from "#lib/sync-health.ts";
   import { getCurrent as getCurrentDeepLink } from "@tauri-apps/plugin-deep-link";
   import { getAiConfig } from "#lib/ai.ts";
   import { navIcon } from "#lib/icons.ts";
@@ -39,7 +41,6 @@
     springIn,
   } from "#lib/motion.ts";
   import { setUiHapticsEnabled } from "#lib/card-feedback.ts";
-  import AIAssistant from "#lib/components/AIAssistant.svelte";
   import BottomNav from "#lib/components/BottomNav.svelte";
   import IconButton from "#lib/components/IconButton.svelte";
   import LoadingIndicator from "#lib/components/LoadingIndicator.svelte";
@@ -51,13 +52,23 @@
     clearOffline,
     loadIdentity,
     loadLastSyncAt,
+    noteServerRecovered,
     offlineStatus,
     saveIdentity,
     setOfflineEnabled,
   } from "#lib/offline.ts";
   import { runOfflineSync } from "#lib/offline-sync.ts";
+  import {
+    resetWebCircuit,
+    serverEpoch,
+    webCircuit,
+  } from "#lib/web-circuit.ts";
+  import { probeWebServerHealth } from "#lib/backend.ts";
   import CalendarChangesDialog from "#lib/components/CalendarChangesDialog.svelte";
   import QuestToast from "#lib/components/QuestToast.svelte";
+  import AIAssistant from "#lib/components/AIAssistant.svelte";
+  import Onboarding from "#lib/components/Onboarding.svelte";
+  import WhatsNewSheet from "#lib/components/WhatsNewSheet.svelte";
   import { offerFriendLink, pendingFriendLink } from "#lib/friends-store.ts";
   import { scheduleAutoSync, stopAutoSync } from "#lib/sync-service.ts";
   import {
@@ -68,14 +79,35 @@
     clearGradeMemory,
     setHiddenGradeRestore,
   } from "#lib/hidden-grades.ts";
+  import {
+    getDefaultNotifyAdapter,
+    isAndroidTauri,
+  } from "#lib/notify-adapters.ts";
+  import {
+    clearNotifyState,
+    createLiveNotifyEngine,
+    notifySettingsFromUserSettings,
+    type NotifyEngine,
+  } from "#lib/notify-engine.ts";
+  import {
+    enterDemo,
+    exitDemo,
+    isDemoMode,
+    isDemoUrl,
+  } from "#lib/demo-mode.ts";
+  import DemoBanner from "#lib/components/DemoBanner.svelte";
 
   let { children } = $props();
 
+  // Demo mode (D6): fake data, in-memory storage, no network. Demo never runs
+  // offline sync, notifications, update checks or native invoke paths.
+  const demo = isDemoMode();
+
   // Offline-opslag moet al aan/uit staan vóór de eerste api-aanroep.
-  setOfflineEnabled(get(userSettings).offlineStorage !== false);
-  let offlineWasOn = get(userSettings).offlineStorage !== false;
+  setOfflineEnabled(!demo && get(userSettings).offlineStorage !== false);
+  let offlineWasOn = !demo && get(userSettings).offlineStorage !== false;
   $effect(() => {
-    const on = $userSettings.offlineStorage !== false;
+    const on = !demo && $userSettings.offlineStorage !== false;
     setOfflineEnabled(on);
     if (offlineWasOn && !on) void clearOffline(); // uitzetten wist de kopie
     if (!offlineWasOn && on && $personId)
@@ -87,6 +119,7 @@
   $effect(() => {
     const pid = $personId;
     void $resumedAt;
+    if (demo) return;
     if (pid != null) scheduleAutoSync(pid);
     else if (!$isLoggedIn) stopAutoSync();
   });
@@ -103,6 +136,7 @@
 
   /** Bewaar wie er is ingelogd, zodat de app ook zonder internet kan starten. */
   async function rememberIdentity() {
+    if (demo) return;
     const pid = get(personId);
     if (!pid) return;
     await saveIdentity({
@@ -140,6 +174,7 @@
   /** Na (her)verbinden: bewaar alles opnieuw, met een kleine pauze zodat de
    * pagina zelf eerst kan laden. */
   function scheduleOfflineSync(delayMs = 4000) {
+    if (demo) return;
     setTimeout(() => {
       const pid = get(personId);
       if (pid && get(isLoggedIn)) void runOfflineSync(pid);
@@ -150,11 +185,112 @@
   let mobileSidebarOpen = $state(false);
   let aiConfigured = $state(false);
   let restoreState = $state<RestoreSessionStatus | null>(null);
+  /** Compact "Meldingen komen te laat?" hint (E1f); null when healthy. */
+  let syncBanner = $state<string | null>(null);
+  /** navigator.onLine === false (los van de API-breaker). */
+  let browserOffline = $state(
+    typeof navigator !== "undefined" ? navigator.onLine === false : false,
+  );
+  /** Eén offline-banner voor browser-offline én server-down. */
+  let showOfflineBanner = $derived(
+    !demo &&
+      $isLoggedIn &&
+      (browserOffline || $webCircuit.status === "open" || $offlineStatus.stale),
+  );
+  /** "Laatst bijgewerkt" van de huidige pagina, met globale fallback. */
+  let offlineBannerAt = $derived(
+    $offlineStatus.pages[$currentPage] ?? $offlineStatus.savedAt,
+  );
+
+  function offlineBannerTime(ts: number | null): string {
+    if (!ts) return "nog niet bijgewerkt";
+    return new Date(ts).toLocaleString("nl-NL", {
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  // Zolang de breaker open is: precies op de geplande tijd één health-probe.
+  // Bij succes sluit de breaker, telt serverEpoch op en verversen pagina's.
+  $effect(() => {
+    if ($webCircuit.status !== "open") return;
+    const due = $webCircuit.nextProbeAt || Date.now();
+    const delay = Math.max(500, due - Date.now());
+    const timer = setTimeout(() => {
+      void probeWebServerHealth();
+    }, delay);
+    return () => clearTimeout(timer);
+  });
+
+  // Server terug: forceer een live-first verversing van de zichtbare pagina.
+  let seenServerEpoch = 0;
+  $effect(() => {
+    const epoch = $serverEpoch;
+    if (epoch === seenServerEpoch) return;
+    seenServerEpoch = epoch;
+    noteServerRecovered();
+    resumedAt.set(Date.now());
+  });
+  /** Shared desktop/web notification engine; null on Android and before mount. */
+  let notifyEngine: NotifyEngine | null = null;
+  let stopNotifyAdapter: (() => void) | null = null;
+
+  /**
+   * Refresh the background-sync hint. Deliberately silent: this is a hint, not
+   * an error path, and desktop/web report `supported: false` (no banner).
+   */
+  async function refreshSyncHealth() {
+    try {
+      syncBanner = syncHealthBanner(await getSyncHealth(), Date.now());
+    } catch {
+      syncBanner = null;
+    }
+  }
 
   // Web build (no Tauri runtime): session lives in IndexedDB and auth is the
   // password form. Every Tauri-only call below (deep links, listeners,
   // invoke-based restore) is branched on this — desktop behavior unchanged.
-  const isTauri = typeof window !== "undefined" && !!(window as any).__TAURI__;
+  // Demo always takes the web transport, also inside the native shell.
+  const isTauri =
+    !demo && typeof window !== "undefined" && !!(window as any).__TAURI__;
+
+  // Desktop lifecycle settings live in localStorage (`userSettings`) but the
+  // window/tray behavior lives in Rust and the autostart plugin. Remember the
+  // last applied value: the store notifies on every unrelated settings write.
+  const isDesktopTauri = isTauri && !isAndroidTauri();
+  let appliedCloseToTray: boolean | null = null;
+  let appliedStartAtLogin: boolean | null = null;
+  $effect(() => {
+    if (!isDesktopTauri) return;
+    const enabled = $userSettings.notifyCloseToTray === true;
+    if (appliedCloseToTray === enabled) return;
+    appliedCloseToTray = enabled;
+    invoke("set_close_to_tray", { enabled }).catch((e) =>
+      console.warn("[Notify] close-to-tray setting failed", e),
+    );
+  });
+  $effect(() => {
+    if (!isDesktopTauri) return;
+    const enabled = $userSettings.notifyStartAtLogin === true;
+    if (appliedStartAtLogin === enabled) return;
+    appliedStartAtLogin = enabled;
+    void import("@tauri-apps/plugin-autostart")
+      .then(async (autostart) => {
+        const current = await autostart.isEnabled().catch(() => false);
+        if (current === enabled) return;
+        await (enabled ? autostart.enable() : autostart.disable());
+      })
+      .catch((e) => console.warn("[Notify] autostart setting failed", e));
+  });
+
+  // Start polling right after login (web login does not go through handleLogin).
+  // The engine's own throttle collapses this with the restore/resume ticks.
+  $effect(() => {
+    if ($isLoggedIn && $personId) void notifyEngine?.tick();
+  });
 
   async function checkAiConfig() {
     try {
@@ -179,6 +315,7 @@
     await checkAiConfig();
     await rememberIdentity();
     scheduleOfflineSync(2000);
+    void notifyEngine?.tick();
   }
 
   async function attemptRestore(
@@ -194,6 +331,7 @@
         // subsequent account/person fetches hit a transient network blip.
         // Only restoreSession itself determines 'unavailable' vs 'logged_out'.
         isLoggedIn.set(true);
+        void notifyEngine?.tick();
         // Fetch account info best-effort – failures must NOT flip back to
         // 'unavailable' and hide the UI. Pages will show stale cache via
         // cacheGet fallback when fetchers throw.
@@ -264,6 +402,7 @@
       restoreStatus.set(status as any);
       if (status === "restored") {
         isLoggedIn.set(true);
+        void notifyEngine?.tick();
         try {
           const account = await webRequest("GET", "account?noCache=0");
           accountInfo.set(account as Account);
@@ -330,6 +469,7 @@
     try {
       await logout();
     } catch (_) {}
+    await clearNotifyState();
     isLoggedIn.set(false);
     personId.set(null);
     accountInfo.set(null);
@@ -412,6 +552,34 @@
   });
 
   onMount(() => {
+    if (!demo && !isAndroidTauri()) {
+      // One shared adapter: API test buttons and the engine must register the
+      // same desktop action/focus listener.
+      const adapter = getDefaultNotifyAdapter();
+      notifyEngine = createLiveNotifyEngine(
+        {
+          adapter,
+          personId: () => get(personId),
+          isLoggedIn: () => get(isLoggedIn),
+          isOffline: () =>
+            typeof navigator !== "undefined" && navigator.onLine === false,
+          isAndroid: () => isAndroidTauri(),
+        },
+        () => notifySettingsFromUserSettings(get(userSettings)),
+      );
+      void adapter
+        .onActivate((target) => {
+          if (!target?.page) return;
+          currentPage.set(target.page);
+          mobileSidebarOpen = false;
+        })
+        .then((cleanup) => {
+          stopNotifyAdapter = cleanup;
+        })
+        .catch((e) => console.warn("[Notify] activate listener failed", e));
+      notifyEngine.start();
+      void notifyEngine.tick();
+    }
     // Friend links (QR scan / WhatsApp): https://fridayapp.nl/#friend=… — hand them to
     // the Friends page, which asks before adding anyone. The web app reads the URL
     // itself; the Android/desktop app gets it through the deep-link plugin.
@@ -426,14 +594,25 @@
         }
       }
     };
-    openFriendLink(location.href);
+    // A native deep link with `?demo=1` (e.g. m6loapp://...?demo=1) starts the
+    // demo on the next load. Web and in-app entries set the session flag first.
+    const handleDeepLink = (url: string | null | undefined) => {
+      if (isDemoUrl(url)) {
+        // `?demo=1` on a web URL is already handled by hooks.client before app
+        // start; only a fresh native deep link needs the flag-and-reload.
+        if (!isDemoMode()) enterDemo();
+        return;
+      }
+      openFriendLink(url);
+    };
+    handleDeepLink(location.href);
     const onHashChange = () => openFriendLink(location.href);
     window.addEventListener("hashchange", onHashChange);
     if (isTauri) {
       import("@tauri-apps/plugin-deep-link")
         .then(async (dl) => {
-          (await dl.getCurrent())?.forEach(openFriendLink);
-          await dl.onOpenUrl((urls) => urls.forEach(openFriendLink));
+          (await dl.getCurrent())?.forEach(handleDeepLink);
+          await dl.onOpenUrl((urls) => urls.forEach(handleDeepLink));
         })
         .catch((e) => console.warn("Deep links niet beschikbaar:", e));
 
@@ -455,7 +634,7 @@
       })();
     }
 
-    if (!isTauri) {
+    if (!isTauri && !demo) {
       // Warm-up (web only): Render's free tier sleeps after ~15 min idle and
       // answers 503 while waking (~30-60 s). Pinging /ping fire-and-forget
       // while the user reads/types the login form wins back that head start.
@@ -496,14 +675,22 @@
           .show()
           .catch((e) => console.error("[Layout] window show failed", e));
       };
-      requestAnimationFrame(() => requestAnimationFrame(revealWindow));
-      setTimeout(revealWindow, 300);
+      // Autostart launches with `--hidden` so Friday stays in the tray. Any
+      // failure to ask Rust reveals the window (never trap the user).
+      void invoke<boolean>("get_started_hidden")
+        .catch(() => false)
+        .then((startedHidden) => {
+          if (startedHidden) return;
+          requestAnimationFrame(() => requestAnimationFrame(revealWindow));
+          setTimeout(revealWindow, 300);
+        });
     }
 
     let unlistenCallback: any,
       unlistenSuccess: any,
       unlistenError: any,
-      unlistenBack: any;
+      unlistenBack: any,
+      unlistenNotifyTick: any;
 
     (async () => {
       // This component is the sole owner of processing these events now —
@@ -546,6 +733,19 @@
         });
       }
 
+      // Desktop: JS timers can be throttled in a hidden webview, so Rust emits
+      // a tick every minute. The engine still applies the 15-minute setting
+      // (payload "manual" bypasses it for the tray's "Nu synchroniseren").
+      if (isDesktopTauri) {
+        try {
+          unlistenNotifyTick = await listen<string>("notify-tick", (event) => {
+            void notifyEngine?.tick(event.payload === "manual");
+          });
+        } catch (e) {
+          console.warn("[Notify] tick listener failed", e);
+        }
+      }
+
       // A deep link that arrived before the listener above registered —
       // e.g. a cold start via the OAuth redirect, because Android killed
       // the app while the user was in the browser — is otherwise lost
@@ -584,8 +784,10 @@
           await checkAiConfig();
         } catch (_) {}
         loading = false;
-        // Silent GitHub update check (24h cache) — fire-and-forget, never blocks startup.
-        ensureAutoUpdateCheck().catch(() => {});
+        void refreshSyncHealth();
+        // Silent GitHub update check (24h cache) — fire-and-forget, never blocks
+        // startup. Demo makes zero network calls, so skip it there.
+        if (!demo) ensureAutoUpdateCheck().catch(() => {});
       }
 
       // Resume signal: hidden→visible triggers a non-destructive session
@@ -604,18 +806,31 @@
         resumedAt.set(Date.now());
         scheduleOfflineSync();
         checkNotificationTap();
+        void refreshSyncHealth();
+        void notifyEngine?.tick();
       };
       document.addEventListener("visibilitychange", handleVisibilityChange);
       checkNotificationTap();
       // Internet terug: sessie opnieuw controleren, pagina's verversen en
       // de opslag bijwerken.
       const handleOnline = async () => {
+        browserOffline = false;
+        // Nieuwe verbinding: de breaker mag er weer door, en de pagina's
+        // verversen zodra de sessie is gecontroleerd.
+        resetWebCircuit();
         await attemptRestore(true);
         resumedAt.set(Date.now());
         scheduleOfflineSync(2000);
+        void refreshSyncHealth();
+        void notifyEngine?.tick();
+      };
+      const handleOffline = () => {
+        browserOffline = true;
       };
       window.addEventListener("online", handleOnline);
+      window.addEventListener("offline", handleOffline);
       (window as any).__friday_online_handler = handleOnline;
+      (window as any).__friday_offline_handler = handleOffline;
       void loadLastSyncAt();
       // Store for cleanup
       (window as any).__friday_visibility_handler = handleVisibilityChange;
@@ -644,7 +859,19 @@
     };
     window.addEventListener("popstate", handlePopstate);
 
-    // Disable pinch / double-tap / Ctrl+wheel zoom – app is native, not a webpage.
+    // Zoom policy (D8): the Android app keeps pinch zoom off for a native
+    // feel; web/PWA and desktop allow browser zoom (WCAG 1.4.4). iOS input
+    // zoom is handled by the 16px input rule in app.css.
+    const blockZoom = isAndroidTauri();
+    if (blockZoom && typeof document !== "undefined") {
+      const viewport = document.querySelector('meta[name="viewport"]');
+      if (viewport) {
+        viewport.setAttribute(
+          "content",
+          "width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover",
+        );
+      }
+    }
     const preventZoomWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) e.preventDefault();
     };
@@ -664,22 +891,29 @@
       }
     };
     const preventGesture = (e: Event) => e.preventDefault();
-    window.addEventListener("wheel", preventZoomWheel, { passive: false });
-    window.addEventListener("keydown", preventZoomKey);
-    // iOS Safari legacy gesture events
-    (window as any).addEventListener?.("gesturestart", preventGesture);
-    (window as any).addEventListener?.("gesturechange", preventGesture);
-    (window as any).addEventListener?.("gestureend", preventGesture);
+    if (blockZoom) {
+      window.addEventListener("wheel", preventZoomWheel, { passive: false });
+      window.addEventListener("keydown", preventZoomKey);
+      // iOS Safari legacy gesture events
+      (window as any).addEventListener?.("gesturestart", preventGesture);
+      (window as any).addEventListener?.("gesturechange", preventGesture);
+      (window as any).addEventListener?.("gestureend", preventGesture);
+    }
 
     return () => {
       if (unlistenCallback) unlistenCallback();
       if (unlistenSuccess) unlistenSuccess();
       if (unlistenError) unlistenError();
       if (unlistenBack) unlistenBack();
+      if (unlistenNotifyTick) unlistenNotifyTick();
+      notifyEngine?.stop();
+      stopNotifyAdapter?.();
       const hv = (window as any).__friday_visibility_handler;
       if (hv) document.removeEventListener("visibilitychange", hv);
       const oh = (window as any).__friday_online_handler;
       if (oh) window.removeEventListener("online", oh);
+      const ofh = (window as any).__friday_offline_handler;
+      if (ofh) window.removeEventListener("offline", ofh);
       window.removeEventListener("popstate", handlePopstate);
       window.removeEventListener("wheel", preventZoomWheel);
       window.removeEventListener("keydown", preventZoomKey);
@@ -814,6 +1048,10 @@
   ];
 
   async function handleLogout() {
+    if (demo) {
+      exitDemo();
+      return;
+    }
     try {
       if (isTauri) {
         await logout();
@@ -831,6 +1069,7 @@
     } catch (e) {
       console.error("Logout error:", e);
     }
+    await clearNotifyState();
     isLoggedIn.set(false);
     personId.set(null);
     accountInfo.set(null);
@@ -1062,7 +1301,9 @@
                   /><line x1="21" x2="9" y1="12" y2="12" /></svg
                 >
               </span>
-              <span class="text-label-large">Uitloggen</span>
+              <span class="text-label-large"
+                >{demo ? "Demo verlaten" : "Uitloggen"}</span
+              >
             </button>
           </nav>
         </div>
@@ -1215,7 +1456,9 @@
             >
           </span>
           {#if !sidebarCollapsed}
-            <span class="truncate text-label-medium">Uitloggen</span>
+            <span class="truncate text-label-medium"
+              >{demo ? "Demo verlaten" : "Uitloggen"}</span
+            >
           {/if}
         </button>
 
@@ -1234,7 +1477,10 @@
         ? 'pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0'
         : ''}"
     >
-      {#if $isLoggedIn && $offlineStatus.stale}
+      {#if demo}
+        <DemoBanner />
+      {/if}
+      {#if showOfflineBanner}
         <div
           role="status"
           class="sticky top-0 z-30 flex items-center gap-2 px-4 py-2 bg-amber-500/15 border-b border-amber-500/20 text-amber-300 text-label-medium backdrop-blur"
@@ -1252,11 +1498,44 @@
             /></svg
           >
           <span>
-            Offline — je ziet opgeslagen gegevens{$offlineStatus.savedAt
-              ? ` van ${new Date($offlineStatus.savedAt).toLocaleString("nl-NL", { weekday: "short", hour: "2-digit", minute: "2-digit" })}`
-              : ""}.
+            {#if browserOffline}
+              Offline — je ziet opgeslagen gegevens
+              {offlineBannerAt
+                ? `van ${offlineBannerTime(offlineBannerAt)}`
+                : "zodra ze beschikbaar zijn"}.
+            {:else}
+              Server niet bereikbaar:
+              {offlineBannerAt
+                ? `laatst bijgewerkt ${offlineBannerTime(offlineBannerAt)}`
+                : "nog geen gegevens bewaard"}. Je kunt lezen; wijzigingen
+              worden tijdelijk geblokkeerd.
+            {/if}
           </span>
         </div>
+      {/if}
+      {#if $isLoggedIn && syncBanner && !showOfflineBanner}
+        <button
+          type="button"
+          class="sticky top-0 z-30 w-full flex items-center gap-2 px-4 py-2 bg-amber-500/15 border-b border-amber-500/20 text-amber-300 text-label-medium backdrop-blur text-left"
+          onclick={() => {
+            currentPage.set("settings");
+            syncBanner = null;
+          }}
+        >
+          <svg
+            class="w-4 h-4 shrink-0"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.5"
+            ><path d="M12 8v4" /><circle cx="12" cy="16" r="1" /><circle
+              cx="12"
+              cy="12"
+              r="10"
+            /></svg
+          >
+          <span>{syncBanner}</span>
+        </button>
       {/if}
       {@render children()}
     </main>
@@ -1269,6 +1548,11 @@
     <!-- AI Assistant floating button (available on all pages when configured) -->
     {#if $isLoggedIn && aiConfigured}
       <AIAssistant />
+    {/if}
+
+    {#if $isLoggedIn && !demo}
+      <Onboarding />
+      <WhatsNewSheet />
     {/if}
 
     <!-- ====== MOBILE: Fixed bottom tab bar ====== -->

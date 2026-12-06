@@ -388,8 +388,9 @@ pub async fn restore_session(
         Ok(None) => return Ok(RestoreSessionStatus::LoggedOut),
         Err(e) => {
             log::warn!(
-                "restore_session: token store unreadable ({}), keeping tokens",
-                e
+                "restore_session: token store unreadable ({}), keeping tokens [{}]",
+                e,
+                crate::client::token_store_diagnostic(&path)
             );
             return Ok(RestoreSessionStatus::Unavailable);
         }

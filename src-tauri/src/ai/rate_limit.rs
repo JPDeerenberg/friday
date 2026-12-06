@@ -51,6 +51,7 @@ pub fn parse(text: &str) -> Option<RateLimitInfo> {
         || lower.contains("tokens per day")
         || lower.contains("requests per minute")
         || lower.contains("requests per day")
+        || lower.contains("resource_exhausted")
         || lower.contains("429"))
     {
         return None;
@@ -79,6 +80,21 @@ pub fn parse(text: &str) -> Option<RateLimitInfo> {
 pub const MAX_RATE_LIMIT_WAIT_MS: u64 = 90_000;
 pub const RATE_LIMIT_DAILY_MESSAGE: &str =
     "Je dagelijkse limiet bij deze provider is bereikt. Probeer het later opnieuw of kies een ander model in de AI-instellingen.";
+pub const RATE_LIMIT_WINDOW_MESSAGE: &str =
+    "De tokenlimiet voor dit moment is bereikt. Wacht ongeveer een minuut en probeer het opnieuw, of kies een zuiniger model in de AI-instellingen.";
+
+/// Stop message for a rate limit that should not be auto-retried: TPD/RPD are
+/// daily limits, and TPM/RPM waits above the automatic ceiling are too long.
+/// `None` means: wait and retry normally. Mirrors `rateLimitMessage` in TS.
+pub fn limit_message(info: &RateLimitInfo) -> Option<&'static str> {
+    let too_long = info.wait_ms.unwrap_or(0) > MAX_RATE_LIMIT_WAIT_MS;
+    match info.kind.as_str() {
+        "tpd" | "rpd" => Some(RATE_LIMIT_DAILY_MESSAGE),
+        "tpm" | "rpm" if too_long => Some(RATE_LIMIT_WINDOW_MESSAGE),
+        "unknown" if too_long => Some(RATE_LIMIT_DAILY_MESSAGE),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -104,6 +120,35 @@ mod tests {
     #[derive(Deserialize)]
     struct Cases {
         cases: Vec<Case>,
+    }
+
+    #[test]
+    fn limit_message_splits_window_and_daily_limits() {
+        let window = RateLimitInfo {
+            kind: "tpm".to_string(),
+            limit: Some(8000),
+            used: Some(9000),
+            requested: Some(9500),
+            wait_ms: Some(120_000),
+        };
+        assert_eq!(limit_message(&window), Some(RATE_LIMIT_WINDOW_MESSAGE));
+        let short = RateLimitInfo {
+            wait_ms: Some(35_000),
+            ..window.clone()
+        };
+        assert_eq!(limit_message(&short), None);
+        let daily = RateLimitInfo {
+            kind: "tpd".to_string(),
+            wait_ms: Some(1_000),
+            ..window
+        };
+        assert_eq!(limit_message(&daily), Some(RATE_LIMIT_DAILY_MESSAGE));
+        let unknown_long = RateLimitInfo {
+            kind: "unknown".to_string(),
+            wait_ms: Some(300_000),
+            ..daily
+        };
+        assert_eq!(limit_message(&unknown_long), Some(RATE_LIMIT_DAILY_MESSAGE));
     }
 
     #[test]

@@ -24,6 +24,7 @@ on:
     paths:
       - "src/**"
       - "static/**"
+      - "site/**"
       - "package.json"
       - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
@@ -47,25 +48,25 @@ jobs:
       VITE_API_URL: ${{ vars.VITE_API_URL || 'https://friday-api-kdz4.onrender.com/api' }}
     steps:
       - name: Checkout source (main)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: source
           fetch-depth: 1
 
       - name: Checkout Pages branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: gh-pages
           path: pages
           fetch-depth: 0
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 9
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
@@ -94,6 +95,10 @@ jobs:
             --exclude='/.nojekyll' \
             --exclude='/CNAME' \
             source/build/ pages/
+          # Static marketing/landing pages live outside the app bundle so they
+          # never ship inside the APK. They are copied after the --delete pass
+          # (which prunes stale app files), so they survive every deploy.
+          rsync -a --exclude='README.md' source/site/ pages/
           # Custom domain — GitHub Pages needs this exact file to serve the
           # apex domain and issue its TLS cert. Idempotent (same content).
           printf 'fridayapp.nl\n' > pages/CNAME

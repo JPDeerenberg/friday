@@ -1,0 +1,910 @@
+<!doctype html>
+<html lang="nl">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Friday — je Magister, als een spel dat je wint</title>
+    <meta
+      name="description"
+      content="Friday is een onofficiële, open-source Magister-app voor rooster, cijfers, berichten en huiswerk. Cijferkaarten, Wrapped, XP en missies. Voor Android, Windows, Linux en web."
+    />
+    <meta name="theme-color" content="#131022" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="robots" content="index,follow" />
+    <link rel="canonical" href="https://fridayapp.nl/welkom/" />
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+
+    <meta property="og:locale" content="nl_NL" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Friday" />
+    <meta
+      property="og:title"
+      content="Friday — je Magister, als een spel dat je wint"
+    />
+    <meta
+      property="og:description"
+      content="Rooster, cijfers, berichten en huiswerk in één Nederlandse app. Cijferkaarten, Wrapped, XP en missies. Open source, zonder advertenties."
+    />
+    <meta property="og:url" content="https://fridayapp.nl/welkom/" />
+    <meta property="og:image" content="https://fridayapp.nl/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Friday — je Magister, als een spel dat je wint"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="Friday — je Magister, als een spel dat je wint"
+    />
+    <meta
+      name="twitter:description"
+      content="Onofficiële open-source Magister-app met cijferkaarten, Wrapped, XP en missies. Voor Android, Windows, Linux en web."
+    />
+    <meta name="twitter:image" content="https://fridayapp.nl/og.png" />
+    <meta
+      name="twitter:image:alt"
+      content="Friday — je Magister, als een spel dat je wint"
+    />
+
+    <link rel="stylesheet" href="welkom.css" />
+  </head>
+  <body>
+    <!--
+      Claim sources (keep in sync with site/README.md):
+      README.md: feature list, install table, privacy summary, MIT, disclaimer.
+      docs/PRIVACY.md: per-platform storage and what leaves the device.
+      docs/INSTALL.md: arm64-only, F-Droid, Obtainium, iPhone PWA steps.
+      src/lib/cards.ts: rarity follows the grade; 7 rarities.
+      src/lib/friends-share.ts + docs/PRIVACY.md: read-only schedule snapshot in the link/QR.
+      src-tauri/gen/android/app/build.gradle.kts: no Play Services, Firebase or ad SDK.
+    -->
+    <svg class="sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-arrow" viewBox="0 0 24 24">
+        <path d="M5 12h14M13 6l6 6-6 6" />
+      </symbol>
+      <symbol id="i-download" viewBox="0 0 24 24">
+        <path d="M12 3v12m0 0 4-4m-4 4-4-4M4 21h16" />
+      </symbol>
+      <symbol id="i-grid" viewBox="0 0 24 24">
+        <path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z" />
+      </symbol>
+      <symbol id="i-cards" viewBox="0 0 24 24">
+        <path d="M8 3h9v14H8zM5 6v15h10" />
+      </symbol>
+      <symbol id="i-calendar" viewBox="0 0 24 24">
+        <path d="M4 6h16v14H4zM8 3v5M16 3v5M4 11h16" />
+      </symbol>
+      <symbol id="i-sparkles" viewBox="0 0 24 24">
+        <path
+          d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"
+        />
+      </symbol>
+      <symbol id="i-calculator" viewBox="0 0 24 24">
+        <path
+          d="M6 3h12v18H6zM9 7h6M9 11h.01M12 11h.01M15 11h.01M9 15h.01M12 15h.01M15 15h.01M9 18h6"
+        />
+      </symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24">
+        <path
+          d="m12 3 7 3v5c0 4.4-2.8 7.7-7 10-4.2-2.3-7-5.6-7-10V6zM8.5 12l2.2 2.2 4.8-4.8"
+        />
+      </symbol>
+      <symbol id="i-scale" viewBox="0 0 24 24">
+        <path d="M12 3v18M7 21h10M5 7h14M5 7l-2 5h4zM19 7l2 5h-4z" />
+      </symbol>
+      <symbol id="i-ban" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8.5" />
+        <path d="m6 18 12-12" />
+      </symbol>
+      <symbol id="i-server" viewBox="0 0 24 24">
+        <path d="M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01" />
+      </symbol>
+      <symbol id="i-check" viewBox="0 0 24 24">
+        <path d="m5 12 4 4L19 6" />
+      </symbol>
+      <symbol id="i-phone" viewBox="0 0 24 24">
+        <path d="M8 3h8v18H8zM11 18h2" />
+      </symbol>
+      <symbol id="i-external" viewBox="0 0 24 24">
+        <path d="M14 4h6v6M20 4l-9 9M19 14v5H5V5h5" />
+      </symbol>
+      <symbol id="i-link" viewBox="0 0 24 24">
+        <path
+          d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"
+        />
+      </symbol>
+      <symbol id="i-info" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 11v6M12 7h.01" />
+      </symbol>
+      <symbol id="i-code" viewBox="0 0 24 24">
+        <path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16" />
+      </symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24">
+        <path d="M6 10h12v10H6zM8 10V7a4 4 0 0 1 8 0v3" />
+      </symbol>
+    </svg>
+
+    <a class="skip-link" href="#inhoud">Direct naar de inhoud</a>
+
+    <header class="site-header">
+      <div class="wrap header-inner">
+        <a class="brand" href="/welkom/" aria-label="Friday — naar boven">
+          <svg
+            class="brand-mark"
+            viewBox="0 0 40 40"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <defs>
+              <linearGradient id="brand-grad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#f0d9ff" />
+                <stop offset="0.55" stop-color="#c084fc" />
+                <stop offset="1" stop-color="#a855f7" />
+              </linearGradient>
+            </defs>
+            <rect width="40" height="40" rx="12" fill="url(#brand-grad)" />
+            <path d="M13 10h15v5h-9v4h8v5h-8v6h-6z" fill="#171025" />
+          </svg>
+          <span>Friday</span>
+        </a>
+        <nav class="site-nav" aria-label="Hoofdnavigatie">
+          <a class="nav-optional" href="#functies">Functies</a>
+          <a class="nav-optional" href="#installeren">Installeren</a>
+          <a class="nav-optional" href="#privacy">Privacy</a>
+          <a class="nav-cta" href="https://fridayapp.nl/">
+            Open Friday
+            <svg class="icon" aria-hidden="true" focusable="false">
+              <use href="#i-arrow" />
+            </svg>
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="inhoud" tabindex="-1">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="wrap hero-grid">
+          <div class="hero-copy">
+            <p class="eyebrow">
+              <span class="eyebrow-dot" aria-hidden="true"></span> Onofficiële
+              Magister-client · open source
+            </p>
+            <h1 id="hero-title">
+              Je Magister,<br />
+              <span class="grad">als een spel dat je wint.</span>
+            </h1>
+            <p class="lede">
+              Rooster, cijfers, berichten en huiswerk in één Nederlandse app.
+              Verzamel cijferkaarten, verdien XP en deel je rooster met
+              vrienden. Zonder advertenties of analytics.
+            </p>
+            <div class="cta-row">
+              <a class="btn btn-primary" href="https://fridayapp.nl/?demo=1">
+                Probeer de demo
+              </a>
+              <a class="btn btn-secondary" href="https://fridayapp.nl/">
+                Open Friday
+                <svg class="icon" aria-hidden="true" focusable="false">
+                  <use href="#i-arrow" />
+                </svg>
+              </a>
+            </div>
+            <p class="demo-note">Demo met fictieve data, geen account nodig.</p>
+            <div class="hero-links">
+              <a href="https://github.com/JPDeerenberg/friday/releases/latest">
+                <svg class="icon" aria-hidden="true" focusable="false">
+                  <use href="#i-download" />
+                </svg>
+                Download APK <span class="quiet">(arm64)</span>
+              </a>
+              <a href="https://fridayapp.nl/fdroid/repo">
+                <svg class="icon" aria-hidden="true" focusable="false">
+                  <use href="#i-grid" />
+                </svg>
+                F-Droid-repo
+              </a>
+            </div>
+            <p class="hero-meta">
+              Open source · MIT-licentie · Android, Windows, Linux en web
+            </p>
+          </div>
+
+          <div class="hero-art" aria-hidden="true">
+            <div class="art-glow"></div>
+            <div class="art-card art-card--back">
+              <span class="art-subject">Wiskunde</span>
+              <span class="art-value">9,6</span>
+              <span class="art-rarity">Mythisch</span>
+            </div>
+            <div class="art-card art-card--main">
+              <div class="art-card-top">
+                <span>Nederlands</span>
+                <span class="art-star">✦</span>
+              </div>
+              <span class="art-value">8,4</span>
+              <span class="art-rarity">Episch</span>
+              <div class="art-card-bottom">Jouw cijfer, als kaart</div>
+            </div>
+            <div class="art-pill art-pill--xp">
+              <span class="xp-dot"></span>
+              <span class="xp-copy"
+                ><strong>Level 14</strong><small>1 240 XP</small></span
+              >
+              <span class="xp-bar"><span></span></span>
+            </div>
+            <div class="art-pill art-pill--wrapped">
+              <svg class="icon" focusable="false">
+                <use href="#i-sparkles" />
+              </svg>
+              Jouw Wrapped
+            </div>
+            <span class="spark spark--one">✦</span>
+            <span class="spark spark--two">✦</span>
+            <span class="spark spark--three">✦</span>
+          </div>
+        </div>
+      </section>
+
+      <div class="wrap">
+        <aside class="notice" aria-label="Onofficiële client">
+          <svg class="icon notice-icon" aria-hidden="true" focusable="false">
+            <use href="#i-info" />
+          </svg>
+          <p>
+            <strong>Onofficieel.</strong> Friday is niet verbonden met,
+            goedgekeurd door of ondersteund door Magister of Iddink. Gebruik kan
+            in strijd zijn met de voorwaarden van je school of van Magister; die
+            afweging en verantwoordelijkheid zijn van jou.
+          </p>
+        </aside>
+      </div>
+
+      <section id="functies" class="section" aria-labelledby="functies-title">
+        <div class="wrap">
+          <header class="section-head">
+            <p class="kicker">Wat Friday anders maakt</p>
+            <h2 id="functies-title">Je schooljaar, met een speelse laag.</h2>
+            <p>
+              Dezelfde Magister-gegevens, maar met cijferkaarten, missies en een
+              AI-assistent die je helpt overzicht te houden. Alles wat je niet
+              gebruikt, kun je laten liggen.
+            </p>
+          </header>
+
+          <div class="feature-grid">
+            <article class="feature">
+              <div class="visual visual--cards" aria-hidden="true">
+                <span class="example-tag">voorbeeld</span>
+                <div class="mini-card mini-card--a">
+                  <span class="mini-subject">Geschiedenis</span>
+                  <strong class="mini-grade">6,8</strong>
+                  <span class="mini-rarity">Zeldzaam</span>
+                </div>
+                <div class="mini-card mini-card--b">
+                  <span class="mini-subject">Nederlands</span>
+                  <strong class="mini-grade">8,4</strong>
+                  <span class="mini-rarity">Episch</span>
+                </div>
+                <div class="mini-card mini-card--c">
+                  <span class="mini-subject">Wiskunde</span>
+                  <strong class="mini-grade">9,6</strong>
+                  <span class="mini-rarity">Mythisch</span>
+                </div>
+                <span class="spark spark--card">✦</span>
+              </div>
+              <div class="feature-body">
+                <h3>Cijfers als kaarten</h3>
+                <p>
+                  Elk cijfer wordt een verzamelkaart. De zeldzaamheid volgt uit
+                  het cijfer zelf, niet uit random loot. Open pakjes, houd je
+                  album bij en laat je mooiste kaarten zien.
+                </p>
+                <ul class="chips" aria-label="Kenmerken">
+                  <li>7 zeldzaamheden</li>
+                  <li>Album</li>
+                  <li>Geen random loot</li>
+                </ul>
+              </div>
+            </article>
+
+            <article class="feature">
+              <div class="visual visual--share" aria-hidden="true">
+                <span class="example-tag">voorbeeld</span>
+                <div class="share-cal">
+                  <div class="share-cal-head">
+                    <span>ma</span><span>di</span><span>wo</span><span>do</span
+                    ><span>vr</span>
+                  </div>
+                  <div class="share-cal-grid">
+                    <span class="slot s1"></span><span class="slot"></span
+                    ><span class="slot s2"></span><span class="slot"></span
+                    ><span class="slot s1"></span> <span class="slot s3"></span
+                    ><span class="slot s2"></span><span class="slot"></span
+                    ><span class="slot s1"></span><span class="slot"></span>
+                    <span class="slot"></span><span class="slot s1"></span
+                    ><span class="slot s3"></span><span class="slot s2"></span
+                    ><span class="slot"></span> <span class="slot s2"></span
+                    ><span class="slot"></span><span class="slot s1"></span
+                    ><span class="slot"></span><span class="slot s3"></span>
+                  </div>
+                </div>
+                <div class="share-link">
+                  <svg class="icon" focusable="false">
+                    <use href="#i-link" />
+                  </svg>
+                  <span>fridayapp.nl/#friend=…</span>
+                </div>
+                <svg class="fake-qr" viewBox="0 0 21 21" focusable="false">
+                  <rect width="21" height="21" rx="2.5" fill="#f6f3ff" />
+                  <g fill="#171025">
+                    <path d="M2 2h6v6H2zm1.5 1.5v3h3v-3z" />
+                    <path d="M13 2h6v6h-6zm1.5 1.5v3h3v-3z" />
+                    <path d="M2 13h6v6H2zm1.5 1.5v3h3v-3z" />
+                    <path
+                      d="M10 3h1v1h-1zm0 2h1v1h-1zm0 2h1v1h-1zM11 4h1v1h-1zm0 2h1v1h-1zM12 3h1v1h-1zm0 3h1v1h-1z"
+                    />
+                    <path
+                      d="M3 10h1v1H3zm2 0h1v1H5zm2 0h1v1H7zm4 0h1v1h-1zm2 0h1v1h-1zm2 0h1v1h-1zm2 0h1v1h-1zM10 11h1v1h-1zm3 0h1v1h-1zm3 0h1v1h-1z"
+                    />
+                    <path
+                      d="M10 13h1v1h-1zm2 0h1v1h-1zm2 0h1v1h-1zm2 0h1v1h-1zm2 0h1v1h-1zM11 14h1v1h-1zm2 0h1v1h-1zm2 0h1v1h-1zm2 0h1v1h-1zm2 0h1v1h-1zM10 16h1v1h-1zm2 0h1v1h-1zm2 0h1v1h-1zm2 0h1v1h-1zM11 17h1v1h-1zm2 0h1v1h-1zm2 0h1v1h-1z"
+                    />
+                  </g>
+                </svg>
+              </div>
+              <div class="feature-body">
+                <h3>Deel je rooster, vergelijk met vrienden</h3>
+                <p>
+                  Stuur je rooster als link of QR-code. Een vriend opent hem en
+                  ziet jullie roosters naast elkaar. Alleen-lezen: de snapshot
+                  zit in de link, niet op een Friday-server.
+                </p>
+                <ul class="chips" aria-label="Kenmerken">
+                  <li>Link of QR</li>
+                  <li>Alleen-lezen</li>
+                  <li>Geen Friday-server</li>
+                </ul>
+              </div>
+            </article>
+
+            <article class="feature">
+              <div class="visual visual--wrapped" aria-hidden="true">
+                <span class="example-tag">voorbeeld</span>
+                <div class="wrapped-card">
+                  <span class="wrapped-kicker">Jouw schooljaar</span>
+                  <strong>Wrapped</strong>
+                  <div class="wrapped-stats">
+                    <span>12 kaarten</span>
+                    <span>Level 14</span>
+                  </div>
+                  <div class="wrapped-bar"><span></span></div>
+                  <span class="wrapped-small"
+                    >Missies · XP · mooiste cijfers</span
+                  >
+                </div>
+                <span class="spark spark--wrapped-a">✦</span>
+                <span class="spark spark--wrapped-b">✦</span>
+              </div>
+              <div class="feature-body">
+                <h3>Wrapped, XP en missies</h3>
+                <p>
+                  Aan het eind van het jaar zie je je schooljaar als verhaal.
+                  Missies en geopende kaarten geven XP voor je seizoensniveau.
+                  Missies kosten nooit XP.
+                </p>
+                <ul class="chips" aria-label="Kenmerken">
+                  <li>Wrapped</li>
+                  <li>Seizoensniveau</li>
+                  <li>Dagelijkse missies</li>
+                </ul>
+              </div>
+            </article>
+
+            <article class="feature">
+              <div class="visual visual--plan" aria-hidden="true">
+                <span class="example-tag">voorbeeld</span>
+                <div class="calc-panel">
+                  <span class="panel-label">Gemiddelde</span>
+                  <strong>7,4</strong>
+                  <div class="slider"><span></span></div>
+                  <span class="panel-note">Simuleer een volgend cijfer</span>
+                </div>
+                <div class="plan-panel">
+                  <span class="panel-label">
+                    <svg class="icon" focusable="false">
+                      <use href="#i-sparkles" />
+                    </svg>
+                    Friday's Plan
+                  </span>
+                  <ul>
+                    <li><span>ma</span> Wiskunde <em>30 min</em></li>
+                    <li><span>di</span> Nederlands <em>25 min</em></li>
+                    <li><span>wo</span> Geschiedenis <em>20 min</em></li>
+                  </ul>
+                </div>
+              </div>
+              <div class="feature-body">
+                <h3>Cijfer-simulator en AI-planning</h3>
+                <p>
+                  Bereken je gemiddelde, simuleer een volgend cijfer of kijk
+                  welk cijfer je nog nodig hebt. Laat Friday daarna een
+                  studieplanning maken: optioneel, met je eigen API-sleutel. Een
+                  bericht sturen of iets in je agenda zetten vraagt eerst om
+                  bevestiging.
+                </p>
+                <ul class="chips" aria-label="Kenmerken">
+                  <li>Gemiddelde</li>
+                  <li>Volgend cijfer</li>
+                  <li>Eigen API-sleutel</li>
+                </ul>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="trust" aria-label="Waarom Friday">
+        <div class="wrap trust-grid">
+          <div class="trust-item">
+            <svg class="icon" aria-hidden="true" focusable="false">
+              <use href="#i-scale" />
+            </svg>
+            <span
+              ><strong>MIT-licentie</strong
+              ><small>Vrij te gebruiken, aan te passen en te delen</small></span
+            >
+          </div>
+          <div class="trust-item">
+            <svg class="icon" aria-hidden="true" focusable="false">
+              <use href="#i-ban" />
+            </svg>
+            <span
+              ><strong>Geen advertenties</strong
+              ><small>Ook geen analytics of trackers</small></span
+            >
+          </div>
+          <div class="trust-item">
+            <svg class="icon" aria-hidden="true" focusable="false">
+              <use href="#i-grid" />
+            </svg>
+            <span
+              ><strong>Geen Google-diensten nodig</strong
+              ><small
+                >Geen Play Services, Firebase of Google-account</small
+              ></span
+            >
+          </div>
+          <div class="trust-item">
+            <svg class="icon" aria-hidden="true" focusable="false">
+              <use href="#i-server" />
+            </svg>
+            <span
+              ><strong>Zelf te hosten</strong
+              ><small>Web-API en frontend zijn open source</small></span
+            >
+          </div>
+          <div class="trust-item">
+            <svg class="icon" aria-hidden="true" focusable="false">
+              <use href="#i-check" />
+            </svg>
+            <span
+              ><strong>Geen Friday-account</strong
+              ><small>De demo heeft straks geen login nodig</small></span
+            >
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="privacy"
+        class="section section--privacy"
+        aria-labelledby="privacy-title"
+      >
+        <div class="wrap">
+          <header class="section-head">
+            <p class="kicker">Privacy, zonder kleine lettertjes</p>
+            <h2 id="privacy-title">Wat er met je gegevens gebeurt.</h2>
+            <p>
+              Friday is open source, dus je kunt zelf in de code zien wat er
+              gebeurt. De kern, eerlijk op een rij:
+            </p>
+          </header>
+
+          <div class="privacy-grid">
+            <article class="privacy-card">
+              <svg class="icon" aria-hidden="true" focusable="false">
+                <use href="#i-phone" />
+              </svg>
+              <h3>Desktop en Android</h3>
+              <p>
+                De app praat rechtstreeks met Magister. Je wachtwoord gaat naar
+                de Magister-login; je tokens blijven in de beveiligde opslag van
+                je toestel. Er is geen Friday-server bij betrokken.
+              </p>
+            </article>
+            <article class="privacy-card">
+              <svg class="icon" aria-hidden="true" focusable="false">
+                <use href="#i-lock" />
+              </svg>
+              <h3>Web en PWA</h3>
+              <p>
+                Je wachtwoord gaat één keer via de stateless Friday-API naar
+                Magister en wordt daar niet opgeslagen. Je tokens en gegevens
+                blijven in je browser, maar leesverzoeken en AI-opdrachten lopen
+                wel via die API.
+              </p>
+            </article>
+            <article class="privacy-card">
+              <svg class="icon" aria-hidden="true" focusable="false">
+                <use href="#i-sparkles" />
+              </svg>
+              <h3>AI, alleen als jij het aanzet</h3>
+              <p>
+                AI is optioneel en gebruikt je eigen API-sleutel. Prompts en
+                geselecteerde schoolgegevens gaan naar de provider die jij
+                kiest. Een bericht sturen of een agenda-afspraak maken vraagt
+                eerst om bevestiging.
+              </p>
+            </article>
+          </div>
+
+          <p class="privacy-foot">
+            De API heeft geen database en geen sessieopslag. Bij self-hosting
+            ziet de beheerder wat de server verwerkt en logt. Lees de volledige
+            <a href="/docs/PRIVACY.md">privacyverklaring per platform</a>
+            <span class="quiet"
+              >(ook op
+              <a
+                href="https://github.com/JPDeerenberg/friday/blob/main/docs/PRIVACY.md"
+                >GitHub</a
+              >)</span
+            >.
+          </p>
+        </div>
+      </section>
+
+      <section id="installeren" class="section" aria-labelledby="install-title">
+        <div class="wrap">
+          <header class="section-head">
+            <p class="kicker">Installeren</p>
+            <h2 id="install-title">Kies je manier van installeren.</h2>
+            <p>
+              Eén app voor Android, Windows, Linux en de browser. Updates komen
+              van GitHub of uit de F-Droid-repo; er is geen appstore-account
+              nodig.
+            </p>
+          </header>
+
+          <div class="install-grid">
+            <article class="install-card install-card--android">
+              <div class="install-head">
+                <svg class="icon" aria-hidden="true" focusable="false">
+                  <use href="#i-phone" />
+                </svg>
+                <h3>Android</h3>
+              </div>
+              <p>
+                Download de APK of voeg de F-Droid-repo toe. Alleen
+                <strong>arm64</strong>; 32-bit telefoons worden niet
+                ondersteund.
+              </p>
+              <div class="install-actions">
+                <a
+                  class="btn btn-small btn-primary"
+                  href="https://github.com/JPDeerenberg/friday/releases/latest"
+                >
+                  <svg class="icon" aria-hidden="true" focusable="false">
+                    <use href="#i-download" />
+                  </svg>
+                  Download APK
+                </a>
+                <a
+                  class="btn btn-small btn-secondary"
+                  href="https://fridayapp.nl/fdroid/repo"
+                >
+                  <svg class="icon" aria-hidden="true" focusable="false">
+                    <use href="#i-grid" />
+                  </svg>
+                  F-Droid-repo
+                </a>
+              </div>
+              <p class="install-small">
+                Ook via
+                <a
+                  href="https://apps.obtainium.imranr.dev/redirect.html?r=obtainium://add/https://github.com/JPDeerenberg/friday"
+                  >Obtainium</a
+                >. Voeg de repo in F-Droid toe via Instellingen → Repositories →
+                <strong>+</strong>.
+              </p>
+            </article>
+
+            <article class="install-card">
+              <div class="install-head">
+                <svg class="icon" aria-hidden="true" focusable="false">
+                  <use href="#i-code" />
+                </svg>
+                <h3>Windows en Linux</h3>
+              </div>
+              <p>
+                Download de installer of AppImage van GitHub Releases. De
+                Windows-build is niet ondertekend, dus SmartScreen kan
+                waarschuwen.
+              </p>
+              <div class="install-actions">
+                <a
+                  class="btn btn-small btn-secondary"
+                  href="https://github.com/JPDeerenberg/friday/releases/latest"
+                >
+                  <svg class="icon" aria-hidden="true" focusable="false">
+                    <use href="#i-download" />
+                  </svg>
+                  GitHub Releases
+                </a>
+              </div>
+              <p class="install-small">
+                Meer uitleg staat in
+                <a
+                  href="https://github.com/JPDeerenberg/friday/blob/main/docs/INSTALL.md"
+                  >docs/INSTALL.md</a
+                >.
+              </p>
+            </article>
+
+            <article class="install-card">
+              <div class="install-head">
+                <svg class="icon" aria-hidden="true" focusable="false">
+                  <use href="#i-calendar" />
+                </svg>
+                <h3>Web en PWA</h3>
+              </div>
+              <p>
+                Open Friday in een moderne browser. Op Android en desktop kun je
+                hem als app op je startscherm of bureaublad zetten.
+              </p>
+              <div class="install-actions">
+                <a
+                  class="btn btn-small btn-primary"
+                  href="https://fridayapp.nl/"
+                >
+                  Open Friday
+                  <svg class="icon" aria-hidden="true" focusable="false">
+                    <use href="#i-arrow" />
+                  </svg>
+                </a>
+              </div>
+              <p class="install-small">
+                Geen installatie nodig. Je tokens en offline cache blijven in je
+                browser.
+              </p>
+            </article>
+
+            <article class="install-card">
+              <div class="install-head">
+                <svg class="icon" aria-hidden="true" focusable="false">
+                  <use href="#i-phone" />
+                </svg>
+                <h3>iPhone en iPad</h3>
+              </div>
+              <p>
+                Er is geen native iOS-app. Gebruik de webversie in Safari en zet
+                hem op je beginscherm:
+              </p>
+              <ol class="steps">
+                <li>Tik op <strong>Deel</strong>.</li>
+                <li>Kies <strong>Zet op beginscherm</strong>.</li>
+                <li>Bevestig met <strong>Voeg toe</strong>.</li>
+              </ol>
+              <div class="install-actions">
+                <a
+                  class="btn btn-small btn-secondary"
+                  href="https://fridayapp.nl/"
+                >
+                  Open Friday
+                  <svg class="icon" aria-hidden="true" focusable="false">
+                    <use href="#i-arrow" />
+                  </svg>
+                </a>
+              </div>
+              <p class="install-small">
+                Meer over de PWA staat in
+                <a
+                  href="https://github.com/JPDeerenberg/friday/blob/main/docs/INSTALL.md"
+                  >docs/INSTALL.md</a
+                >.
+              </p>
+            </article>
+          </div>
+
+          <div class="callout-grid">
+            <article class="callout">
+              <svg class="icon" aria-hidden="true" focusable="false">
+                <use href="#i-info" />
+              </svg>
+              <div>
+                <h3>Alleen 64-bit ARM</h3>
+                <p>
+                  Friday wordt alleen voor <strong>arm64-v8a</strong> gebouwd.
+                  Een 32-bit telefoon (<code>armeabi-v7a</code> of
+                  <code>x86</code>) kan de APK niet installeren.
+                </p>
+              </div>
+            </article>
+            <article class="callout">
+              <svg class="icon" aria-hidden="true" focusable="false">
+                <use href="#i-server" />
+              </svg>
+              <div>
+                <h3>Liever je eigen server?</h3>
+                <p>
+                  De web-API en frontend zijn zelf te hosten.
+                  <a
+                    href="https://github.com/JPDeerenberg/friday/blob/main/docs/SELF-HOSTING.md"
+                    >Lees de self-hostinghandleiding</a
+                  >.
+                </p>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="vragen" class="section" aria-labelledby="faq-title">
+        <div class="wrap">
+          <header class="section-head">
+            <p class="kicker">Veelgestelde vragen</p>
+            <h2 id="faq-title">Even checken voordat je begint.</h2>
+          </header>
+          <div class="faq">
+            <details class="faq-item">
+              <summary>Is Friday veilig?</summary>
+              <p>
+                Friday is open source, heeft geen advertenties en verkoopt geen
+                gegevens. Je logt in met je eigen schoolaccount. Op de webversie
+                gaat je wachtwoord één keer via de server naar Magister en wordt
+                het niet opgeslagen; de app zelf praat rechtstreeks met
+                Magister. Lees de
+                <a
+                  href="https://github.com/JPDeerenberg/friday/blob/main/docs/PRIVACY.md"
+                  >privacyverklaring per platform</a
+                >.
+              </p>
+            </details>
+            <details class="faq-item">
+              <summary>Wat kost Friday?</summary>
+              <p>
+                Niets. Friday is gratis en MIT-gelicenseerd. Je kunt zelf een
+                server draaien of de gehoste versie gebruiken.
+              </p>
+            </details>
+            <details class="faq-item">
+              <summary>Werkt Friday met mijn school?</summary>
+              <p>
+                Friday werkt met Magister-accounts. Scholen die alleen met een
+                aparte SSO-app inloggen, kunnen de webversie soms niet
+                gebruiken; probeer dan de Android- of desktopapp.
+              </p>
+            </details>
+            <details class="faq-item">
+              <summary>Is Friday de officiële Magister-app?</summary>
+              <p>
+                Nee. Friday is een onafhankelijk, onofficieel project en is niet
+                verbonden aan, goedgekeurd door of ondersteund door Magister of
+                Iddink.
+              </p>
+            </details>
+            <details class="faq-item">
+              <summary>Werkt Friday op de iPhone?</summary>
+              <p>
+                Ja, als web-app. Open fridayapp.nl in Safari en kies
+                <strong>Deel → Zet op beginscherm</strong>. Er is geen native
+                iOS-app.
+              </p>
+            </details>
+            <details class="faq-item">
+              <summary>Hoe controleer ik de APK?</summary>
+              <p>
+                De officiële release is ondertekend met certificaat-SHA-256
+                <code
+                  >a78c487208a97ffb2dadf9a69bdec2a6c0050b2f99ef528ed43a01dd5c5687a3</code
+                >. Controleer met
+                <code
+                  >apksigner verify --print-certs
+                  friday_&lt;versionCode&gt;.apk</code
+                >; installeer alleen een build waarvan de fingerprint
+                overeenkomt.
+              </p>
+            </details>
+            <details class="faq-item">
+              <summary>Waarom alleen een arm64-APK?</summary>
+              <p>
+                De Android-build is alleen voor 64-bit ARM-telefoons
+                (arm64-v8a). 32-bit toestellen kunnen de APK niet installeren.
+                De webversie werkt wel op elke moderne browser.
+              </p>
+            </details>
+            <details class="faq-item">
+              <summary>Moet ik de officiële Magister-app verwijderen?</summary>
+              <p>
+                Nee. Friday staat naast je schoolapps. Je kunt beide gebruiken;
+                je Magister-account blijft hetzelfde.
+              </p>
+            </details>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="/welkom/" aria-label="Friday — naar boven">
+            <svg
+              class="brand-mark"
+              viewBox="0 0 40 40"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <rect width="40" height="40" rx="12" fill="#c084fc" />
+              <path d="M13 10h15v5h-9v4h8v5h-8v6h-6z" fill="#171025" />
+            </svg>
+            <span>Friday</span>
+          </a>
+          <p>
+            Een onofficiële Magister-client voor Android, Windows, Linux en web.
+            Open source, zonder advertenties of trackers.
+          </p>
+          <p class="footer-disclaimer">
+            Niet verbonden met, goedgekeurd door of ondersteund door Magister of
+            Iddink.
+          </p>
+        </div>
+
+        <nav class="footer-col" aria-label="App">
+          <h2>App</h2>
+          <a href="https://fridayapp.nl/">Open Friday</a>
+          <a href="https://fridayapp.nl/?demo=1">Demo</a>
+          <a href="https://github.com/JPDeerenberg/friday/releases/latest"
+            >Download APK</a
+          >
+          <a href="https://fridayapp.nl/fdroid/repo">F-Droid-repo</a>
+        </nav>
+
+        <nav class="footer-col" aria-label="Project">
+          <h2>Project</h2>
+          <a href="https://github.com/JPDeerenberg/friday">GitHub</a>
+          <a href="https://github.com/JPDeerenberg/friday/tree/main/docs"
+            >Documentatie</a
+          >
+          <a href="/docs/PRIVACY.md">Privacy</a>
+          <a href="/SECURITY.md">Veiligheid</a>
+          <a href="https://github.com/JPDeerenberg/friday/blob/main/LICENSE"
+            >MIT-licentie</a
+          >
+        </nav>
+
+        <nav class="footer-col" aria-label="Meedoen">
+          <h2>Meedoen</h2>
+          <a href="https://github.com/JPDeerenberg/friday/issues">Issues</a>
+          <a
+            href="https://github.com/JPDeerenberg/friday/blob/main/CONTRIBUTING.md"
+            >Bijdragen</a
+          >
+          <a href="https://github.com/JPDeerenberg/friday/security/policy"
+            >Beveiliging melden</a
+          >
+        </nav>
+      </div>
+      <div class="wrap footer-bottom">
+        <p>© 2024 Joris Deerenberg · MIT-licentie</p>
+        <p>Deze pagina gebruikt geen cookies, externe scripts of trackers.</p>
+      </div>
+    </footer>
+  </body>
+</html>

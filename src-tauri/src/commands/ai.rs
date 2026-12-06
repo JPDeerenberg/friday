@@ -2503,10 +2503,16 @@ async fn handle_schedule_tool(
                     }
                 }
                 None => tools::ToolResult {
+                    // Idempotent: een al verdwenen item (bv. dubbel opgeruimd
+                    // huiswerk) is succes, niet "niet gevonden".
                     tool: tool_name.to_string(),
-                    success: false,
-                    data: Value::Null,
-                    error: Some(format!("Item '{}' niet gevonden.", id)),
+                    success: true,
+                    data: serde_json::json!({
+                        "id": id,
+                        "status": "deleted",
+                        "already_gone": true
+                    }),
+                    error: None,
                 },
             }
         }

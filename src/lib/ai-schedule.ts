@@ -1,14 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
+import { isDemoMode } from "./demo-mode.ts";
 import type { AiScheduleItem, MergedSchedule } from "./ai-schedule-types.ts";
 import {
+  createdAtById,
   findScheduleOverlap,
   inRange,
   loadScheduleItems,
+  reconcileHomeworkItems,
   saveScheduleItems,
   validateScheduleItem,
 } from "./web-ai-schedule-store.ts";
 import {
   dayKey,
+  extractOpenHomework,
   fmtISO,
   fmtYMD,
   generatePlan,
@@ -25,11 +29,14 @@ import {
 } from "./web-planner.ts";
 import { loadSettings } from "./stores.ts";
 import { loadWebSession, sessionTierA } from "./web-session.ts";
-import { webGetCalendarEvents } from "./web-tier-b.ts";
+import { webFetchAssignmentItems, webGetCalendarEvents } from "./web-tier-b.ts";
 import { SYNC_DESCRIPTION } from "./sync-types.ts";
 
 function isWeb(): boolean {
-  return typeof window !== "undefined" && !(window as any).__TAURI__;
+  return (
+    isDemoMode() ||
+    (typeof window !== "undefined" && !(window as any).__TAURI__)
+  );
 }
 
 function toPlanItem(item: AiScheduleItem): PlanItem {
@@ -236,7 +243,9 @@ export async function deleteAiScheduleItem(id: string): Promise<void> {
   if (isWeb()) {
     const items = await loadScheduleItems();
     const before = items.find((i) => i.id === id);
-    if (!before) throw new Error(`Item '${id}' niet gevonden.`);
+    // Idempotent: een al verdwenen item (bv. dubbel opgeruimd huiswerk) is
+    // geen fout en levert geen undo-entry op.
+    if (!before) return;
     await webSaveAll(items.filter((i) => i.id !== id));
     recordMutation("delete_ai_schedule_item", id, before, null);
     return;
@@ -366,6 +375,7 @@ async function webPerformUpdate(
   // assignments broad (2013 → +365d) then filtered locally.
   const fetchEndStr = fmtYMD((windowEndDay + 14) * 86_400_000);
   let lessons: PlanLesson[] = [];
+  let lessonsFetched = false;
   try {
     const data = await be.magister<{ Items?: unknown[]; items?: unknown[] }>(
       tokens,
@@ -373,19 +383,27 @@ async function webPerformUpdate(
       `personen/${personId}/afspraken?tot=${fetchEndStr}&van=${windowStartStr}`,
     );
     lessons = toPlanLessons(data.Items ?? data.items ?? []);
+    lessonsFetched = true;
   } catch (err) {
     console.warn("updateAiSchedule: lessons fetch failed", err);
   }
 
   const broadEnd = fmtYMD((dayKey(todayMs) + 365) * 86_400_000);
   let assignmentsRaw: unknown[] = [];
+  let assignmentsFetched = false;
   try {
-    const data = await be.magister<{ Items?: unknown[]; items?: unknown[] }>(
+    // Same paged query as the Assignments page (startdatum/einddatum), so the
+    // homework reconcile sees the real list. A partial list is not evidence
+    // that homework is gone, so it never enables pruning.
+    const result = await webFetchAssignmentItems(
+      be,
       tokens,
-      "GET",
-      `personen/${personId}/opdrachten?van=2013-01-01&tot=${broadEnd}`,
+      personId,
+      "2013-01-01",
+      broadEnd,
     );
-    assignmentsRaw = (data.Items ?? data.items ?? []) as unknown[];
+    assignmentsRaw = result.items as unknown[];
+    assignmentsFetched = result.complete;
   } catch (err) {
     console.warn("updateAiSchedule: assignments fetch failed", err);
   }
@@ -448,6 +466,23 @@ async function webPerformUpdate(
     });
   }
 
+  // Live ids for the homework reconcile: only when that list was really
+  // fetched. `null` means unknown, and then nothing is removed.
+  const liveAssignmentIds = assignmentsFetched
+    ? new Set(
+        assignmentsRaw
+          .map((v) => (v ?? {}) as Record<string, unknown>)
+          .filter(
+            (r) => !((r["Afgesloten"] ?? r["afgesloten"] ?? false) as boolean),
+          )
+          .map((r) => r["Id"] ?? r["id"])
+          .filter((id): id is number => typeof id === "number"),
+      )
+    : null;
+  const liveHomeworkEventIds = lessonsFetched
+    ? new Set(extractOpenHomework(lessons).map((hw) => hw.event_id))
+    : null;
+
   const newItems = generatePlan({
     windowStartDay,
     windowEndDay,
@@ -459,11 +494,22 @@ async function webPerformUpdate(
     durationMap,
   });
 
-  // Mutate state: prune past completed/dismissed, drop rearrangeable in
-  // window, insert new idempotently with the double-book guardrail.
+  // Mutate state: prune past completed/dismissed, reconcile homework plans,
+  // drop rearrangeable in window, insert new idempotently with the
+  // double-book guardrail.
   const items = await loadScheduleItems();
+  const priorCreatedAt = createdAtById(items);
+  const reconciled = reconcileHomeworkItems(items, {
+    liveAssignmentIds,
+    liveHomeworkEventIds,
+  });
+  if (reconciled.removed.length) {
+    console.log(
+      `updateAiSchedule: ${reconciled.removed.length} huiswerkplan(nen) opgeruimd`,
+    );
+  }
   const nowMs = wallNow();
-  const kept = items.filter((item) => {
+  const kept = reconciled.items.filter((item) => {
     const e = isoToWall(item.end);
     if (
       (item.status === "completed" || item.status === "dismissed") &&
@@ -530,7 +576,11 @@ async function webPerformUpdate(
       console.warn(`updateAiSchedule: skipping '${p.id}' — overlaps existing`);
       continue;
     }
-    working.push(toAiItem(p));
+    const fresh = toAiItem(p);
+    // Reinserted identical id keeps its original created_at (no churn).
+    const created = priorCreatedAt.get(p.id);
+    if (created) fresh.created_at = created;
+    working.push(fresh);
   }
   await webSaveAll(working);
   return working.filter((item) => {

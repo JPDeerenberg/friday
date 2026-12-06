@@ -48,15 +48,27 @@
 //! `src-tauri/gen/android` plus the JNI init call threaded through
 //! `MainActivity.kt` — a bigger, Android-build-toolchain-dependent change.
 
-/// A `rustls::ClientConfig` that trusts the bundled Mozilla root store
-/// (`webpki-roots`) instead of the OS-native store.
-fn tls_config() -> rustls::ClientConfig {
+/// Build the bundled-root client config once per process. Rebuilding the
+/// ~140 webpki roots for every AI tool round / HTTP client was pure overhead.
+fn build_tls_config() -> rustls::ClientConfig {
     let root_store = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth()
+    // Install the `ring` provider explicitly: the manifests use
+    // `rustls-no-provider` so aws-lc-rs is not compiled into the app.
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("rustls: default protocol versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth()
+}
+
+/// A clone of the process-wide TLS config (cheap: rustls uses `Arc` internally).
+fn tls_config() -> rustls::ClientConfig {
+    static CONFIG: std::sync::OnceLock<rustls::ClientConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(build_tls_config).clone()
 }
 
 /// A `reqwest::ClientBuilder` pre-configured with the bundled root store.

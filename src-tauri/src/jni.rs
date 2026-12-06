@@ -1,4 +1,6 @@
-use crate::client::{get_with_context, ClientError, MagisterClient, RequestContext};
+use crate::client::{
+    get_with_context_with_policy, ClientError, MagisterClient, RequestContext, RetryPolicy,
+};
 use chrono::Utc;
 #[cfg(target_os = "android")]
 use jni::{
@@ -225,6 +227,7 @@ pub extern "system" fn Java_com_joris_friday_SyncWorker_runSync<'local>(
     data_dir: JString<'local>,
     trigger: JString<'local>,
     next_alarm_at_ms: jlong,
+    drift_ms: jlong,
 ) -> jstring {
     let dir_path: String = match env.get_string(&data_dir) {
         Ok(s) => s.into(),
@@ -243,7 +246,15 @@ pub extern "system" fn Java_com_joris_friday_SyncWorker_runSync<'local>(
     let rt = sync_runtime();
     let guard = rt.lock().unwrap_or_else(|e| e.into_inner());
     let sync_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        guard.block_on(async { do_sync(&dir_path, &trigger_str, next_alarm_at_ms as i64).await })
+        guard.block_on(async {
+            do_sync(
+                &dir_path,
+                &trigger_str,
+                next_alarm_at_ms as i64,
+                drift_ms as i64,
+            )
+            .await
+        })
     }))
     .unwrap_or_else(|_| {
         log::error!("FridaySync (Rust): do_sync panicked — recovered, returning an error instead of aborting the process");
@@ -583,13 +594,13 @@ pub fn share_downloaded_file(
 }
 
 #[cfg(target_os = "android")]
-async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64) -> String {
+async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64, drift_ms: i64) -> String {
     use crate::client::{migrate_legacy_tokens, TokenSetPersistence};
     use std::path::PathBuf;
 
     let dir = PathBuf::from(data_dir);
-    log::debug!("=== FridaySync (Rust): do_sync started ===");
-    log::debug!("FridaySync (Rust): app_data_dir: {:?}", dir);
+    log::info!("=== FridaySync (Rust): do_sync started ===");
+    log::info!("FridaySync (Rust): app_data_dir: {:?}", dir);
 
     // Load tokens from secure storage (keyring), migrating any legacy plaintext
     // tokens.json left over from before this feature. A transient store
@@ -598,23 +609,28 @@ async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64) -> String
     // side only retries transient failures.
     let token_set = match TokenSetPersistence::load_detailed(&dir) {
         Ok(Some(ts)) => {
-            log::debug!("FridaySync (Rust): ✓ Tokens loaded from secure storage");
+            log::info!("FridaySync (Rust): ✓ Tokens loaded from secure storage");
             ts
         }
         Ok(None) => match migrate_legacy_tokens(&dir) {
             Some(ts) => {
-                log::debug!("FridaySync (Rust): ✓ Legacy tokens migrated");
+                log::info!("FridaySync (Rust): ✓ Legacy tokens migrated");
                 ts
             }
             None => {
-                log::error!("FridaySyncWorker (Rust): ERROR: Could not load tokens from secure storage (checked data_dir {:?})", dir);
+                log::error!(
+                    "FridaySyncWorker (Rust): ERROR: Could not load tokens from secure storage (checked data_dir {:?}) [{}]",
+                    dir,
+                    crate::client::token_store_diagnostic(&dir)
+                );
                 return "ERROR: NO_TOKENS".to_string();
             }
         },
         Err(e) => {
             log::warn!(
-                "FridaySyncWorker (Rust): token store unreadable ({}), will retry later",
-                e
+                "FridaySyncWorker (Rust): token store unreadable ({}), will retry later [{}]",
+                e,
+                crate::client::token_store_diagnostic(&dir)
             );
             return "ERROR: STORE_UNAVAILABLE".to_string();
         }
@@ -624,7 +640,7 @@ async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64) -> String
     client.token_set = Some(token_set.clone());
     client.set_data_dir(dir.clone());
 
-    log::debug!("FridaySync (Rust): Ensuring valid token...");
+    log::info!("FridaySync (Rust): Ensuring valid token...");
     if let Err(e) = client.ensure_valid_token().await {
         log::error!("FridaySync (Rust): ERROR: Token validation failed: {}", e);
         // A rejected refresh (invalid_grant — logged out elsewhere) will
@@ -634,17 +650,18 @@ async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64) -> String
         }
         return format!("AUTH_ERROR: {}", e);
     }
-    log::debug!("FridaySync (Rust): ✓ Token is valid");
+    log::info!("FridaySync (Rust): ✓ Token is valid");
 
     // Save refreshed token if needed
     if let Some(ts) = &client.token_set {
         TokenSetPersistence::save(&dir, ts);
-        log::debug!("FridaySync (Rust): Token refreshed and saved");
+        log::info!("FridaySync (Rust): Token refreshed and saved");
     }
 
     let person_id = match client.token_set.as_ref().unwrap().person_id {
         Some(id) => {
-            log::debug!("FridaySync (Rust): Person ID: {}", id);
+            // Never log the value: it identifies the student.
+            log::info!("FridaySync (Rust): person_id present");
             id
         }
         None => {
@@ -655,7 +672,7 @@ async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64) -> String
 
     let sync_started_at = std::time::Instant::now();
     let sync_started_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    log::debug!("FridaySync (Rust): Fetching data from Magister...");
+    log::info!("FridaySync (Rust): Fetching data from Magister...");
     // Take a cheap snapshot of the client (http + token) so the fetches can run
     // without holding the client's mutable state.
     let ctx = match client.request_context().await {
@@ -785,7 +802,10 @@ async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64) -> String
     let sync_data = build_sync_payload(&sections, chrono::Utc::now().timestamp());
 
     // One info-level line per run so cadence problems are diagnosable from
-    // friday-sync.log (debug lines never land there).
+    // friday-sync.log (debug lines never land there). `next_alarm` is the alarm
+    // that SyncAlarmReceiver just re-armed (passed through WorkManager Data),
+    // `drift_ms` how late the alarm that started this run actually fired — both
+    // were missing/stale before E1a.
     let next_alarm = if next_alarm_at_ms > 0 {
         chrono::DateTime::from_timestamp_millis(next_alarm_at_ms)
             .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
@@ -794,7 +814,7 @@ async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64) -> String
         "unknown".to_string()
     };
     log::info!(
-        "sync run trigger={} started={} elapsed_ms={} calendar={} grades={} messages={} assignments={} next_alarm={}",
+        "sync run trigger={} started={} elapsed_ms={} calendar={} grades={} messages={} assignments={} next_alarm={} drift_ms={}",
         trigger,
         sync_started_ts,
         sync_started_at.elapsed().as_millis(),
@@ -803,9 +823,10 @@ async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64) -> String
         status_of("messages"),
         status_of("assignments"),
         next_alarm,
+        drift_ms,
     );
 
-    log::debug!("FridaySync (Rust): ✓ Sync completed successfully");
+    log::info!("FridaySync (Rust): ✓ Sync completed successfully");
     serde_json::to_string(&sync_data).unwrap_or_else(|_| "SYNC_SUCCESS".to_string())
 }
 
@@ -930,7 +951,13 @@ fn tomorrow_string() -> String {
 }
 
 async fn fetch_messages(ctx: &RequestContext) -> Result<serde_json::Value, ClientError> {
-    match get_with_context(ctx, "berichten/mappen/1/berichten?top=50&skip=0").await {
+    match get_with_context_with_policy(
+        ctx,
+        "berichten/mappen/1/berichten?top=50&skip=0",
+        RetryPolicy::BACKGROUND,
+    )
+    .await
+    {
         Ok(data) => {
             if let Some(items) = data
                 .get("items")
@@ -951,7 +978,7 @@ async fn fetch_recent_grades(
     person_id: i64,
 ) -> Result<serde_json::Value, ClientError> {
     let url = format!("personen/{}/cijfers/laatste?top=50&skip=0", person_id);
-    match get_with_context(ctx, &url).await {
+    match get_with_context_with_policy(ctx, &url, RetryPolicy::BACKGROUND).await {
         Ok(data) => {
             // Extract items from the response
             if let Some(items) = data
@@ -979,7 +1006,7 @@ async fn fetch_assignments(
         "personen/{}/opdrachten?einddatum={}&startdatum={}&top=50",
         person_id, two_weeks, today
     );
-    match get_with_context(ctx, &url).await {
+    match get_with_context_with_policy(ctx, &url, RetryPolicy::BACKGROUND).await {
         Ok(data) => {
             if let Some(items) = data
                 .get("items")
@@ -1002,7 +1029,7 @@ async fn fetch_calendar(
     to: &str,
 ) -> Result<serde_json::Value, ClientError> {
     let url = format!("personen/{}/afspraken?van={}&tot={}", person_id, from, to);
-    match get_with_context(ctx, &url).await {
+    match get_with_context_with_policy(ctx, &url, RetryPolicy::BACKGROUND).await {
         Ok(data) => {
             if let Some(items) = data
                 .get("items")

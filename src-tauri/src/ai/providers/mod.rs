@@ -4,8 +4,30 @@ pub mod openai;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use super::tools::{ToolDef, ToolResult};
+
+/// Shared HTTP client for every AI provider call.
+///
+/// Before this, every provider method built a fresh `reqwest::Client`, so
+/// every tool round paid DNS + TCP + TLS again (one AI answer can take up to
+/// 8 tool rounds). `reqwest::Client` is an `Arc` around a connection pool;
+/// cloning it is cheap. No total timeout: streaming answers may legitimately
+/// run long. Connect and idle-read timeouts still fail a dead connection.
+pub fn ai_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        crate::tls::client_builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(120))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(60))
+            .build()
+            .expect("AI HTTP client build")
+    })
+}
 
 /// Truncate a string to at most `max_chars` characters, appending an ellipsis.
 pub(crate) fn truncate(s: &str, max_chars: usize) -> String {
@@ -17,40 +39,75 @@ pub(crate) fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Approximate tokens for a string: ~3.5 characters per token. Mirrors
+/// `estimateTokens` in `src/lib/ai-budget.ts`; the wire-boundary trimmer in
+/// `openai.rs` and the diagnostics in `commands/ai.rs` share this.
+pub(crate) fn estimate_tokens_chars(s: &str) -> u64 {
+    ((s.chars().count() as f64) / 3.5).ceil() as u64
+}
+
+/// Provider error bodies are normally `{"error": {...}}`. Google occasionally
+/// wraps the same object in a root array (`[{"error": {...}}]`); unwrap both so
+/// a quota error is not shown as "Onverwacht foutformaat".
+fn error_object(parsed: &Value) -> Option<&Value> {
+    match parsed {
+        Value::Array(items) => items.iter().find_map(|item| item.get("error")),
+        Value::Object(_) => parsed.get("error"),
+        _ => None,
+    }
+}
+
+/// Machine-readable provider error type + code. Google uses `status`
+/// (`RESOURCE_EXHAUSTED`) instead of `type`; Mistral/OpenAI use `type`.
+/// Returned to `extract_error_message` and kept as the `(type=…, code=…)`
+/// suffix the TS/Rust error taxonomy reads.
+pub(crate) fn extract_error_type(raw_body: &str) -> Option<(String, String)> {
+    let parsed = serde_json::from_str::<Value>(raw_body).ok()?;
+    let err = error_object(&parsed)?;
+    let t = err
+        .get("type")
+        .and_then(|v| v.as_str())
+        .or_else(|| err.get("status").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    if t.is_empty() {
+        return None;
+    }
+    let code = err
+        .get("code")
+        .map(|v| {
+            if let Some(s) = v.as_str() {
+                s.to_string()
+            } else {
+                v.to_string()
+            }
+        })
+        .unwrap_or_default();
+    Some((t.to_string(), code))
+}
+
 /// Extract a provider error message from an error response body. Tries the
-/// common `{"error": {"message": "..."}}` shape first; falls back to the raw
-/// body (truncated) so an unexpected error shape still surfaces something
-/// actionable instead of a generic "Onbekende fout". Appends the machine
-/// readable `type`/`code` (e.g. Mistral's `invalid_request_assistant_message`
-/// /3240) when present, so the client can classify the failure.
+/// common `{"error": {"message": "..."}}` shape first (also when the body is a
+/// root array); falls back to the raw body (truncated) so an unexpected error
+/// shape still surfaces something actionable instead of a generic "Onbekende
+/// fout". Appends the machine readable `type`/`status` + `code` (e.g.
+/// Mistral's `invalid_request_assistant_message`/3240 or Google's
+/// `RESOURCE_EXHAUSTED`/429) when present, so the client can classify it.
 pub(crate) fn extract_error_message(raw_body: &str, max_chars: usize) -> String {
     let parsed = serde_json::from_str::<Value>(raw_body).ok();
     let base = parsed
         .as_ref()
-        .and_then(|b| b.get("error"))
+        .and_then(error_object)
         .and_then(|e| e.get("message"))
         .and_then(|m| m.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("Onverwacht foutformaat: {}", truncate(raw_body, max_chars)));
-    let suffix = parsed
-        .as_ref()
-        .and_then(|b| b.get("error"))
-        .and_then(|e| {
-            let t = e.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if t.is_empty() {
-                return None;
+    let suffix = extract_error_type(raw_body)
+        .map(|(t, c)| {
+            if c.is_empty() {
+                format!(" (type={t})")
+            } else {
+                format!(" (type={t}, code={c})")
             }
-            let code = e.get("code").map(|v| {
-                if let Some(s) = v.as_str() {
-                    s.to_string()
-                } else {
-                    v.to_string()
-                }
-            });
-            Some(match code {
-                Some(c) if !c.is_empty() => format!(" (type={t}, code={c})"),
-                _ => format!(" (type={t})"),
-            })
         })
         .unwrap_or_default();
     format!("{base}{suffix}")
@@ -122,6 +179,11 @@ pub struct AiConfig {
     /// User override for the model profile; "auto" follows provider/model.
     #[serde(default = "default_ai_mode")]
     pub ai_mode: String,
+    /// Per-conversation id passed by the frontend. Only OpenCode's provider
+    /// needs it (`x-opencode-session`); never persisted to `ai_config.json` or
+    /// the chat history (`#[serde(skip)]` keeps it out of both directions).
+    #[serde(skip)]
+    pub chat_session_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -145,6 +207,7 @@ impl Default for AiConfig {
             ai_notes_ai_can_edit: true,
             ai_notes_use_in_chats: true,
             ai_mode: "auto".to_string(),
+            chat_session_id: None,
         }
     }
 }
@@ -183,6 +246,14 @@ pub struct ToolCall {
     pub name: String,
     pub arguments: Value,
     pub status: ToolCallStatus,
+    /// Gemini 3 "thought signature" returned next to a `functionCall` part.
+    /// Echoed verbatim in the follow-up request; absent for other providers.
+    #[serde(
+        default,
+        rename = "thoughtSignature",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thought_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,5 +331,46 @@ pub fn get_provider(provider_type: &AiProviderType) -> Box<dyn AiProvider> {
         | AiProviderType::Mistral => Box::new(openai::OpenAiProvider),
         AiProviderType::Anthropic => Box::new(anthropic::AnthropicProvider),
         AiProviderType::Gemini => Box::new(gemini::GeminiProvider),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_http_client_is_one_shared_instance() {
+        assert!(std::ptr::eq(ai_http_client(), ai_http_client()));
+    }
+
+    #[test]
+    fn error_message_reads_openai_object_shape() {
+        let raw = r#"{"error":{"message":"Model not found","type":"model_not_found","code":404}}"#;
+        assert_eq!(
+            extract_error_message(raw, 500),
+            "Model not found (type=model_not_found, code=404)"
+        );
+    }
+
+    #[test]
+    fn error_message_unwraps_google_array_shape() {
+        let raw = r#"[{"error":{"code":429,"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED"}}]"#;
+        assert_eq!(
+            extract_error_message(raw, 500),
+            "You exceeded your current quota (type=RESOURCE_EXHAUSTED, code=429)"
+        );
+        assert_eq!(
+            extract_error_type(raw),
+            Some(("RESOURCE_EXHAUSTED".to_string(), "429".to_string()))
+        );
+    }
+
+    #[test]
+    fn error_message_keeps_unexpected_shapes_visible() {
+        assert_eq!(
+            extract_error_message("not json at all", 500),
+            "Onverwacht foutformaat: not json at all"
+        );
+        assert_eq!(extract_error_type("[]"), None);
     }
 }

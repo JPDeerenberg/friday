@@ -545,7 +545,7 @@
   }
 
   :global(.prose) {
-    font-family: "Outfit", "Inter", sans-serif;
+    font-family: "Outfit", "Inter Variable", "Inter", sans-serif;
   }
   :global(.prose b),
   :global(.prose strong) {

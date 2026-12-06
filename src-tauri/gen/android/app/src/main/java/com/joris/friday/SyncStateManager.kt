@@ -5,6 +5,296 @@ import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+
+// ── Cross-process settings (E1e) ────────────────────────────────────────────
+//
+// The UI process and the :sync process (WorkManager) both read background-sync
+// settings. SharedPreferences is cached per process (MODE_PRIVATE), so a value
+// written in the UI process is not reliably visible in :sync — that mismatch is
+// exactly how the sync worker kept a stale notification toggle / night-sleep
+// window. `notification_prefs.json` in filesDir is the single source now: every
+// read goes to disk, every write is a merge + atomic rename. SharedPreferences
+// is still written as a mirror for older builds / diagnostics, never read by
+// the sync path.
+
+/**
+ * Pure encoding rules for [SyncPrefs]. Deliberately free of Android/org.json
+ * types so the merge and night-sleep window logic is unit-testable on the JVM.
+ */
+internal object SyncPrefsCodec {
+    /** Merge `patch` over `current` (null values never erase a key) and stamp `updatedAt`. */
+    fun merge(
+        current: Map<String, Any?>,
+        patch: Map<String, Any?>,
+        nowMs: Long,
+    ): Map<String, Any?> {
+        val merged = LinkedHashMap<String, Any?>(current.size + patch.size + 1)
+        merged.putAll(current)
+        for ((key, value) in patch) {
+            if (value == null) continue
+            merged[key] = value
+        }
+        merged["updatedAt"] = nowMs
+        return merged
+    }
+
+    /** True when `hourOfDay` falls inside the configured night-sleep window. */
+    fun isNightSleepActive(
+        enabled: Boolean,
+        startHour: Int,
+        endHour: Int,
+        hourOfDay: Int,
+    ): Boolean {
+        if (!enabled) return false
+        val start = startHour.coerceIn(0, 23)
+        val end = endHour.coerceIn(0, 23)
+        return if (start <= end) {
+            hourOfDay >= start && hourOfDay < end
+        } else {
+            hourOfDay >= start || hourOfDay < end
+        }
+    }
+
+    /** Per-type notification toggle, read from a decoded prefs map. */
+    fun isNotificationEnabled(prefs: Map<String, Any?>, type: String): Boolean =
+        when (type) {
+            "messages" -> prefs["notifyMessages"] as? Boolean ?: true
+            "grades" -> prefs["notifyGrades"] as? Boolean ?: true
+            "deadlines" -> prefs["notifyDeadlines"] as? Boolean ?: true
+            "calendar" -> prefs["notifyCalendar"] as? Boolean ?: true
+            "autoDnd" -> prefs["notifyAutoDnd"] as? Boolean ?: false
+            else -> true
+        }
+}
+
+/**
+ * Fresh, merged view of `notification_prefs.json` (E1e). No in-memory cache:
+ * the :sync process must see a toggle written by the UI process immediately.
+ */
+internal object SyncPrefs {
+    const val FILE_NAME = "notification_prefs.json"
+    private const val LEGACY_PREFS = "friday_prefs"
+    private const val TAG = "FridaySyncPrefs"
+
+    /** Seed keys copied once from the legacy SharedPreferences file. */
+    private val SEED_BOOLEAN_KEYS = listOf(
+        "notifyMessages" to true,
+        "notifyGrades" to true,
+        "notifyDeadlines" to true,
+        "notifyCalendar" to true,
+        "notifyAutoDnd" to false,
+        "disableAllNotifications" to false,
+        "disableSyncAtNight" to false,
+        "syncPausedStorage" to false,
+    )
+
+    /**
+     * Read the JSON file fresh. When the file does not exist yet it is seeded
+     * once from `friday_prefs`; from then on the JSON wins (E1e). A file written
+     * by an older build only has the five notify booleans, so keys that are
+     * still missing are filled from the legacy prefs once — existing JSON
+     * values always win.
+     */
+    @Synchronized
+    fun read(context: Context): JSONObject {
+        val file = File(context.filesDir, FILE_NAME)
+        if (file.exists()) {
+            val json = try {
+                JSONObject(file.readText())
+            } catch (e: Exception) {
+                // Corrupt file: keep it (don't clobber evidence) and fall back to
+                // the legacy values in memory. The next write repairs the file.
+                Log.w(TAG, "$FILE_NAME is unreadable, using legacy values", e)
+                return seedFromLegacyPrefs(context)
+            }
+            if (fillMissingFromLegacy(context, json)) {
+                writeJsonAtomically(file, json.toString())
+            }
+            return json
+        }
+        val seed = seedFromLegacyPrefs(context)
+        writeJsonAtomically(file, seed.toString())
+        return seed
+    }
+
+    /** Add legacy values for seed keys the JSON does not have. Returns true when it added any. */
+    private fun fillMissingFromLegacy(context: Context, json: JSONObject): Boolean {
+        val legacy = seedFromLegacyPrefs(context)
+        var changed = false
+        val keys = legacy.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (json.has(key)) continue
+            json.put(key, legacy.get(key))
+            changed = true
+        }
+        return changed
+    }
+
+    /** Merge a patch into the JSON file (read → merge → fsync → rename). */
+    @Synchronized
+    fun merge(context: Context, patch: JSONObject): JSONObject {
+        val file = File(context.filesDir, FILE_NAME)
+        val mergedMap = SyncPrefsCodec.merge(
+            read(context).toPlainMap(),
+            patch.toPlainMap(),
+            System.currentTimeMillis(),
+        )
+        val merged = JSONObject()
+        for ((key, value) in mergedMap) {
+            if (value != null) merged.put(key, value)
+        }
+        writeJsonAtomically(file, merged.toString())
+        return merged
+    }
+
+    fun boolean(context: Context, key: String, default: Boolean): Boolean =
+        read(context).optBoolean(key, default)
+
+    fun long(context: Context, key: String, default: Long): Long =
+        read(context).optLong(key, default)
+
+    fun int(context: Context, key: String, default: Int): Int =
+        read(context).optInt(key, default)
+
+    fun isNightSleepActive(context: Context, hourOfDay: Int): Boolean {
+        val prefs = read(context)
+        return SyncPrefsCodec.isNightSleepActive(
+            prefs.optBoolean("disableSyncAtNight", false),
+            prefs.optInt("disableSyncAtNightStart", 22),
+            prefs.optInt("disableSyncAtNightEnd", 7),
+            hourOfDay,
+        )
+    }
+
+    /** Mirror a value into the legacy SharedPreferences file (for old builds). */
+    fun mirror(context: Context, key: String, value: Any) {
+        val editor = context.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE).edit()
+        when (value) {
+            is Boolean -> editor.putBoolean(key, value)
+            is Int -> editor.putInt(key, value)
+            is Long -> editor.putLong(key, value)
+            else -> return
+        }
+        editor.apply()
+    }
+
+    private fun seedFromLegacyPrefs(context: Context): JSONObject {
+        val prefs = context.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
+        return JSONObject().apply {
+            for ((key, default) in SEED_BOOLEAN_KEYS) {
+                put(key, prefs.getBoolean(key, default))
+            }
+            put("disableSyncAtNightStart", prefs.getInt("disableSyncAtNightStart", 22))
+            put("disableSyncAtNightEnd", prefs.getInt("disableSyncAtNightEnd", 7))
+            put("syncIntervalMinutes", prefs.getLong("sync_interval_minutes", 15L))
+            put("syncAlarmScheduledAt", prefs.getLong("sync_alarm_scheduled_at", 0L))
+            put("relevanceThreshold", prefs.getInt("relevance_threshold", 30))
+            put("updatedAt", System.currentTimeMillis())
+        }
+    }
+}
+
+/** Shared, merge-on-write store for `sync_health.json` (E1f). */
+internal object SyncHealthStore {
+    const val FILE_NAME = "sync_health.json"
+    private const val TAG = "FridaySyncHealth"
+
+    @Synchronized
+    fun read(context: Context): JSONObject {
+        val file = File(context.filesDir, FILE_NAME)
+        if (!file.exists()) return JSONObject()
+        return try {
+            JSONObject(file.readText())
+        } catch (e: Exception) {
+            Log.w(TAG, "$FILE_NAME is unreadable, starting fresh", e)
+            JSONObject()
+        }
+    }
+
+    @Synchronized
+    fun update(context: Context, block: (JSONObject) -> Unit): JSONObject {
+        val file = File(context.filesDir, FILE_NAME)
+        val state = read(context)
+        block(state)
+        writeJsonAtomically(file, state.toString())
+        return state
+    }
+
+    /** Record that a sync attempt is starting (does not touch the failure streak). */
+    fun markAttempt(context: Context) {
+        update(context) { it.put("lastAttemptAt", System.currentTimeMillis()) }
+    }
+
+    /** A real sync succeeded: reset the streak and clear the failure text. */
+    fun markSuccess(context: Context) {
+        update(context) {
+            it.put("lastSuccessAt", System.currentTimeMillis())
+            it.put("lastAttemptAt", System.currentTimeMillis())
+            it.put("consecutiveFailures", 0)
+            it.put("lastError", JSONObject.NULL)
+        }
+    }
+
+    /** Record a failed attempt and return the new consecutive-failure count. */
+    fun markFailure(context: Context, code: String): Int {
+        var failures = 0
+        update(context) {
+            failures = it.optInt("consecutiveFailures", 0) + 1
+            it.put("consecutiveFailures", failures)
+            it.put("lastError", code)
+            it.put("lastAttemptAt", System.currentTimeMillis())
+        }
+        return failures
+    }
+
+    fun lastNotifyAt(context: Context): Long = read(context).optLong("lastNotifyAt", 0L)
+
+    fun markNotified(context: Context) {
+        update(context) { it.put("lastNotifyAt", System.currentTimeMillis()) }
+    }
+}
+
+/** Decode a JSON object into a flat map; `JSONObject.NULL` becomes `null`. */
+private fun JSONObject.toPlainMap(): Map<String, Any?> {
+    val map = LinkedHashMap<String, Any?>()
+    val keys = keys()
+    while (keys.hasNext()) {
+        val key = keys.next()
+        val value = opt(key)
+        map[key] = if (value == JSONObject.NULL) null else value
+    }
+    return map
+}
+
+/**
+ * Write via a PID/thread-unique temp file + atomic rename so a concurrent
+ * reader in the other process never sees a torn write. The unique suffix
+ * prevents two processes writing the same target from sharing one temp file.
+ * Write failures are logged, never thrown: callers are background receivers
+ * where a thrown IOException would only kill the process.
+ */
+internal fun writeJsonAtomically(file: File, content: String) {
+    val tmp = File(
+        file.parentFile,
+        "${file.name}.${android.os.Process.myPid()}.${Thread.currentThread().id}.tmp",
+    )
+    try {
+        FileOutputStream(tmp).use { out ->
+            out.write(content.toByteArray())
+            out.fd.sync()
+        }
+        if (!tmp.renameTo(file)) {
+            // Fallback if rename fails for any reason (should not happen on the same dir)
+            file.writeText(content)
+        }
+    } catch (e: Exception) {
+        Log.e("FridaySyncPrefs", "Could not write ${file.name}", e)
+    } finally {
+        if (tmp.exists()) tmp.delete()
+    }
+}
 
 /**
  * Manages sync state to detect changes between sync runs.
@@ -88,16 +378,6 @@ object SyncStateManager {
             cachedState = state
         } catch (e: Exception) {
             e.printStackTrace()
-        }
-    }
-
-    /** Write via a temp file + atomic rename so a concurrent reader never sees a torn write. */
-    private fun writeJsonAtomically(file: File, content: String) {
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeText(content)
-        if (!tmp.renameTo(file)) {
-            // Fallback if rename fails for any reason (should not happen on the same dir)
-            file.writeText(content)
         }
     }
 
@@ -518,45 +798,19 @@ object SyncStateManager {
     
     /**
      * Check if notification type is enabled in preferences.
-     * Always reads from SharedPreferences which is kept in sync by syncPreferencesFromFrontend.
+     * Reads `notification_prefs.json` fresh on every call (E1e): no cached
+     * SharedPreferences and no "initialized" branch, because the :sync process
+     * may have started before the user toggled a setting in the UI process.
      */
     fun isNotificationEnabled(context: Context, type: String): Boolean {
-        val prefs = context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-
-        // If we have been initialised by the frontend, use SharedPreferences directly.
-        if (prefs.getBoolean("initialized", false)) {
-            return when (type) {
-                "messages"  -> prefs.getBoolean("notifyMessages", true)
-                "grades"    -> prefs.getBoolean("notifyGrades", true)
-                "deadlines" -> prefs.getBoolean("notifyDeadlines", true)
-                "calendar"  -> prefs.getBoolean("notifyCalendar", true)
-                "autoDnd"   -> prefs.getBoolean("notifyAutoDnd", false)
-                else        -> true
-            }
-        }
-
-        // Fallback: read from the JSON file written by the frontend.
         try {
-            val prefsFile = File(context.filesDir, "notification_prefs.json")
-            if (prefsFile.exists()) {
-                val json = JSONObject(prefsFile.readText())
-                return when (type) {
-                    "messages"  -> json.optBoolean("notifyMessages", true)
-                    "grades"    -> json.optBoolean("notifyGrades", true)
-                    "deadlines" -> json.optBoolean("notifyDeadlines", true)
-                    "calendar"  -> json.optBoolean("notifyCalendar", true)
-                    "autoDnd"   -> json.optBoolean("notifyAutoDnd", false)
-                    else        -> true
-                }
-            }
+            return SyncPrefsCodec.isNotificationEnabled(
+                SyncPrefs.read(context).toPlainMap(),
+                type,
+            )
         } catch (e: Exception) {
-            // Ignore, use defaults below
-        }
-
-        // Final defaults (not yet initialised)
-        return when (type) {
-            "autoDnd" -> false
-            else      -> true
+            Log.w("SyncStateManager", "Could not read notification prefs, using defaults", e)
+            return type != "autoDnd"
         }
     }
     
@@ -564,20 +818,22 @@ object SyncStateManager {
      * Set notification preference (also called from frontend)
      */
     fun setNotificationEnabled(context: Context, type: String, enabled: Boolean) {
-        val prefs = context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putBoolean("notify${type.replaceFirstChar { it.uppercase() }}", enabled).apply()
+        val key = "notify${type.replaceFirstChar { it.uppercase() }}"
+        SyncPrefs.merge(context, JSONObject().put(key, enabled))
+        SyncPrefs.mirror(context, key, enabled)
     }
     
     /**
-     * Write preferences from frontend to a file for Android to read
+     * Write preferences from frontend to a file for Android to read.
+     * Merges into the existing JSON so fields owned by other writers
+     * (sync interval, night sleep, pause flag, ...) are preserved.
      */
     @JvmStatic
     fun writePreferencesFromFrontend(context: Context, prefs: JSONObject) {
         try {
-            val file = File(context.filesDir, "notification_prefs.json")
-            file.writeText(prefs.toString())
+            SyncPrefs.merge(context, prefs)
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e("SyncStateManager", "Failed to write notification_prefs.json", e)
         }
     }
 
@@ -594,29 +850,23 @@ object SyncStateManager {
         notifyCalendar: Boolean,
         notifyAutoDnd: Boolean
     ) {
-        val prefs = context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
-        prefs.edit().apply {
-            putBoolean("notifyMessages", notifyMessages)
-            putBoolean("notifyGrades", notifyGrades)
-            putBoolean("notifyDeadlines", notifyDeadlines)
-            putBoolean("notifyCalendar", notifyCalendar)
-            putBoolean("notifyAutoDnd", notifyAutoDnd)
-            putBoolean("initialized", true)
-            apply()
+        val patch = JSONObject().apply {
+            put("notifyMessages", notifyMessages)
+            put("notifyGrades", notifyGrades)
+            put("notifyDeadlines", notifyDeadlines)
+            put("notifyCalendar", notifyCalendar)
+            put("notifyAutoDnd", notifyAutoDnd)
         }
-        
-        // Also update the JSON file for consistency if needed by other components
-        try {
-            val json = JSONObject().apply {
-                put("notifyMessages", notifyMessages)
-                put("notifyGrades", notifyGrades)
-                put("notifyDeadlines", notifyDeadlines)
-                put("notifyCalendar", notifyCalendar)
-                put("notifyAutoDnd", notifyAutoDnd)
-            }
-            writePreferencesFromFrontend(context, json)
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        writePreferencesFromFrontend(context, patch)
+
+        // Mirror into the legacy SharedPreferences file for older builds / getters.
+        context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("notifyMessages", notifyMessages)
+            .putBoolean("notifyGrades", notifyGrades)
+            .putBoolean("notifyDeadlines", notifyDeadlines)
+            .putBoolean("notifyCalendar", notifyCalendar)
+            .putBoolean("notifyAutoDnd", notifyAutoDnd)
+            .apply()
     }
 }
