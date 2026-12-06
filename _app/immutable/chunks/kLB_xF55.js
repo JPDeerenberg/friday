@@ -1,0 +1,1 @@
+export{n as getCurrent,r as onOpenUrl}from"./b8Q_DbqC.js";
