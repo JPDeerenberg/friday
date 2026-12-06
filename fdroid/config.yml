@@ -1,5 +1,8 @@
 sdk_path: "/usr/local/lib/android/sdk"
-repo_url: "https://JPDeerenberg.github.io/friday/fdroid/repo"
+# Canonical URL on the custom domain; the old
+# <owner>.github.io/<repo>/fdroid/repo URL is the same Pages site and
+# keeps working for existing clients.
+repo_url: "https://fridayapp.nl/fdroid/repo"
 repo_name: "friday Repository"
 repo_description: "Automated F-Droid repository for Friday by Joris."
 repo_keyalias: "friday-key"

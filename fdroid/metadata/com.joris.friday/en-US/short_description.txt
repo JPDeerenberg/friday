@@ -1,1 +1,1 @@
-A cross-platform agenda and school management application for Magister.
+A free, open-source Magister app with timetable, grades, messages and homework.
