@@ -1,0 +1,4 @@
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["./vendor-pdf-jdqbGqjc.js","./DUjHZjTj.js"])))=>i.map(i=>d[i]);
+import{t as e}from"./DUTjbZNf.js";async function t(){let t=await e(()=>import(`./vendor-pdf-jdqbGqjc.js`).then(e=>e.n),__vite__mapDeps([0,1]),import.meta.url);if(!t.GlobalWorkerOptions.workerSrc){let n=await e(()=>import(`./vendor-pdf-jdqbGqjc.js`).then(e=>e.t),__vite__mapDeps([0,1]),import.meta.url);t.GlobalWorkerOptions.workerSrc=n.default}return{getText:async e=>{let n=await t.getDocument({data:e}).promise,r=[];for(let e=1;e<=n.numPages;e++){let t=await(await n.getPage(e)).getTextContent();r.push(t.items.map(e=>e.str??``).join(` `))}return r.join(`
+
+`)}}}export{t as createPdfLoader};
