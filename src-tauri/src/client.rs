@@ -1268,10 +1268,12 @@ impl MagisterClient {
                 .open(dir.join("token_refresh.lock"))
                 .ok()?;
             // fs4's flock-based advisory lock (well-tested on Android/Linux).
-            // UFCS is required: std::fs::File has an inherent `lock` method
-            // (recently stabilized) that would otherwise shadow the trait
-            // method, silently keeping the old behavior.
-            fs4::fs_std::FileExt::lock_exclusive(&file).ok()?;
+            // fs4 1.x renamed `lock_exclusive` to `lock` and moved the trait
+            // to the crate root. UFCS is required: std::fs::File has an
+            // inherent `lock` method (recently stabilized) that would
+            // otherwise shadow the trait method, silently keeping the old
+            // behavior.
+            fs4::FileExt::lock(&file).ok()?;
             Some(file)
         });
         // 5s was too tight: AuthFlow::refresh_token() has no internal
