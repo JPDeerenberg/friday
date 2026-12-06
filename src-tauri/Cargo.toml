@@ -77,7 +77,7 @@ tauri-plugin-deep-link = "2"
 # (Note: `[target.'cfg(debug_assertions)'.dependencies]` does NOT work — Cargo
 # ignores debug_assertions for dep selection, hence the explicit feature.)
 tauri-plugin-mcp-bridge = { version = "0.13", optional = true }
-jni = "0.21.1"
+jni = "0.22.4"
 dirs = "6"
 async-trait = "0.1"
 # Attachment text extraction for the AI `read_attachment_text` tool.
