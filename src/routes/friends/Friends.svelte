@@ -449,9 +449,11 @@
       return row.blocks
         .map(
           (b) =>
-            `${clock(b.start)} ${b.subject}${b.room ? ` @${b.room}` : ""}${
-              b.teacher ? ` (${b.teacher})` : ""
-            }${b.homework ? " [huiswerk]" : ""}${b.test ? ` [${b.test}]` : ""}`,
+            `${b.allDay ? "hele dag" : clock(b.start)} ${b.subject}${
+              b.room ? ` @${b.room}` : ""
+            }${b.teacher ? ` (${b.teacher})` : ""}${
+              b.homework ? " [huiswerk]" : ""
+            }${b.test ? ` [${b.test}]` : ""}`,
         )
         .join("; ")
         .slice(0, 700);
@@ -1025,16 +1027,18 @@
                     ></i>
                   {/each}
                   {#each row.blocks as b (b.key)}
-                    <i
-                      class="block"
-                      style="left:{pct(b.start)}%;width:{pct(b.end) -
-                        pct(b.start)}%"
-                      title="{b.subject} {clock(b.start)}–{clock(b.end)}"
-                    >
-                      <span>{b.subject}</span>
-                    </i>
+                    {#if !b.allDay}
+                      <i
+                        class="block"
+                        style="left:{pct(b.start)}%;width:{pct(b.end) -
+                          pct(b.start)}%"
+                        title="{b.subject} {clock(b.start)}–{clock(b.end)}"
+                      >
+                        <span>{b.subject}</span>
+                      </i>
+                    {/if}
                   {/each}
-                  {#if row.blocks.length === 0}
+                  {#if !row.blocks.some((b) => !b.allDay)}
                     <span class="hint">Geen les</span>
                   {/if}
                 </span>
@@ -1135,6 +1139,7 @@
                   : sharedFreeSlots(me, row.person, day)}
               {@const hw = row.blocks.filter((b) => b.homework).length}
               {@const tests = row.blocks.filter((b) => b.test).length}
+              {@const timed = row.blocks.filter((b) => !b.allDay).length}
               <div class="agenda-person" style="--hue:{row.person.hue}">
                 <div class="agenda-head">
                   <span class="avatar avatar-sm" aria-hidden="true"
@@ -1142,9 +1147,9 @@
                   >
                   <b>{row.person.name}</b>
                   <span class="agenda-counts">
-                    {row.blocks.length === 0
+                    {timed === 0
                       ? "Geen les"
-                      : `${row.blocks.length} ${row.blocks.length === 1 ? "les" : "lessen"}`}
+                      : `${timed} ${timed === 1 ? "les" : "lessen"}`}
                     {#if hw > 0}
                       <span class="mini hw">{hw} huiswerk</span>
                     {/if}
@@ -1162,11 +1167,18 @@
                         type="button"
                         class="lesson-line"
                         onclick={() => openLessonDetail(row.person, b)}
-                        aria-label="Details van {b.subject} om {clock(b.start)}"
+                        aria-label={b.allDay
+                          ? `Details van ${b.subject} op deze dag`
+                          : `Details van ${b.subject} om ${clock(b.start)}`}
                       >
                         <span class="lesson-time">
-                          <b>{clock(b.start)}</b>
-                          <span>{clock(b.end)}</span>
+                          {#if b.allDay}
+                            <b>Hele</b>
+                            <span>dag</span>
+                          {:else}
+                            <b>{clock(b.start)}</b>
+                            <span>{clock(b.end)}</span>
+                          {/if}
                         </span>
                         <span class="lesson-main">
                           <span class="lesson-subject">{b.subject}</span>
@@ -1489,7 +1501,11 @@
           <p class="sheet-who">{lessonDetail.name} · {lessonDetail.day}</p>
           <h2 id="lesson-sheet-title">{lessonDetail.block.subject}</h2>
           <p class="sheet-time">
-            {clock(lessonDetail.block.start)}–{clock(lessonDetail.block.end)}
+            {#if lessonDetail.block.allDay}
+              Hele dag
+            {:else}
+              {clock(lessonDetail.block.start)}–{clock(lessonDetail.block.end)}
+            {/if}
           </p>
         </div>
         <button
