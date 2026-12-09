@@ -6,6 +6,7 @@ import {
   freeNow,
   commonFreeSlots,
   dayTimeline,
+  lessonsOnDay,
   upcomingSchoolDays,
   clock,
   hueForId,
@@ -175,6 +176,30 @@ describe("dayTimeline", () => {
     assert.equal(blocks.length, 2);
     assert.equal(new Set(blocks.map((b) => b.key)).size, 2);
     assert.equal(blocks[0].start, blocks[1].start);
+  });
+  it("shows an all-day test in the agenda without counting it as class time", () => {
+    const test = person("test", [
+      {
+        start: MON(0),
+        end: MON(0, 0, 1),
+        subject: "Wiskunde",
+        test: "Proefwerk",
+        allDay: true,
+      },
+    ]);
+    assert.deepEqual(lessonsOnDay(test.lessons, MON(8)), []);
+    assert.deepEqual(presenceAt(test.lessons, MON(10)), { kind: "no-school" });
+    assert.deepEqual(commonFreeSlots([test], new Date(MON(8))), {
+      slots: [],
+      allDoneAt: null,
+      withLessons: 0,
+    });
+    const t = dayTimeline([test], new Date(MON(8)));
+    assert.equal(t.startMin, 8 * 60);
+    assert.equal(t.endMin, 16 * 60);
+    assert.equal(t.rows[0].blocks.length, 1);
+    assert.equal(t.rows[0].blocks[0].allDay, true);
+    assert.equal(t.rows[0].blocks[0].test, "Proefwerk");
   });
 });
 
