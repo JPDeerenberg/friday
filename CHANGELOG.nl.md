@@ -2,6 +2,13 @@
 
 Deze changelog is voor leerlingen geschreven. Nieuwe versies staan bovenaan.
 
+## 2.25.2
+
+### Opgelost
+
+- **Toetsen van vrienden zijn weer zichtbaar op de Vrienden-pagina.** Sommige scholen zetten een toets niet als gewone les in Magister, maar als dagafspraak, als afspraak zonder lesuur of in het toetsrooster. Friday herkent die toetsen nu ook en laat ze zien in de agenda van je vriend.
+- **Toetsen zonder tijd verstoren je tussenuren niet.** Een toets die de hele dag duurt telt niet als lestijd, zodat vrije momenten en de tijdlijn gewoon kloppen.
+
 ## 2.25.1
 
 Onderhoudsrelease met beveiligings- en bibliotheekupdates. Deze versie bevat ook
