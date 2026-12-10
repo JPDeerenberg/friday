@@ -1,4 +1,4 @@
-import{E as e,Et as t,G as n,H as r,I as i,K as a,Tt as o,W as s,X as c,Y as l,_t as u,bt as d,ft as f,ht as p,it as m,mt as h,nt as g,ot as _,pt as v,rt as y,t as b,tt as x,yt as S}from"./BpVFrqdE.js";import{n as C,t as w}from"./BF1s27cL.js";import{n as T,s as E}from"./D8I_u7z4.js";import{a as D}from"./CSivx3CF.js";import{t as O}from"./r0xUnEXS.js";function k(e){return e?C(w(e).replace(/<\s*br\s*\/?\s*>/gi,`
+import{E as e,Et as t,G as n,H as r,I as i,K as a,Tt as o,W as s,X as c,Y as l,_t as u,bt as d,ft as f,ht as p,it as m,mt as h,nt as g,ot as _,pt as v,rt as y,t as b,tt as x,yt as S}from"./BpVFrqdE.js";import{n as C,t as w}from"./BF1s27cL.js";import{n as T,s as E}from"./BiHMZuqr.js";import{a as D}from"./CSivx3CF.js";import{t as O}from"./r0xUnEXS.js";function k(e){return e?C(w(e).replace(/<\s*br\s*\/?\s*>/gi,`
 `).replace(/<\/(p|div|li|h[1-6]|tr)\s*>/gi,`
 `).replace(/<li[^>]*>/gi,`• `)).replace(/[ \t\u00a0]+/g,` `).replace(/ *\n */g,`
 `).replace(/\n{3,}/g,`
