@@ -43,13 +43,17 @@ const midnight = (ms: number) =>
   ).getTime();
 const sameDay = (a: number, b: number) => midnight(a) === midnight(b);
 
-/** All lessons of `lessons` that start on the same calendar day as `at`, sorted. */
+/**
+ * All timed lessons of `lessons` that start on the same calendar day as `at`,
+ * sorted. All-day test markers are left out: they must not make someone look
+ * busy or stretch the timeline.
+ */
 export function lessonsOnDay(
   lessons: ReadonlyArray<AbsoluteLesson>,
   at: number,
 ): AbsoluteLesson[] {
   return lessons
-    .filter((l) => sameDay(l.start, at))
+    .filter((l) => !l.allDay && sameDay(l.start, at))
     .sort((a, b) => a.start - b.start);
 }
 
@@ -357,6 +361,8 @@ export interface TimelineBlock {
   homework?: string;
   test?: string;
   note?: string;
+  /** Whole-day test marker, shown in the agenda but not on the time axis. */
+  allDay?: boolean;
 }
 
 export interface TimelineRow {
@@ -382,10 +388,13 @@ export function dayTimeline(
   day: Date,
 ): Timeline {
   const at = day.getTime();
-  const rows: TimelineRow[] = people.map((person) => ({
-    person,
-    blocks: lessonsOnDay(person.lessons, at).map((l, i) => ({
-      key: `${l.start}:${i}`,
+  const rows: TimelineRow[] = people.map((person) => {
+    const dayLessons = lessonsOnDay(person.lessons, at);
+    const allDay = person.lessons.filter(
+      (l) => l.allDay && sameDay(l.start, at),
+    );
+    const block = (l: AbsoluteLesson, key: string): TimelineBlock => ({
+      key,
       start: l.start,
       end: l.end,
       subject: l.subject,
@@ -394,12 +403,21 @@ export function dayTimeline(
       ...(l.homework ? { homework: l.homework } : {}),
       ...(l.test ? { test: l.test } : {}),
       ...(l.note ? { note: l.note } : {}),
-    })),
-  }));
+      ...(l.allDay ? { allDay: true } : {}),
+    });
+    return {
+      person,
+      blocks: [
+        ...allDay.map((l, i) => block(l, `d:${i}:${l.start}`)),
+        ...dayLessons.map((l, i) => block(l, `${l.start}:${i}`)),
+      ],
+    };
+  });
   let startMin = 8 * 60;
   let endMin = 16 * 60;
   for (const r of rows) {
     for (const b of r.blocks) {
+      if (b.allDay) continue;
       startMin = Math.min(
         startMin,
         Math.floor(minutesOfDay(b.start) / 60) * 60,

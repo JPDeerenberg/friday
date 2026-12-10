@@ -230,6 +230,19 @@ describe("sanitizeState", () => {
     );
     assert.deepEqual(sanitizeState(JSON.parse(JSON.stringify(s))), s);
   });
+  it("keeps an all-day test marker", () => {
+    const marked: SharedLesson = {
+      day: 0,
+      start: 0,
+      end: 24 * 60,
+      subject: "Wiskunde",
+      test: "Proefwerk",
+      allDay: true,
+    };
+    const s = snap("aaaaaaaa", { lessons: [marked] });
+    const out = sanitizeState({ myId: ME, friends: [{ snapshot: s }] });
+    assert.deepEqual(out?.friends[0].snapshot.lessons, [marked]);
+  });
   it("rejects states without a valid id and survives garbage", () => {
     assert.equal(sanitizeState(null), null);
     assert.equal(sanitizeState("x"), null);

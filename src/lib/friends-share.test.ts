@@ -90,6 +90,21 @@ describe("encode / decode", () => {
     const s = snapshot({ lessons: [], name: "Zoë 🎒" });
     assert.deepEqual(await decodeSnapshot(await encodeSnapshot(s)), s);
   });
+  it("round-trips an all-day test marker", async () => {
+    const s = snapshot({
+      lessons: [
+        {
+          day: 0,
+          start: 0,
+          end: 24 * 60,
+          subject: "Wiskunde",
+          test: "Proefwerk",
+          allDay: true,
+        },
+      ],
+    });
+    assert.deepEqual(await decodeSnapshot(await encodeSnapshot(s)), s);
+  });
   it("still works without CompressionStream (raw format)", async () => {
     const g = globalThis as { CompressionStream?: unknown };
     const saved = g.CompressionStream;
@@ -256,6 +271,85 @@ describe("building from the agenda", () => {
         subject: "Nederlands",
         teacher: "J. Jansen (JAN)",
         room: "B214",
+      },
+    ]);
+  });
+  it("keeps tests that Magister does not schedule as a normal lesson", () => {
+    const events = [
+      // Whole-day test (no lesson hour, DuurtHeleDag).
+      event({
+        Id: 10,
+        LesuurVan: null as never,
+        DuurtHeleDag: true,
+        InfoType: 2,
+        Start: new Date(2026, 10, 9, 0, 0).toISOString(),
+        Einde: new Date(2026, 10, 9, 0, 0).toISOString(),
+        Omschrijving: "Proefwerk H1",
+      }),
+      // Test with its own time but without a lesson hour.
+      event({
+        Id: 11,
+        LesuurVan: null as never,
+        InfoType: 4,
+        Start: new Date(2026, 10, 10, 13, 30).toISOString(),
+        Einde: new Date(2026, 10, 10, 14, 20).toISOString(),
+      }),
+      // "Defined differently": a normal appointment whose title says proefwerk.
+      event({
+        Id: 12,
+        LesuurVan: null as never,
+        InfoType: 0,
+        Start: new Date(2026, 10, 11, 10, 0).toISOString(),
+        Einde: new Date(2026, 10, 11, 10, 50).toISOString(),
+        Omschrijving: "Proefwerk Frans H2",
+        Vakken: [{ Id: 2, Naam: "Frans" }],
+      }),
+      // A non-test appointment without a lesson hour must still be ignored.
+      event({
+        Id: 13,
+        LesuurVan: null as never,
+        InfoType: 0,
+        Start: new Date(2026, 10, 12, 10, 0).toISOString(),
+        Einde: new Date(2026, 10, 12, 10, 50).toISOString(),
+        Omschrijving: "Mentorgesprek",
+      }),
+      // A cancelled test is free time, not a test.
+      event({
+        Id: 14,
+        Status: 5,
+        InfoType: 2,
+        Start: new Date(2026, 10, 13, 10, 0).toISOString(),
+        Einde: new Date(2026, 10, 13, 10, 50).toISOString(),
+      }),
+    ];
+    assert.deepEqual(lessonsFromEvents(events, WS, 14), [
+      {
+        day: 0,
+        start: 0,
+        end: 24 * 60,
+        subject: "Wiskunde",
+        teacher: "J. Jansen (JAN)",
+        room: "B214",
+        test: "Proefwerk",
+        allDay: true,
+      },
+      {
+        day: 1,
+        start: 13 * 60 + 30,
+        end: 14 * 60 + 20,
+        subject: "Wiskunde",
+        teacher: "J. Jansen (JAN)",
+        room: "B214",
+        test: "SO",
+      },
+      {
+        day: 2,
+        start: 10 * 60,
+        end: 10 * 60 + 50,
+        subject: "Frans",
+        teacher: "J. Jansen (JAN)",
+        room: "B214",
+        test: "Proefwerk Frans H2",
       },
     ]);
   });

@@ -16,6 +16,7 @@
  */
 import type { CalendarEvent } from "./types.ts";
 import { isTimetabledLesson } from "./next-lesson.ts";
+import { detectTest } from "./test-detection.ts";
 
 export const SHARE_BASE = "https://fridayapp.nl/";
 
@@ -32,6 +33,12 @@ export interface SharedLesson {
   homework?: string;
   test?: string;
   note?: string;
+  /**
+   * A test that Magister does not schedule as a lesson (no lesson hour or
+   * whole-day): `start`/`end` span the day, but it must not count as class
+   * time for free periods or the timeline.
+   */
+  allDay?: boolean;
 }
 
 export interface ScheduleSnapshot {
@@ -309,7 +316,40 @@ export function newSenderId(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Turns calendar events into the lessons that are shared (cancelled lessons are left out: they are free time). */
+/**
+ * The test label for an event. Besides Magister's InfoType, teachers also add
+ * tests as a normal appointment/opdracht with only a title or note (and schools
+ * publish them in a separate "toetsrooster"). Use the shared detector so those
+ * show up as tests too.
+ */
+function testText(e: CalendarEvent): string {
+  const fromInfoType = testLabel(e.InfoType);
+  if (fromInfoType) return fromInfoType;
+  const detection = detectTest({
+    Type: e.Type,
+    InfoType: e.InfoType,
+    Opmerking: e.Opmerking,
+    Aantekening: e.Aantekening,
+    Inhoud: e.Inhoud,
+    Omschrijving: e.Omschrijving,
+  });
+  if (detection.isTest)
+    return (
+      cleanText(detection.hint || e.Omschrijving || "Toets", MAX_TEST_CHARS) ||
+      "Toets"
+    );
+  // CalendarType 103 is Magister's "toetsrooster" (exam schedule).
+  if (e.Type === 103)
+    return cleanText(e.Omschrijving || "Toets", MAX_TEST_CHARS) || "Toets";
+  return "";
+}
+
+/**
+ * Turns calendar events into the lessons that are shared (cancelled lessons are
+ * left out: they are free time). Tests are kept even when Magister does not
+ * model them as a timetabled lesson: a test without a lesson hour or with
+ * `DuurtHeleDag` becomes an all-day marker instead of disappearing.
+ */
 export function lessonsFromEvents(
   events: ReadonlyArray<CalendarEvent>,
   windowStart: string,
@@ -318,7 +358,11 @@ export function lessonsFromEvents(
   const origin = localMidnight(windowStart, 0).getTime();
   const out: SharedLesson[] = [];
   for (const e of events) {
-    if (!isTimetabledLesson(e)) continue;
+    if (e.Status === 4 || e.Status === 5) continue;
+    const timetabled = isTimetabledLesson(e);
+    const test = testText(e);
+    if (!timetabled && !test) continue;
+
     const start = new Date(e.Start);
     const end = new Date(e.Einde);
     if (isNaN(start.getTime()) || isNaN(end.getTime())) continue;
@@ -332,18 +376,30 @@ export function lessonsFromEvents(
         86400000,
     );
     if (day < 0 || day >= days) continue;
-    const startMin =
+
+    let startMin =
       Math.floor((start.getHours() * 60 + start.getMinutes()) / UNIT) * UNIT;
-    const endMin =
+    let endMin =
       Math.ceil((end.getHours() * 60 + end.getMinutes()) / UNIT) * UNIT;
-    if (startMin < TIME_BASE_MIN || endMin <= startMin) continue;
-    if (
-      (endMin - startMin) / UNIT > 255 ||
-      (startMin - TIME_BASE_MIN) / UNIT > 255
-    )
-      continue;
+    let allDay = false;
+    const hasTime =
+      !e.DuurtHeleDag &&
+      startMin >= TIME_BASE_MIN &&
+      endMin > startMin &&
+      (endMin - startMin) / UNIT <= 255 &&
+      (startMin - TIME_BASE_MIN) / UNIT <= 255;
+    if (!hasTime) {
+      // A test without a usable time still has to be visible; mark the whole day.
+      if (!test) continue;
+      startMin = 0;
+      endMin = 24 * 60;
+      allDay = true;
+    }
+
     const subject =
-      cleanSubject(e.Vakken?.[0]?.Naam || e.Omschrijving || "Les") || "Les";
+      cleanSubject(
+        e.Vakken?.[0]?.Naam || e.Omschrijving || (allDay ? test : "") || "Les",
+      ) || "Les";
     const teacher = cleanText(
       (e.Docenten ?? []).map((d) => d.Naam).join(", "),
       MAX_TEACHER_CHARS,
@@ -357,13 +413,6 @@ export function lessonsFromEvents(
         ? cleanText(e.Inhoud || e.Omschrijving, MAX_HOMEWORK_CHARS) ||
           "Huiswerk"
         : "";
-    const test = cleanText(
-      testLabel(e.InfoType) ||
-        (e.InfoType != null && e.InfoType >= 2 && e.InfoType <= 5
-          ? e.Omschrijving
-          : ""),
-      MAX_TEST_CHARS,
-    );
     const note =
       e.InfoType !== 1 &&
       e.InfoType !== 2 &&
@@ -382,6 +431,7 @@ export function lessonsFromEvents(
       ...(homework ? { homework } : {}),
       ...(test ? { test } : {}),
       ...(note ? { note } : {}),
+      ...(allDay ? { allDay: true } : {}),
     });
   }
   return out.sort((a, b) => a.day - b.day || a.start - b.start);
@@ -416,6 +466,8 @@ export interface AbsoluteLesson {
   homework?: string;
   test?: string;
   note?: string;
+  /** Whole-day test marker: never counts as class time. */
+  allDay?: boolean;
 }
 
 export function absoluteLessons(s: ScheduleSnapshot): AbsoluteLesson[] {
@@ -438,6 +490,7 @@ export function absoluteLessons(s: ScheduleSnapshot): AbsoluteLesson[] {
       ...(l.homework ? { homework: l.homework } : {}),
       ...(l.test ? { test: l.test } : {}),
       ...(l.note ? { note: l.note } : {}),
+      ...(l.allDay ? { allDay: true } : {}),
     };
   });
 }
@@ -600,6 +653,7 @@ function decodeJsonSnapshot(withCrc: Uint8Array): ScheduleSnapshot {
         : {}),
       ...(raw.test ? { test: cleanText(raw.test, MAX_TEST_CHARS) } : {}),
       ...(raw.note ? { note: cleanText(raw.note, MAX_NOTE_CHARS) } : {}),
+      ...(raw.allDay === true ? { allDay: true } : {}),
     });
   }
   return {
@@ -615,7 +669,9 @@ function decodeJsonSnapshot(withCrc: Uint8Array): ScheduleSnapshot {
 /** The text after `#friend=` in a share link. */
 export async function encodeSnapshot(s: ScheduleSnapshot): Promise<string> {
   if (
-    s.lessons.some((l) => l.teacher || l.room || l.homework || l.test || l.note)
+    s.lessons.some(
+      (l) => l.teacher || l.room || l.homework || l.test || l.note || l.allDay,
+    )
   ) {
     return encodeJsonSnapshot(s);
   }
@@ -730,7 +786,7 @@ export async function readShareLink(text: string): Promise<ScheduleSnapshot> {
 const lessonKey = (l: SharedLesson) =>
   `${l.day}|${l.start}|${l.end}|${l.subject}|${l.teacher ?? ""}|${
     l.room ?? ""
-  }|${l.homework ?? ""}|${l.test ?? ""}|${l.note ?? ""}`;
+  }|${l.homework ?? ""}|${l.test ?? ""}|${l.note ?? ""}|${l.allDay ? "1" : ""}`;
 
 /** Same schedule => same signature. Used to notice that a new QR is needed. */
 export function scheduleSignature(
