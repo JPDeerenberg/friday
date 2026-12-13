@@ -1212,7 +1212,7 @@
   </div>
 {:else}
   <div
-    class="flex flex-col md:flex-row h-full overflow-hidden bg-surface-950 pt-[env(safe-area-inset-top)] theme-{$userSettings.themeColor} mode-{effectiveMode}"
+    class="flex flex-col md:flex-row app-shell overflow-hidden bg-surface-950 pt-[env(safe-area-inset-top)] theme-{$userSettings.themeColor} mode-{effectiveMode}"
     style="--custom-primary: {$userSettings.customThemeColor || '#8b5cf6'}"
   >
     {#if $isLoggedIn}
@@ -1373,7 +1373,7 @@
 
       <!-- ====== DESKTOP: Sidebar ====== -->
       <aside
-        class="hidden md:flex flex-col {sidebarCollapsed
+        class="hidden md:flex flex-col min-h-0 {sidebarCollapsed
           ? 'w-16'
           : 'w-56'} bg-surface-900 border-r border-surface-700/50 transition-all duration-300 shrink-0"
       >
@@ -1392,7 +1392,9 @@
         </div>
 
         <!-- Nav items -->
-        <nav class="flex-1 py-3 px-2 space-y-6 overflow-y-auto no-scrollbar">
+        <nav
+          class="flex-1 min-h-0 py-3 px-2 space-y-6 overflow-y-auto no-scrollbar"
+        >
           {#each navGroups as group}
             <div class="space-y-1">
               {#if !sidebarCollapsed}
@@ -1535,9 +1537,12 @@
       </aside>
     {/if}
 
-    <!-- Main content — on mobile add bottom padding so content isn't behind the tab bar -->
+    <!-- Main content — on mobile add bottom padding so content isn't behind the tab bar.
+         min-h-0/min-w-0: flex items default to min-size:auto (= content size),
+         which can stop this scroller shrinking to the shell height and ever
+         scrolling (notably column layout on mobile / WKWebView quirks). -->
     <main
-      class="flex-1 overflow-y-auto {$isLoggedIn
+      class="flex-1 min-h-0 min-w-0 overflow-y-auto {$isLoggedIn
         ? 'pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0'
         : ''}"
     >

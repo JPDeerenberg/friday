@@ -21,10 +21,6 @@ import {
   sanitizeCompensation,
   type CompensationConfig,
 } from "./grades/compensation.ts";
-// cards.ts only has type-only imports, so importing OPEN_MODES here is
-// cycle-free (safe for the plain-Node stores tests too).
-import { OPEN_MODES, type OpenModeSetting } from "./cards.ts";
-
 export const isLoggedIn = writable(false);
 export const personId = writable<number | null>(null);
 export const accountInfo = writable<Account | null>(null);
@@ -149,18 +145,13 @@ export const DEFAULT_SETTINGS = {
   cardIntensity: "vol" as "uit" | "normaal" | "vol",
   // Synthesized sounds during card reveals.
   cardSound: false,
-  // How cards are opened: "auto" (decided per card) or one fixed gesture.
-  // Valid values mirror OPEN_MODES in cards.ts plus "auto" (validated on load).
-  revealStyle: "auto" as OpenModeSetting,
-  // Voorspel-minigame bij het openen: gok eerst je cijfer voor bonus-XP.
-  revealPredict: false,
   compactView: false,
   // Automatisch alles offline bewaren (agenda, cijfers, berichten, ...) voor
   // als Magister of je internet er niet is. Geldt voor de hele app.
   offlineStorage: true,
   // Cijfers die de school tijdelijk verbergt blijven 10 dagen zichtbaar.
   restoreHiddenGrades: true,
-  // Spelletjes-pagina (Blackjack, Rekensprint, Memory en speelbeurs).
+  // Spelletjes-pagina (Blackjack en speelbeurs).
   gamesEnabled: true,
   insufficientThreshold: 5.5,
   // SE (schoolexamen) herkenning: "auto" | "magister" | "off". Alleen deze
@@ -348,10 +339,6 @@ export function loadSettings() {
       if (!MOTION_STYLES.includes(merged.motionStyle)) {
         merged.motionStyle = DEFAULT_SETTINGS.motionStyle;
       }
-      if (!["auto", ...OPEN_MODES].includes(merged.revealStyle)) {
-        merged.revealStyle = DEFAULT_SETTINGS.revealStyle;
-      }
-      merged.revealPredict = merged.revealPredict === true;
       // Missing stored value means "on"; only an explicit false disables it.
       merged.uiHaptics = (parsed as any).uiHaptics !== false;
       // Spelletjes staan standaard aan; alleen een expliciete false zet ze uit.

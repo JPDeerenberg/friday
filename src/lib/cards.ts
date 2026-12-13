@@ -4,9 +4,8 @@
  * Every grade is a collectible card. Everything here is deterministic and
  * derived from the grade itself — rarity is never random, so it stays an honest
  * reflection of the result. The only "luck" is cosmetic (shiny variant and which
- * open-gesture a card uses), and even that is seeded by the grade id so a card
- * looks and behaves the same on every device. The gesture never feeds back into
- * rarity or XP (see `modeForCard`): it only changes how the card is opened.
+ * of the three open-gestures a card uses), and even that is seeded by the grade
+ * id so a card looks and behaves the same on every device.
  *
  * Keep this module free of `#lib` runtime imports (type imports are fine) so it
  * stays importable from plain Node tests.
@@ -23,38 +22,8 @@ export type Rarity =
   | "legendarisch"
   | "mythisch";
 
-/**
- * Every way a card (or pack) can be opened. `tear`/`scratch`/`hold` are the
- * original three PackReveal gestures, `tap` is the plain no-show fallback, and
- * `shake`/`dial`/`slots`/`crack`/`flick` are the Phase-2 additions (see
- * `src/lib/components/reveal/` + `gestureProfile` in reveal-choreography.ts).
- */
-export type OpenMode =
-  | "tear"
-  | "scratch"
-  | "hold"
-  | "tap"
-  | "shake"
-  | "dial"
-  | "slots"
-  | "crack"
-  | "flick";
+export type OpenMode = "tear" | "scratch" | "hold";
 
-/** All open modes, in a stable order for deterministic `auto` selection. */
-export const OPEN_MODES: readonly OpenMode[] = [
-  "tear",
-  "scratch",
-  "hold",
-  "tap",
-  "shake",
-  "dial",
-  "slots",
-  "crack",
-  "flick",
-];
-
-/** `auto` = pick deterministically per card; anything else forces that mode. */
-export type OpenModeSetting = "auto" | OpenMode;
 export type Stamp = "boss" | "clutch" | "pb" | "comeback" | "first";
 
 export interface RarityMeta {
@@ -178,32 +147,9 @@ export function mulberry32(seed: number): () => number {
 
 const MODES: OpenMode[] = ["tear", "scratch", "hold"];
 
-/**
- * Which gesture opens this card. Random-looking, but stable per grade.
- *
- * Deliberately still spreads over the original three modes only: `card.mode`
- * values already in the wild (and the legacy test expectation) must not shift
- * when new modes arrive. New code that wants the full set should use
- * `modeForCard(id, "auto")` instead — same determinism, wider pool.
- */
+/** Which gesture opens this card. Random-looking, but stable per grade. */
 export function openModeFor(id: number): OpenMode {
   return MODES[hash32(`mode:${id}`) % 3];
-}
-
-/**
- * The gesture for a card under a user setting.
- *
- * `setting !== "auto"` always wins (an unknown persisted value falls back to
- * `auto` rather than crashing the reveal). `auto` is a pure function of the
- * card id over {@link OPEN_MODES} — same id, same mode, on every device.
- *
- * INVARIANT (rarity contract): this function reads nothing but `id` and
- * `setting`, and nothing in rarity/XP derivation reads it back. Changing the
- * mode can therefore never change a card's rarity, stamps or XP.
- */
-export function modeForCard(id: number, setting: OpenModeSetting): OpenMode {
-  if (setting !== "auto" && OPEN_MODES.includes(setting)) return setting;
-  return OPEN_MODES[hash32(`openmode:${id}`) % OPEN_MODES.length];
 }
 
 /** 1-in-16 cosmetic shiny variant, stable per grade. */

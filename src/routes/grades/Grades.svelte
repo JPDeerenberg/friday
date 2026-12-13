@@ -76,7 +76,7 @@
     buildTrendPath,
     type ChartData,
   } from "#lib/charts.ts";
-  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { fly } from "svelte/transition";
   import Button from "#lib/components/Button.svelte";
   import Chip from "#lib/components/Chip.svelte";
@@ -93,11 +93,7 @@
     openPackIntent,
     splitGrades,
   } from "#lib/grade-reveal.ts";
-  import {
-    buildCards,
-    type CardData,
-    type OpenModeSetting,
-  } from "#lib/cards.ts";
+  import { buildCards, type CardData } from "#lib/cards.ts";
   import type { Grade, GradePeriod, Schoolyear } from "#lib/types.ts";
 
   type SubjectSummary = {
@@ -169,10 +165,6 @@
   const cardIntensity = $derived(
     ($userSettings.cardIntensity ?? "vol") as "uit" | "normaal" | "vol",
   );
-  const revealStyle = $derived(
-    ($userSettings.revealStyle ?? "auto") as OpenModeSetting,
-  );
-  const revealPredict = $derived($userSettings.revealPredict === true);
 
   // Queue for the pack overlay, captured when it opens (null = closed).
   let revealQueue = $state<CardData[] | null>(null);
@@ -180,73 +172,12 @@
     if (unopenedCards.length === 0) return;
     revealQueue = unopenedCards.slice(0, 5);
   }
-  function openPackAll() {
-    if (unopenedCards.length === 0) return;
-    // PackReveal sorts the queue into pack order (worst → best) itself.
-    revealQueue = [...unopenedCards];
-  }
   function openCards(ids: number[]) {
     const picked = ids
       .map((id) => cardMap.get(id))
       .filter((c): c is CardData => !!c);
     if (picked.length) revealQueue = picked;
   }
-
-  // Long-press (≈500 ms, <10 px movement) on a grade row opens that grade's
-  // card as a single-card pack. Tap/scroll behavior is untouched: we never
-  // preventDefault, and moving >10 px (i.e. scrolling) cancels the timer.
-  let longPressTimer: number | undefined;
-  let longPressStart: { x: number; y: number } | null = null;
-  let longPressFired = false;
-  function cancelLongPress() {
-    if (longPressTimer !== undefined) {
-      clearTimeout(longPressTimer);
-      longPressTimer = undefined;
-    }
-    longPressStart = null;
-  }
-  function openCardLongPress(e: PointerEvent, grade: Grade) {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    // Interactive children (SE switch, "Verwijderen", …) keep their own taps.
-    if (
-      (e.target as HTMLElement).closest?.(
-        "button, input, select, a, [role='switch']",
-      )
-    )
-      return;
-    cancelLongPress();
-    longPressFired = false;
-    longPressStart = { x: e.clientX, y: e.clientY };
-    try {
-      (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-    } catch {}
-    longPressTimer = window.setTimeout(() => {
-      longPressTimer = undefined;
-      longPressFired = true;
-      const card = cardMap.get(grade.CijferId);
-      if (card) revealQueue = [card];
-      try {
-        navigator.vibrate?.(15);
-      } catch {}
-    }, 500);
-  }
-  function longPressMove(e: PointerEvent) {
-    if (longPressTimer === undefined || !longPressStart) return;
-    if (
-      Math.hypot(
-        e.clientX - longPressStart.x,
-        e.clientY - longPressStart.y,
-      ) > 10
-    )
-      cancelLongPress();
-  }
-  function longPressEnd() {
-    cancelLongPress();
-  }
-  function longPressContextMenu(e: Event) {
-    if (longPressFired || longPressTimer !== undefined) e.preventDefault();
-  }
-  onDestroy(cancelLongPress);
   let subjects = $state<SubjectSummary[]>([]);
   let loading = $state(true);
   let selectedSubject = $state<string | null>(null);
@@ -1454,16 +1385,6 @@
           onpeek={() => gradePeek.set(true)}
         />
       {/if}
-      {#if unopenedCards.length > 0}
-        <button
-          type="button"
-          onclick={openPackAll}
-          aria-label="Onthul alle verborgen cijfers"
-          class="w-full rounded-2xl border border-white/10 bg-white/5 px-4 py-2.5 text-left text-label-large text-gray-200 transition-colors hover:bg-white/10"
-        >
-          Onthul alles ({unopenedCards.length})
-        </button>
-      {/if}
     {/if}
 
     {#if loading}
@@ -2397,12 +2318,6 @@
                           ? 'bg-primary-500/10 border-primary-400/50 ring-1 ring-primary-400/30'
                           : 'bg-surface-800/50 border-white/4'}"
                         data-grade-id={grade.CijferId}
-                        role="presentation"
-                        onpointerdown={(e) => openCardLongPress(e, grade)}
-                        onpointermove={longPressMove}
-                        onpointerup={longPressEnd}
-                        onpointercancel={longPressEnd}
-                        oncontextmenu={longPressContextMenu}
                       >
                         <div class="flex items-center justify-between gap-2">
                           <div class="min-w-0 flex-1">
@@ -2637,12 +2552,6 @@
               {@const d = new Date(grade.DatumIngevoerd ?? "")}
               <div
                 class="glass flex items-center justify-between p-4 rounded-2xl gap-3"
-                role="presentation"
-                onpointerdown={(e) => openCardLongPress(e, grade)}
-                onpointermove={longPressMove}
-                onpointerup={longPressEnd}
-                onpointercancel={longPressEnd}
-                oncontextmenu={longPressContextMenu}
               >
                 <div class="flex items-center gap-3.5">
                   <div
@@ -5103,8 +5012,6 @@
     collection={cardList}
     intensity={cardIntensity}
     sound={$userSettings.cardSound === true}
-    openMode={revealStyle}
-    predictEnabled={revealPredict}
     onclose={() => (revealQueue = null)}
   />
 {/if}
