@@ -15,6 +15,7 @@
     addSubtaskToTodo,
     addTodo,
     loadTodos,
+    removeSubtaskFromTodo,
     removeTodo,
     restoreTodoById,
     setTodoDone,
@@ -38,16 +39,26 @@
   let nowMs = $state(Date.now());
   let filter = $state<Filter>("alle");
 
-  // Quick-add form.
+  // Quick-add form. The secondary options (date/priority/repeat) are
+  // collapsed behind the "Meer" toggle by default so adding a plain todo
+  // takes one line; they only eat vertical space when the user opens them.
   let newTitle = $state("");
   let newDue = $state("");
   let newPriority = $state<TodoPriority>("normal");
   let newRepeat = $state<string>("none");
   let customRepeatDays = $state(3);
+  let showAdvanced = $state(false);
   let formError = $state<string | null>(null);
 
-  // Per-todo subtask draft text, keyed by todo id.
+  // Per-todo subtask draft text and expanded state, keyed by todo id.
+  // Subtasks are collapsed by default (the old page expanded every subtask
+  // list plus an add-form on every card, which made the list unusable).
   let subtaskDrafts = $state<Record<string, string>>({});
+  let expandedSubtasks = $state<Record<string, boolean>>({});
+
+  // Done todos live in a collapsible section (closed by default); picking
+  // the "Voltooid" filter opens it via setFilter.
+  let doneExpanded = $state(false);
 
   // Undo/info toast (delete undo, repeat-rollover notice).
   let toast = $state<{ message: string; undoTodoId?: string } | null>(null);
@@ -80,8 +91,7 @@
       await addTodo({
         title: link.title.trim(),
         notes: link.description ?? undefined,
-        due:
-          day && /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : undefined,
+        due: day && /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : undefined,
         priority: "normal",
       });
     } catch {
@@ -126,6 +136,28 @@
     filter === "alle" || filter === "voltooid" ? doneTodos : [],
   );
 
+  // Group the visible open todos by due status for scannable sections.
+  // Filtering preserves sortTodos order within each section.
+  const overdueTodos = $derived(
+    visibleOpen.filter((t) => isTodoOverdue(t, nowMs)),
+  );
+  const todayTodos = $derived(visibleOpen.filter((t) => t.due === todayKey));
+  const laterTodos = $derived(
+    visibleOpen.filter((t) => !!t.due && t.due > todayKey),
+  );
+  const noDateTodos = $derived(visibleOpen.filter((t) => !t.due));
+
+  const hasAdvancedOptions = $derived(
+    !!newDue || newPriority !== "normal" || newRepeat !== "none",
+  );
+
+  function setFilter(next: Filter) {
+    filter = next;
+    // Explicitly opening "Voltooid" should show the done list; other
+    // filters keep it collapsed. The user can still toggle it manually.
+    doneExpanded = next === "voltooid";
+  }
+
   // ------------------------------------------------------------------ form
 
   function repeatFromForm(): TodoRepeat | undefined {
@@ -158,6 +190,7 @@
       newPriority = "normal";
       newRepeat = "none";
       customRepeatDays = 3;
+      showAdvanced = false;
     } catch (err) {
       formError = err instanceof Error ? err.message : String(err);
     }
@@ -181,7 +214,13 @@
   // --------------------------------------------------------------- actions
 
   async function handleToggle(todo: Todo) {
+    const wasDone = todo.done;
     const updated = await setTodoDone(todo.id, !todo.done);
+    if (!wasDone) {
+      // The row moves to the (collapsed) done section; don't leave its
+      // subtasks expanded from the open state.
+      expandedSubtasks = { ...expandedSubtasks, [todo.id]: false };
+    }
     if (updated && todo.repeat && !todo.done && updated.due) {
       showToast(`Klaar! Volgende keer op ${formatDay(updated.due)}.`);
     }
@@ -192,11 +231,22 @@
     showToast(`“${todo.title}” verwijderd`, todo.id);
   }
 
+  function toggleSubtasks(todo: Todo) {
+    expandedSubtasks = {
+      ...expandedSubtasks,
+      [todo.id]: !expandedSubtasks[todo.id],
+    };
+  }
+
   async function handleAddSubtask(todo: Todo) {
     const title = (subtaskDrafts[todo.id] ?? "").trim();
     if (!title) return;
     await addSubtaskToTodo(todo.id, title);
     subtaskDrafts = { ...subtaskDrafts, [todo.id]: "" };
+  }
+
+  async function handleDeleteSubtask(todo: Todo, subtaskId: string) {
+    await removeSubtaskFromTodo(todo.id, subtaskId);
   }
 
   // --------------------------------------------------------------- labels
@@ -214,20 +264,33 @@
     });
   }
 
+  /** Whole days from `fromDay` to `toDay` (negative when toDay is past). */
+  function dayDiff(fromDay: string, toDay: string): number {
+    return Math.round(
+      (parseDay(toDay).getTime() - parseDay(fromDay).getTime()) / 86_400_000,
+    );
+  }
+
   function dueLabel(
     todo: Todo,
   ): { text: string; tone: "overdue" | "today" | "plain" } | null {
     if (!todo.due) return null;
-    const text = formatDay(todo.due);
-    if (todo.done) return { text, tone: "plain" };
-    if (todo.due < todayKey)
-      return { text: `Te laat · ${text}`, tone: "overdue" };
-    if (todo.due === todayKey)
-      return { text: `Vandaag · ${text}`, tone: "today" };
-    const tomorrow = todoDayKey(nowMs + 24 * 60 * 60 * 1000);
-    if (todo.due === tomorrow)
-      return { text: `Morgen · ${text}`, tone: "plain" };
-    return { text, tone: "plain" };
+    if (todo.done) return { text: formatDay(todo.due), tone: "plain" };
+    if (todo.due < todayKey) {
+      const daysLate = dayDiff(todo.due, todayKey);
+      return {
+        text:
+          daysLate === 1
+            ? "Te laat · gisteren"
+            : `Te laat · ${daysLate} dagen geleden`,
+        tone: "overdue",
+      };
+    }
+    if (todo.due === todayKey) return { text: "Vandaag", tone: "today" };
+    const daysAhead = dayDiff(todayKey, todo.due);
+    if (daysAhead === 1) return { text: "Morgen", tone: "plain" };
+    if (daysAhead <= 7) return { text: `in ${daysAhead} dagen`, tone: "plain" };
+    return { text: formatDay(todo.due), tone: "plain" };
   }
 
   function repeatLabel(todo: Todo): string | null {
@@ -247,26 +310,82 @@
   }
 
   const chipBase =
-    "inline-flex items-center whitespace-nowrap px-2 py-0.5 rounded-m3-sm text-label-small border";
+    "inline-flex items-center gap-1 whitespace-nowrap px-2 py-0.5 rounded-m3-sm text-label-small border";
+
+  const emptyState = $derived.by(() => {
+    switch (filter) {
+      case "vandaag":
+        return {
+          title: "Niets voor vandaag",
+          hint: "Taken met een deadline van vandaag of eerder verschijnen hier.",
+        };
+      case "te-laat":
+        return {
+          title: "Niets te laat",
+          hint: "Er staat geen open taak meer achter op de planning.",
+        };
+      case "voltooid":
+        return {
+          title: "Nog niets voltooid",
+          hint: "Afgevinkte taken verschijnen hier.",
+        };
+      default:
+        return {
+          title: "Nog geen taken",
+          hint: "Voeg hierboven je eerste taak toe.",
+        };
+    }
+  });
 </script>
 
 {#snippet todoRow(todo: Todo)}
   {@const due = dueLabel(todo)}
   {@const repeat = repeatLabel(todo)}
   {@const progress = subtaskProgress(todo)}
+  {@const expanded = !!expandedSubtasks[todo.id]}
+  {@const hasMeta =
+    !!due ||
+    todo.priority !== "normal" ||
+    !!repeat ||
+    todo.listId !== DEFAULT_TODO_LIST_ID ||
+    progress.total > 0}
   <article
-    class="glass p-4 rounded-m3-md border border-white/5 bg-surface-900/40"
+    in:fly={{ y: 8, duration: 200 }}
+    out:fly={{ x: -16, duration: 180 }}
+    class="glass p-3 rounded-m3-md border border-white/5 bg-surface-900/40 {todo.done
+      ? 'opacity-70'
+      : isTodoOverdue(todo, nowMs)
+        ? 'border-l-2 border-l-red-400/70'
+        : ''}"
   >
-    <div class="flex items-start gap-3">
-      <input
-        type="checkbox"
-        checked={todo.done}
-        onchange={() => handleToggle(todo)}
+    <div class="flex items-start gap-2.5">
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={todo.done}
         aria-label={todo.done
           ? `Markeer “${todo.title}” als open`
           : `Markeer “${todo.title}” als klaar`}
-        class="mt-1 h-5 w-5 shrink-0 accent-[var(--m3-primary)] cursor-pointer"
-      />
+        onclick={() => handleToggle(todo)}
+        class="mt-0.5 flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-950 {todo.done
+          ? 'border-transparent bg-[var(--m3-primary)] text-on-primary'
+          : 'border-gray-500 text-transparent hover:border-gray-300'}"
+      >
+        {#if todo.done}
+          <svg
+            class="h-5 w-5"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="3"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="20 6 9 17 4 12" />
+          </svg>
+        {/if}
+      </button>
       <div class="flex-1 min-w-0">
         <p
           class="text-body-large leading-snug {todo.done
@@ -276,159 +395,270 @@
           {todo.title}
         </p>
         {#if todo.notes}
-          <p class="text-body-small text-gray-400 whitespace-pre-line mt-1">
+          <p class="text-body-small text-gray-400 whitespace-pre-line mt-0.5">
             {todo.notes}
           </p>
         {/if}
 
-        {#if todo.subtasks.length > 0}
-          <ul class="mt-2 space-y-1">
-            {#each todo.subtasks as sub (sub.id)}
-              <li class="flex items-center gap-2 text-body-small">
-                <input
-                  type="checkbox"
-                  checked={sub.done}
-                  onchange={() => toggleSubtaskInTodo(todo.id, sub.id)}
-                  aria-label={`Deeltaak “${sub.title}” ${sub.done ? "als open" : "als klaar"} markeren`}
-                  class="h-4 w-4 shrink-0 accent-[var(--m3-primary)] cursor-pointer"
-                />
+        {#if hasMeta}
+          <div class="flex flex-wrap items-center gap-1.5 mt-1.5">
+            {#if due}
+              <span
+                class="{chipBase} {due.tone === 'overdue'
+                  ? 'border-red-400/40 bg-red-500/15 text-red-300'
+                  : due.tone === 'today'
+                    ? 'border-transparent bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]'
+                    : 'border-white/10 bg-surface-800/60 text-gray-300'}"
+              >
+                {due.text}
+              </span>
+            {/if}
+            {#if todo.priority === "high"}
+              <span
+                class="{chipBase} border-amber-400/40 bg-amber-500/15 text-amber-300"
+              >
                 <span
-                  class={sub.done
-                    ? "line-through text-gray-500"
-                    : "text-gray-300"}
+                  class="h-1.5 w-1.5 rounded-full bg-amber-400"
+                  aria-hidden="true"
+                ></span>
+                Hoog
+              </span>
+            {:else if todo.priority === "low"}
+              <span
+                class="{chipBase} border-white/10 bg-surface-800/60 text-gray-400"
+              >
+                <span
+                  class="h-1.5 w-1.5 rounded-full bg-gray-500"
+                  aria-hidden="true"
+                ></span>
+                Laag
+              </span>
+            {/if}
+            {#if repeat}
+              <span
+                class="{chipBase} border-white/10 bg-surface-800/60 text-gray-300"
+              >
+                <svg
+                  class="h-3 w-3"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
                 >
-                  {sub.title}
-                </span>
-              </li>
-            {/each}
-          </ul>
+                  <path d="M3 12a9 9 0 0 1 15-6.7L21 8" /><path
+                    d="M21 3v5h-5"
+                  /><path d="M21 12a9 9 0 0 1-15 6.7L3 16" /><path
+                    d="M3 21v-5h5"
+                  />
+                </svg>
+                {repeat}
+              </span>
+            {/if}
+            {#if todo.listId !== DEFAULT_TODO_LIST_ID}
+              <span
+                class="{chipBase} border-white/10 bg-surface-800/60 text-gray-300"
+              >
+                {todo.listId}
+              </span>
+            {/if}
+            {#if progress.total > 0}
+              <span
+                class="{chipBase} border-white/10 bg-surface-800/60 text-gray-300"
+              >
+                {progress.done}/{progress.total}
+              </span>
+            {/if}
+          </div>
         {/if}
 
-        {#if !todo.done}
-          <form
-            class="flex items-center gap-2 mt-2"
-            onsubmit={(e) => {
-              e.preventDefault();
-              void handleAddSubtask(todo);
-            }}
+        {#if expanded}
+          <div
+            in:fly={{ y: -4, duration: 150 }}
+            class="mt-2 space-y-1 border-t border-white/5 pt-2"
           >
-            <input
-              type="text"
-              value={subtaskDrafts[todo.id] ?? ""}
-              oninput={(e) => (subtaskDrafts[todo.id] = e.currentTarget.value)}
-              placeholder="Deeltaak…"
-              autocomplete="off"
-              aria-label={`Deeltaak toevoegen aan “${todo.title}”`}
-              class="flex-1 min-w-0 bg-surface-800 border border-white/10 rounded-m3-sm h-8 px-2 text-body-small text-gray-200 focus:outline-none focus:border-[var(--m3-primary)]"
-            />
-            <Button
-              variant="text"
-              size="sm"
-              type="submit"
-              disabled={!(subtaskDrafts[todo.id] ?? "").trim()}
-            >
-              Toevoegen
-            </Button>
-          </form>
-        {/if}
+            {#if todo.subtasks.length > 0}
+              <ul class="space-y-1">
+                {#each todo.subtasks as sub (sub.id)}
+                  <li class="flex items-center gap-2 text-body-small">
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={sub.done}
+                      aria-label={`Deeltaak “${sub.title}” ${sub.done ? "als open" : "als klaar"} markeren`}
+                      onclick={() => void toggleSubtaskInTodo(todo.id, sub.id)}
+                      class="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-m3-sm border-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 {sub.done
+                        ? 'border-transparent bg-[var(--m3-primary)] text-on-primary'
+                        : 'border-gray-500 text-transparent hover:border-gray-300'}"
+                    >
+                      {#if sub.done}
+                        <svg
+                          class="h-3.5 w-3.5"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="3"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                      {/if}
+                    </button>
+                    <span
+                      class="flex-1 min-w-0 {sub.done
+                        ? 'line-through text-gray-500'
+                        : 'text-gray-300'}"
+                    >
+                      {sub.title}
+                    </span>
+                    <IconButton
+                      size="sm"
+                      onclick={() => handleDeleteSubtask(todo, sub.id)}
+                      aria-label={`Verwijder deeltaak “${sub.title}”`}
+                      title="Deeltaak verwijderen"
+                    >
+                      <svg
+                        class="w-4 h-4"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2.5"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M18 6 6 18M6 6l12 12" />
+                      </svg>
+                    </IconButton>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
 
-        <div class="flex flex-wrap items-center gap-1.5 mt-2.5">
-          {#if due}
-            <span
-              class="{chipBase} {due.tone === 'overdue'
-                ? 'border-red-400/40 bg-red-500/15 text-red-300'
-                : due.tone === 'today'
-                  ? 'border-transparent bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]'
-                  : 'border-white/10 bg-surface-800/60 text-gray-300'}"
-            >
-              {due.text}
-            </span>
-          {/if}
-          {#if todo.priority === "high"}
-            <span
-              class="{chipBase} border-amber-400/40 bg-amber-500/15 text-amber-300"
-            >
-              Hoge prioriteit
-            </span>
-          {:else if todo.priority === "low"}
-            <span
-              class="{chipBase} border-white/10 bg-surface-800/60 text-gray-400"
-            >
-              Lage prioriteit
-            </span>
-          {/if}
-          {#if repeat}
-            <span
-              class="{chipBase} border-white/10 bg-surface-800/60 text-gray-300"
-            >
-              {repeat}
-            </span>
-          {/if}
-          {#if todo.listId !== DEFAULT_TODO_LIST_ID}
-            <span
-              class="{chipBase} border-white/10 bg-surface-800/60 text-gray-300"
-            >
-              {todo.listId}
-            </span>
-          {/if}
-          {#if progress.total > 0}
-            <span
-              class="{chipBase} border-white/10 bg-surface-800/60 text-gray-300"
-            >
-              {progress.done}/{progress.total} deeltaken
-            </span>
-          {/if}
-        </div>
+            {#if !todo.done}
+              <form
+                class="flex items-center gap-2"
+                onsubmit={(e) => {
+                  e.preventDefault();
+                  void handleAddSubtask(todo);
+                }}
+              >
+                <input
+                  type="text"
+                  value={subtaskDrafts[todo.id] ?? ""}
+                  oninput={(e) =>
+                    (subtaskDrafts[todo.id] = e.currentTarget.value)}
+                  placeholder="Deeltaak…"
+                  autocomplete="off"
+                  aria-label={`Deeltaak toevoegen aan “${todo.title}”`}
+                  class="flex-1 min-w-0 bg-surface-800 border border-white/10 rounded-m3-sm h-8 px-2 text-body-small text-gray-200 focus:outline-none focus:border-[var(--m3-primary)]"
+                />
+                <Button
+                  variant="text"
+                  size="sm"
+                  type="submit"
+                  disabled={!(subtaskDrafts[todo.id] ?? "").trim()}
+                >
+                  Toevoegen
+                </Button>
+              </form>
+            {/if}
+          </div>
+        {/if}
       </div>
-      <IconButton
-        onclick={() => handleDelete(todo)}
-        aria-label={`Verwijder “${todo.title}”`}
-        title="Verwijderen"
-      >
-        <svg
-          class="w-5 h-5"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
+      <div class="flex shrink-0 items-start gap-0.5">
+        <IconButton
+          size="sm"
+          onclick={() => toggleSubtasks(todo)}
+          aria-expanded={expanded}
+          aria-label={expanded
+            ? `Deeltaken verbergen voor “${todo.title}”`
+            : progress.total > 0
+              ? `Deeltaken tonen voor “${todo.title}” (${progress.done}/${progress.total})`
+              : `Deeltaak toevoegen aan “${todo.title}”`}
+          title="Deeltaken"
         >
-          <path d="M3 6h18" /><path
-            d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-          /><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-        </svg>
-      </IconButton>
+          <svg
+            class="w-5 h-5 transition-transform {expanded ? 'rotate-180' : ''}"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </IconButton>
+        <IconButton
+          size="sm"
+          onclick={() => handleDelete(todo)}
+          aria-label={`Verwijder “${todo.title}”`}
+          title="Verwijderen"
+        >
+          <svg
+            class="w-5 h-5"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M3 6h18" /><path
+              d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+            /><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+          </svg>
+        </IconButton>
+      </div>
     </div>
   </article>
+{/snippet}
+
+{#snippet sectionHeader(label: string, count: number, toneClass: string)}
+  <h2 class="flex items-center gap-2 px-1 pt-2 text-label-large {toneClass}">
+    {label}
+    <span
+      class="text-label-small px-1.5 py-0.5 rounded-full bg-surface-700 text-gray-300"
+    >
+      {count}
+    </span>
+  </h2>
 {/snippet}
 
 <div class="flex flex-col bg-surface-950 min-h-full">
   <header
     class="sticky top-0 z-20 border-b border-surface-800/50 bg-surface-950/95 backdrop-blur"
   >
-    <div class="max-w-3xl mx-auto w-full px-4 py-4">
-      <div class="flex items-end justify-between gap-3">
-        <div class="min-w-0">
-          <h1 class="text-title-large text-gray-100 truncate">Taken</h1>
-          <p class="text-body-medium text-gray-500 mt-0.5">
-            Je eigen takenlijst, alleen op dit apparaat tenzij je sync aanzet.
-          </p>
-        </div>
-        {#if openTodos.length > 0}
-          <span class="text-label-large text-gray-400 shrink-0">
-            {openTodos.length}
-            {openTodos.length === 1 ? "open taak" : "open taken"}
+    <div class="max-w-3xl mx-auto w-full px-4 py-3">
+      <div class="flex items-center gap-2 min-w-0">
+        <h1 class="text-title-large text-gray-100 truncate">Taken</h1>
+        <span
+          class="{chipBase} border-white/10 bg-surface-800/60 text-gray-300 shrink-0"
+        >
+          {openTodos.length} open
+        </span>
+        {#if overdueCount > 0}
+          <span
+            class="{chipBase} border-red-400/40 bg-red-500/15 text-red-300 shrink-0"
+          >
+            {overdueCount} te laat
           </span>
         {/if}
       </div>
       <div
-        class="flex items-center gap-1.5 mt-3 overflow-x-auto overscroll-contain no-scrollbar"
+        class="flex items-center gap-1.5 mt-2 overflow-x-auto overscroll-contain no-scrollbar"
       >
         <Chip
           variant="filter"
           selected={filter === "alle"}
-          onclick={() => (filter = "alle")}
+          onclick={() => setFilter("alle")}
         >
           Alle
           {#if sorted.length > 0}
@@ -442,7 +672,7 @@
         <Chip
           variant="filter"
           selected={filter === "vandaag"}
-          onclick={() => (filter = "vandaag")}
+          onclick={() => setFilter("vandaag")}
         >
           Vandaag
           {#if todayCount > 0}
@@ -456,7 +686,7 @@
         <Chip
           variant="filter"
           selected={filter === "te-laat"}
-          onclick={() => (filter = "te-laat")}
+          onclick={() => setFilter("te-laat")}
         >
           Te laat
           {#if overdueCount > 0}
@@ -470,7 +700,7 @@
         <Chip
           variant="filter"
           selected={filter === "voltooid"}
-          onclick={() => (filter = "voltooid")}
+          onclick={() => setFilter("voltooid")}
         >
           Voltooid
           {#if doneTodos.length > 0}
@@ -485,12 +715,14 @@
     </div>
   </header>
 
-  <main class="flex-1 overflow-y-auto overscroll-contain pb-24">
-    <div class="max-w-3xl mx-auto w-full p-4 space-y-3">
-      <!-- Quick add -->
+  <main class="flex-1 min-h-0 overflow-y-auto overscroll-contain pb-24">
+    <div class="max-w-3xl mx-auto w-full p-4 space-y-2">
+      <!-- Quick add: primary row always visible; date/priority/repeat
+           behind the sliders toggle, collapsed by default. Sticky so it
+           stays reachable while scrolling a long list. -->
       <form
         onsubmit={handleAdd}
-        class="glass p-4 rounded-m3-md border border-white/5 bg-surface-900/40"
+        class="sticky top-2 z-10 p-3 rounded-m3-md border border-white/10 bg-surface-900 shadow-lg"
       >
         <div class="flex items-center gap-2">
           <input
@@ -500,61 +732,100 @@
             autocomplete="off"
             aria-label="Nieuwe taak"
             maxlength="500"
-            class="flex-1 min-w-0 bg-surface-800 border border-white/10 rounded-m3-sm h-10 px-3 text-body-large text-gray-100 placeholder:text-gray-500 focus:outline-none focus:border-[var(--m3-primary)]"
+            class="flex-1 min-w-0 bg-surface-800 border border-white/10 rounded-m3-sm h-10 px-3 text-body-medium text-gray-100 placeholder:text-gray-500 focus:outline-none focus:border-[var(--m3-primary)]"
           />
+          <IconButton
+            size="sm"
+            onclick={() => (showAdvanced = !showAdvanced)}
+            aria-expanded={showAdvanced}
+            aria-label={showAdvanced
+              ? "Minder opties tonen"
+              : "Meer opties tonen"}
+            title="Meer opties"
+          >
+            <svg
+              class="w-5 h-5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 7h9" /><circle cx="16" cy="7" r="2" /><path
+                d="M4 12h3"
+              /><circle cx="10" cy="12" r="2" /><path d="M4 17h11" /><circle
+                cx="18"
+                cy="17"
+                r="2"
+              />
+            </svg>
+            {#if hasAdvancedOptions}
+              <span
+                class="absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-amber-400"
+                aria-hidden="true"
+              ></span>
+            {/if}
+          </IconButton>
           <Button type="submit" disabled={!newTitle.trim()}>Toevoegen</Button>
         </div>
-        <div class="flex flex-wrap items-center gap-2 mt-3 text-label-large">
-          <label class="flex items-center gap-1.5 text-gray-400">
-            Datum
-            <input
-              type="date"
-              bind:value={newDue}
-              aria-label="Deadline (optioneel)"
-              class="bg-surface-800 border border-white/10 rounded-m3-sm h-8 px-2 text-gray-200 focus:outline-none focus:border-[var(--m3-primary)]"
-            />
-          </label>
-          <label class="flex items-center gap-1.5 text-gray-400">
-            Prioriteit
-            <select
-              bind:value={newPriority}
-              aria-label="Prioriteit"
-              class="bg-surface-800 border border-white/10 rounded-m3-sm h-8 px-2 text-gray-200 focus:outline-none focus:border-[var(--m3-primary)]"
-            >
-              <option value="low">Laag</option>
-              <option value="normal">Normaal</option>
-              <option value="high">Hoog</option>
-            </select>
-          </label>
-          <label class="flex items-center gap-1.5 text-gray-400">
-            Herhaling
-            <select
-              bind:value={newRepeat}
-              aria-label="Herhaling (optioneel)"
-              class="bg-surface-800 border border-white/10 rounded-m3-sm h-8 px-2 text-gray-200 focus:outline-none focus:border-[var(--m3-primary)]"
-            >
-              <option value="none">Geen</option>
-              <option value="daily">Dagelijks</option>
-              <option value="weekly">Wekelijks</option>
-              <option value="weekdays">Weekdagen</option>
-              <option value="custom">Op maat</option>
-            </select>
-          </label>
-          {#if newRepeat === "custom"}
+        {#if showAdvanced}
+          <div
+            in:fly={{ y: -4, duration: 150 }}
+            class="flex flex-wrap items-center gap-2 mt-3 text-label-large"
+          >
             <label class="flex items-center gap-1.5 text-gray-400">
-              Elke
+              Datum
               <input
-                type="number"
-                bind:value={customRepeatDays}
-                min="1"
-                max="365"
-                aria-label="Interval in dagen"
-                class="w-16 bg-surface-800 border border-white/10 rounded-m3-sm h-8 px-2 text-gray-200 focus:outline-none focus:border-[var(--m3-primary)]"
+                type="date"
+                bind:value={newDue}
+                aria-label="Deadline (optioneel)"
+                class="bg-surface-800 border border-white/10 rounded-m3-sm h-8 px-2 text-gray-200 focus:outline-none focus:border-[var(--m3-primary)]"
               />
-              dagen
             </label>
-          {/if}
-        </div>
+            <label class="flex items-center gap-1.5 text-gray-400">
+              Prioriteit
+              <select
+                bind:value={newPriority}
+                aria-label="Prioriteit"
+                class="bg-surface-800 border border-white/10 rounded-m3-sm h-8 px-2 text-gray-200 focus:outline-none focus:border-[var(--m3-primary)]"
+              >
+                <option value="low">Laag</option>
+                <option value="normal">Normaal</option>
+                <option value="high">Hoog</option>
+              </select>
+            </label>
+            <label class="flex items-center gap-1.5 text-gray-400">
+              Herhaling
+              <select
+                bind:value={newRepeat}
+                aria-label="Herhaling (optioneel)"
+                class="bg-surface-800 border border-white/10 rounded-m3-sm h-8 px-2 text-gray-200 focus:outline-none focus:border-[var(--m3-primary)]"
+              >
+                <option value="none">Geen</option>
+                <option value="daily">Dagelijks</option>
+                <option value="weekly">Wekelijks</option>
+                <option value="weekdays">Weekdagen</option>
+                <option value="custom">Op maat</option>
+              </select>
+            </label>
+            {#if newRepeat === "custom"}
+              <label class="flex items-center gap-1.5 text-gray-400">
+                Elke
+                <input
+                  type="number"
+                  bind:value={customRepeatDays}
+                  min="1"
+                  max="365"
+                  aria-label="Interval in dagen"
+                  class="w-16 bg-surface-800 border border-white/10 rounded-m3-sm h-8 px-2 text-gray-200 focus:outline-none focus:border-[var(--m3-primary)]"
+                />
+                dagen
+              </label>
+            {/if}
+          </div>
+        {/if}
         {#if formError}
           <p class="text-body-small text-red-400 mt-2" role="alert">
             {formError}
@@ -564,39 +835,97 @@
 
       {#if !$todosLoaded}
         <p
-          class="text-center text-gray-500 text-body-medium py-16 animate-pulse"
+          class="text-center text-gray-500 text-body-medium py-12 animate-pulse"
         >
           Taken laden…
         </p>
       {:else if visibleOpen.length === 0 && visibleDone.length === 0}
-        <div class="py-16 text-center space-y-3">
+        <div class="py-12 text-center space-y-1.5">
           <svg
-            class="w-12 h-12 mx-auto text-gray-700"
+            class="w-10 h-10 mx-auto text-gray-700"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
             stroke-width="1.5"
             stroke-linecap="round"
             stroke-linejoin="round"
+            aria-hidden="true"
           >
             <circle cx="12" cy="12" r="10" /><path d="m9 12 2 2 4-4" />
           </svg>
-          <p class="text-gray-500 text-body-medium">
-            {filter === "alle"
-              ? "Nog geen taken. Voeg hierboven je eerste taak toe."
-              : "Niets in deze weergave."}
-          </p>
+          <p class="text-gray-300 text-body-medium">{emptyState.title}</p>
+          <p class="text-gray-500 text-body-small">{emptyState.hint}</p>
         </div>
       {:else}
-        {#each visibleOpen as todo (todo.id)}
-          {@render todoRow(todo)}
-        {/each}
-
-        {#if visibleDone.length > 0}
-          <h2 class="text-title-small text-gray-400 pt-4 px-1">Voltooid</h2>
-          {#each visibleDone as todo (todo.id)}
+        {#if overdueTodos.length > 0}
+          {@render sectionHeader(
+            "Te laat",
+            overdueTodos.length,
+            "text-red-300",
+          )}
+          {#each overdueTodos as todo (todo.id)}
             {@render todoRow(todo)}
           {/each}
+        {/if}
+
+        {#if todayTodos.length > 0}
+          {@render sectionHeader("Vandaag", todayTodos.length, "text-gray-200")}
+          {#each todayTodos as todo (todo.id)}
+            {@render todoRow(todo)}
+          {/each}
+        {/if}
+
+        {#if laterTodos.length > 0}
+          {@render sectionHeader("Later", laterTodos.length, "text-gray-400")}
+          {#each laterTodos as todo (todo.id)}
+            {@render todoRow(todo)}
+          {/each}
+        {/if}
+
+        {#if noDateTodos.length > 0}
+          {@render sectionHeader(
+            "Zonder datum",
+            noDateTodos.length,
+            "text-gray-400",
+          )}
+          {#each noDateTodos as todo (todo.id)}
+            {@render todoRow(todo)}
+          {/each}
+        {/if}
+
+        {#if visibleDone.length > 0}
+          <button
+            type="button"
+            onclick={() => (doneExpanded = !doneExpanded)}
+            aria-expanded={doneExpanded}
+            class="flex w-full cursor-pointer items-center gap-2 px-1 pt-3 text-left text-label-large text-gray-400"
+          >
+            <svg
+              class="h-4 w-4 transition-transform {doneExpanded
+                ? 'rotate-180'
+                : ''}"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+            Voltooid
+            <span
+              class="text-label-small px-1.5 py-0.5 rounded-full bg-surface-700 text-gray-300"
+            >
+              {visibleDone.length}
+            </span>
+          </button>
+          {#if doneExpanded}
+            {#each visibleDone as todo (todo.id)}
+              {@render todoRow(todo)}
+            {/each}
+          {/if}
         {/if}
       {/if}
     </div>
@@ -629,6 +958,7 @@
           stroke="currentColor"
           stroke-width="2.5"
           stroke-linecap="round"
+          aria-hidden="true"
         >
           <path d="M18 6 6 18M6 6l12 12" />
         </svg>

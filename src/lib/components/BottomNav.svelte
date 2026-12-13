@@ -37,6 +37,12 @@
   }
 </script>
 
+<!-- Flush-to-bottom contract: the bar stays fixed at bottom-0 with its
+     background on the <nav> itself, so the safe-area padding area below the
+     icons is painted in the same surface colour down to the screen edge.
+     html/body in app.css paint the same surface-950, so any area below the
+     visual viewport (overscroll, keyboard/inset mismatch) is not a
+     contrasting strip under the bar. -->
 <nav
   class="fixed bottom-0 left-0 right-0 z-30 border-t border-surface-800/50 bg-surface-950/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md md:hidden {className}"
 >

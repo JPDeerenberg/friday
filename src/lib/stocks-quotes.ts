@@ -1,15 +1,17 @@
 /**
  * Live end-of-day quotes for the Beurs paper-trading game (Spellen).
  *
- * Native build: the Tauri command `get_stock_quotes` (direct Stooq fetch
- * in Rust). Web build: `GET <apiBase>/quotes` on web-api (same Stooq feed,
- * server-side 1h cache; `apiBase()` already includes the `/api` prefix,
- * mirroring the other WebBackend calls in backend.ts).
+ * Native build: the Tauri command `get_stock_quotes` (direct Yahoo
+ * Finance chart-API fetch in Rust, Stooq CSV as fallback). Web build:
+ * `GET <apiBase>/quotes` on web-api (same Yahoo-primary feed, server-side
+ * 1h cache; `apiBase()` already includes the `/api` prefix, mirroring
+ * the other WebBackend calls in backend.ts).
  *
  * Returns `stocks.ts` `StockQuote` objects (server `closeMicro` becomes
  * `priceMicro`, `fetchedAtMs` is stamped here at call time) and never
- * throws: any failure — offline, sleeping server, Stooq unreachable —
- * yields `[]` so the UI can keep its manual quote entry as fallback.
+ * throws: any failure — offline, sleeping server, quote source
+ * unreachable — yields `[]` so the UI can keep its manual quote entry
+ * as fallback.
  */
 import { invoke } from "@tauri-apps/api/core";
 import {

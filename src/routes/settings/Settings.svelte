@@ -1553,7 +1553,7 @@
           id: "gamesEnabled",
           label: "Spelletjes",
           description:
-            "Toon de Spellen-pagina met Blackjack, Rekensprint, Memory en de speelbeurs. Uit: de spelletjes zijn verborgen; op de Spellen-pagina zelf lees je hoe je ze weer aanzet.",
+            "Toon de Spellen-pagina met Blackjack en de speelbeurs. Uit: de spelletjes zijn verborgen; op de Spellen-pagina zelf lees je hoe je ze weer aanzet.",
           type: "toggle",
         },
       ],
@@ -1656,32 +1656,6 @@
           id: "cardSound",
           label: "Geluid bij kaarten",
           description: "Korte, zelfgemaakte geluidjes tijdens het openen.",
-          type: "toggle",
-        },
-        {
-          id: "revealStyle",
-          label: "Onthul-stijl",
-          description:
-            "Hoe je cijfers opent. Automatisch wisselt per kaart; je zeldzaamheid en XP blijven altijd hetzelfde.",
-          type: "select",
-          options: [
-            { value: "auto", label: "Automatisch (wisselend)" },
-            { value: "tear", label: "Scheuren" },
-            { value: "scratch", label: "Krassen" },
-            { value: "hold", label: "Vasthouden" },
-            { value: "tap", label: "Tikken" },
-            { value: "shake", label: "Schudden" },
-            { value: "dial", label: "Kluis" },
-            { value: "slots", label: "Gokkast" },
-            { value: "crack", label: "Breken" },
-            { value: "flick", label: "Slingeren" },
-          ],
-        },
-        {
-          id: "revealPredict",
-          label: "Voorspel je cijfer",
-          description:
-            "Raad eerst je cijfer. Zit je er dichtbij, dan krijg je een kleine XP-bonus (max. 6 per dag).",
           type: "toggle",
         },
         {

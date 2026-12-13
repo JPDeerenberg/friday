@@ -26,25 +26,45 @@ html {
   touch-action: manipulation;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
-  height: 100%;
 }
 
-/* Height chain fallback for the app shell. The layout root sizes itself with
-   h-[100dvh]; dvh wins on that element where supported, but on cold-launch
-   WKWebView the dynamic viewport can transiently report the small viewport
-   (no ancestor height existed to fall back to, leaving a dead strip at the
-   bottom until a resize). html/body/#app at 100% plus -webkit-fill-available
-   on body (unsupported engines drop it and keep 100%) give the shell a
-   steady %-of-window height to resolve against. */
+/* Height chain for the app shell. The layout root (.app-shell) sizes itself
+   in dvh — a definite viewport height on its own — with vh as the fallback
+   for engines without dvh. html/body keep height:100% purely as the sane
+   %-chain for h-full descendants. Deliberately no height:-webkit-fill-available
+   on body: as a height it can resolve against the large-viewport ICB while
+   the visual viewport is smaller (or vice versa on cold-launch WKWebView),
+   making %-heights indefinite in practice and detaching fixed bottom-0
+   anchors (BottomNav) from the visible screen bottom (dead strip below the
+   nav). dvh tracks the visual viewport dynamically, which covers the
+   transient small-viewport case without that mismatch. There is no #app
+   element (app.html wraps the app in a display:contents div), so
+   %-heights must resolve through body, not through a phantom wrapper.
+   html/body also paint surface-950 so canvas/overscroll area below the
+   fixed BottomNav matches the nav's bg instead of showing a contrasting
+   strip (body used bg-gray-950 before, a different colour). */
 html,
-body,
-#app {
+body {
   height: 100%;
+  background-color: var(--color-surface-950);
 }
 body {
-  height: -webkit-fill-available;
+  min-height: 100%;
   overscroll-behavior-y: contain;
   overscroll-behavior-x: none;
+}
+
+/* App shell root (see +layout.svelte): vh for legacy engines, dvh where
+   supported (@supports, so the fallback survives minification). Definite in
+   both cases, unlike h-full whose %-chain broke when body height came
+   from -webkit-fill-available. */
+.app-shell {
+  height: 100vh;
+}
+@supports (height: 100dvh) {
+  .app-shell {
+    height: 100dvh;
+  }
 }
 
 /* The layout's <main> is the real scroller; stop overscroll chaining to the
