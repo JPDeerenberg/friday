@@ -51,8 +51,8 @@ targets:
           - UIInterfaceOrientationPortrait
         UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationPortrait
-        CFBundleShortVersionString: 2.10.3
-        CFBundleVersion: "2.10.3"
+        CFBundleShortVersionString: 2.26.0
+        CFBundleVersion: "2.26.0"
     entitlements:
       path: friday_iOS/friday_iOS.entitlements
     scheme:
