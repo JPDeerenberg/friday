@@ -2,9 +2,14 @@
  * Notification adapters for desktop (Tauri plugin) and web (Notification API).
  *
  * The shared engine only knows this small interface. Android deliberately has
- * no adapter here: Kotlin `SyncWorker` remains its only notifier.
+ * no adapter here: Kotlin `SyncWorker` remains its only notifier. iOS has
+ * none either: the Tauri notification plugin is excluded for iOS (see the
+ * `cfg(not(target_os = "ios"))` gates in Cargo.toml/lib.rs) and Safari /
+ * WKWebView expose no usable `Notification` constructor, so the factory
+ * below returns the unsupported adapter there and the engine skips cleanly.
  */
 
+import { isIOSApp, isIOSDevice } from "./backend.ts";
 import type { NotifyEvent } from "./notify-diff.ts";
 
 export type NotifyPermission = NotificationPermission | "unsupported";
@@ -37,6 +42,15 @@ export function isAndroidTauri(host: unknown = globalThis): boolean {
   const nav =
     w?.navigator ?? (typeof navigator !== "undefined" ? navigator : undefined);
   return !!w?.__TAURI__ && /Android/i.test(nav?.userAgent ?? "");
+}
+
+/**
+ * True for the iOS app (Tauri webview), never for Safari — mirror of
+ * `isAndroidTauri`. The canonical implementation lives in backend.ts
+ * (`isIOSApp`), next to the device-wide `isIOSDevice` the factory uses.
+ */
+export function isIOSTauri(host: unknown = globalThis): boolean {
+  return isIOSApp(host);
 }
 
 /** True inside a Tauri webview (desktop or Android). */
@@ -496,6 +510,12 @@ export function createDefaultNotifyAdapter(
 ): NotifyAdapter {
   if (typeof window === "undefined") return unsupportedAdapter();
   if (isAndroidTauri(host)) return unsupportedAdapter();
+  // iOS (app or Safari): no notification plugin and no Notification
+  // constructor to fall back on, so the desktop/web adapters could never
+  // show anything. Return the unsupported adapter like Android — every
+  // caller already handles it (engine skips on non-granted permission,
+  // Settings/test buttons report "unsupported" instead of pretending).
+  if (isIOSDevice(host)) return unsupportedAdapter();
   if (isTauri(host)) return createDesktopAdapter();
   return createWebAdapter();
 }

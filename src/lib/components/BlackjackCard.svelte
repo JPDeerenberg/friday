@@ -451,7 +451,7 @@
 
   function settle(next: BlackjackHand): void {
     if (!next.result) return;
-    awardXp(next.payout);
+    awardXp(next.payout, { kind: "game_payout", ref: "blackjack" });
     recordHand(next.result, next.totalWager, next.payout);
     if (next.result === "win" || next.result === "blackjack")
       recordQuestEvent("blackjack_won");

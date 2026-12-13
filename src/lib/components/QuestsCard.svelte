@@ -9,26 +9,39 @@
    */
   import { onMount } from "svelte";
   import Icon from "#lib/components/Icon.svelte";
-  import { quests, recordQuestEvent } from "#lib/quests-store.ts";
+  import {
+    quests,
+    xpLedger,
+    entriesForSeason,
+    recordQuestEvent,
+    trustedNowMs,
+  } from "#lib/quests-store.ts";
   import {
     todaysRows,
     weekRows,
     weekStreak,
+    earnedXp,
     DAILY_XP_CAP,
   } from "#lib/quests.ts";
   import { levelInfo } from "#lib/cards.ts";
 
   onMount(() => recordQuestEvent("app_open"));
 
-  let now = $state(new Date());
+  // Trusted time (server-anchored, see quests-store) so display rollover
+  // matches the rollover the store applies on mutations.
+  let now = $state(new Date(trustedNowMs()));
   onMount(() => {
-    const t = setInterval(() => (now = new Date()), 60_000);
+    const t = setInterval(() => (now = new Date(trustedNowMs())), 60_000);
     return () => clearInterval(t);
   });
 
   const today = $derived(todaysRows($quests, now));
   const week = $derived(weekRows($quests, now));
-  const level = $derived(levelInfo($quests.xp));
+  // Level runs on earned XP from the ledger; the header total stays the wallet.
+  const earned = $derived(
+    earnedXp($quests, entriesForSeason($xpLedger, $quests.season)),
+  );
+  const level = $derived(levelInfo(earned));
   const streak = $derived(weekStreak($quests, now));
   const allDone = $derived(today.every((r) => r.done));
 </script>

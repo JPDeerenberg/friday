@@ -300,6 +300,24 @@ pub async fn download_file(
         });
     }
 
+    // iOS: the file is in the app cache — hand it to the native share sheet
+    // so the user can actually reach it, instead of reporting a sandbox path.
+    #[cfg(target_os = "ios")]
+    {
+        use tauri::Manager;
+        let window = app.get_webview_window("main").ok_or_else(|| {
+            "Kon het bestand niet delen: geen hoofdvenster gevonden.".to_string()
+        })?;
+        crate::share_file::share_file(&window, &save_path)
+            .map_err(|e| format!("Kon het bestand niet delen: {}", e))?;
+        return Ok(DownloadResult {
+            path: save_path.to_string_lossy().to_string(),
+            location: "shared".to_string(),
+            opened: true,
+        });
+    }
+
+    // Desktop tail (unreachable on iOS, where the block above returns first).
     #[cfg(not(target_os = "android"))]
     {
         let path = save_path.to_string_lossy().to_string();

@@ -19,10 +19,62 @@ export type SyncCategory =
   | "letterScan"
   | "calendar"
   | "grades"
-  | "chats";
+  | "chats"
+  | "todos";
 
 export interface SyncCategoryState {
   enabled: boolean;
+}
+
+/**
+ * Default per-category switches for a device that has no stored preference
+ * yet. `todos` starts OFF: todos are local-only until the user explicitly
+ * turns their sync category on.
+ */
+export const DEFAULT_SYNC_CATEGORIES: Record<SyncCategory, SyncCategoryState> =
+  {
+    settings: { enabled: true },
+    plan: { enabled: true },
+    friends: { enabled: true },
+    notes: { enabled: true },
+    quests: { enabled: true },
+    casino: { enabled: true },
+    cards: { enabled: true },
+    ai: { enabled: true },
+    letterScan: { enabled: true },
+    calendar: { enabled: true },
+    grades: { enabled: true },
+    chats: { enabled: true },
+    todos: { enabled: false },
+  };
+
+/**
+ * Merge stored category switches over the defaults, honouring an explicit
+ * stored `true` *and* an explicit stored `false` for every category.
+ *
+ * Regression note: the previous merge in `loadSyncSettings` only copied a
+ * stored `false` over the defaults, so a stored `true` for a category whose
+ * default is `false` (e.g. `todos`) was silently lost on every load. Any
+ * non-boolean stored value falls back to the default. Returns fresh objects;
+ * the defaults are never mutated.
+ */
+export function mergeSyncCategories(
+  stored:
+    | Partial<Record<SyncCategory, Partial<SyncCategoryState>>>
+    | null
+    | undefined,
+): Record<SyncCategory, SyncCategoryState> {
+  const out = {} as Record<SyncCategory, SyncCategoryState>;
+  for (const key of Object.keys(DEFAULT_SYNC_CATEGORIES) as SyncCategory[]) {
+    const enabled = stored?.[key]?.enabled;
+    out[key] = {
+      enabled:
+        typeof enabled === "boolean"
+          ? enabled
+          : DEFAULT_SYNC_CATEGORIES[key].enabled,
+    };
+  }
+  return out;
 }
 
 export interface SyncSettings {

@@ -41,8 +41,18 @@
   import WrappedCard from "#lib/components/WrappedCard.svelte";
   import WrappedStory from "#lib/components/WrappedStory.svelte";
   import AbsenceStatsCard from "#lib/components/AbsenceStatsCard.svelte";
-  import { recordQuestEvent } from "#lib/quests-store.ts";
-  import { homeworkKey } from "#lib/quests.ts";
+  import {
+    entriesForSeason,
+    quests,
+    recordQuestEvent,
+    xpLedger,
+  } from "#lib/quests-store.ts";
+  import { levelInfo } from "#lib/cards.ts";
+  import {
+    collectWidgetSnapshotInput,
+    writeWidgetSnapshot,
+  } from "#lib/widget-snapshot-writer.ts";
+  import { earnedXp, homeworkKey } from "#lib/quests.ts";
   import {
     gradePeek,
     gradeRevealState,
@@ -63,6 +73,8 @@
   // While grade reveal is on, every grade stays hidden until its card is opened
   // (see #lib/grade-reveal); the dashboard offers a banner instead. Opening a
   // pack happens on the grades page, where cards are built from the full list.
+  // `pendingGrades` below counts that same full list (the fetch swaps in the
+  // full current-year list when reveal is on), so banner and pack agree.
   let allLatestGrades = $state<Grade[]>([]);
   const revealEnabled = $derived($userSettings.gradeReveal !== false);
   const latestSplit = $derived(
@@ -214,9 +226,31 @@
       // 3. Grades — fallback only when the recent endpoint SUCCEEDS with an
       //    empty list (fresh account). Never on error (esp. rate-limit):
       //    retrying via schoolyears+grades would amplify the storm.
+      //
+      //    Pending-count parity with the Cijfers page: the banner count is
+      //    `splitGrades(...).hidden.length`, and the pack count there is the
+      //    same split (via `buildCards`, identical hide criteria) over the
+      //    FULL current-year list from `getGrades`. Counting over the top-5
+      //    recent sample undercounts whenever an unopened grade falls
+      //    outside those 5 — or an average/letter entry crowds it out — so
+      //    with reveal on, that same full list is the count source here
+      //    too. `getGrades`/`getSchoolyears` are offline-cached
+      //    (stale-while-revalidate); any failure keeps the recent list.
       (async () => {
+        const fetchCurrentYearGrades = async (): Promise<Grade[] | null> => {
+          const schoolyears = await getSchoolyears(pid, "2020-01-01", today);
+          if (schoolyears.length === 0) return null;
+          const currentYear =
+            schoolyears.find((y) => {
+              if (!y.begin || !y.einde) return false;
+              return new Date(y.begin) <= now && new Date(y.einde) >= now;
+            }) || schoolyears[schoolyears.length - 1];
+          if (!currentYear?.id) return null;
+          return getGrades(pid, currentYear.id, currentYear.einde);
+        };
         let recentGrades: Grade[] | null = null;
         let recentOk = false;
+        let fromFullYear = false;
         try {
           const recent = await getRecentGrades(pid, 5);
           recentOk = true;
@@ -230,34 +264,45 @@
           );
           return;
         }
-        // Fallback only on success-with-empty (not on error).
+        // Fallback only on success-with-empty (not on error). No slice(0, 5):
+        // the full list is the pending-count source (see above), and the
+        // widget snapshot picks/sorts newest itself.
         if (recentOk && (!recentGrades || recentGrades.length === 0)) {
           try {
-            const schoolyears = await getSchoolyears(pid, "2020-01-01", today);
-            if (schoolyears.length > 0) {
-              const currentYear =
-                schoolyears.find((y) => {
-                  if (!y.begin || !y.einde) return false;
-                  return new Date(y.begin) <= now && new Date(y.einde) >= now;
-                }) || schoolyears[schoolyears.length - 1];
-              if (currentYear?.id) {
-                const fetchedGrades = await getGrades(
-                  pid,
-                  currentYear.id,
-                  currentYear.einde,
+            const fetchedGrades = await fetchCurrentYearGrades();
+            if (fetchedGrades) {
+              recentGrades = fetchedGrades
+                .filter((g) => g.CijferStr && g.CijferKolom?.KolomSoort === 1)
+                .sort((a, b) =>
+                  (b.DatumIngevoerd ?? "").localeCompare(
+                    a.DatumIngevoerd ?? "",
+                  ),
                 );
-                recentGrades = fetchedGrades
-                  .filter((g) => g.CijferStr && g.CijferKolom?.KolomSoort === 1)
-                  .sort((a, b) =>
-                    (b.DatumIngevoerd ?? "").localeCompare(
-                      a.DatumIngevoerd ?? "",
-                    ),
-                  )
-                  .slice(0, 5);
-              }
+              fromFullYear = true;
             }
           } catch (e) {
             console.error("Dashboard: Grades fallback fetch failed", e);
+          }
+        }
+        // Reveal on: swap the top-5 sample for the full current-year list
+        // the Cijfers page/pack counts from. Best-effort — on failure the
+        // recent list still yields a (lower-bound) count.
+        if (
+          !fromFullYear &&
+          recentGrades &&
+          recentGrades.length > 0 &&
+          get(userSettings).gradeReveal !== false
+        ) {
+          try {
+            const fetchedGrades = await fetchCurrentYearGrades();
+            if (fetchedGrades && fetchedGrades.length > 0) {
+              recentGrades = fetchedGrades.filter((g) => g.CijferStr);
+            }
+          } catch (e) {
+            console.warn(
+              "Dashboard: full grades for pending count failed, keeping recent list",
+              e,
+            );
           }
         }
         if (recentGrades) result.latestGrades = recentGrades;
@@ -323,6 +368,22 @@
       nextSchoolDayDate = data.nextSchoolDayDate;
       weekStats = data.weekStats;
       lastDashboardSuccessAt = Date.now();
+      try {
+        void writeWidgetSnapshot(
+          collectWidgetSnapshotInput({
+            lessons: data.heroEvents,
+            homeworkDue: data.tomorrowAssignments,
+            grades: data.latestGrades,
+            openedGradeIds: get(gradeRevealState).opened,
+            quests: get(quests),
+            level: levelInfo(
+              earnedXp(get(quests), entriesForSeason(get(xpLedger), get(quests).season)),
+            ).level,
+          }),
+        );
+      } catch {
+        // Widget-snapshot is best-effort; never break the dashboard load.
+      }
     } finally {
       loadingEvents = false;
       loadingMessages = false;

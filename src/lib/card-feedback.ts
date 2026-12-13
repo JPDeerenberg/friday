@@ -18,6 +18,64 @@ export function setUiHapticsEnabled(on: boolean): void {
   uiHapticsOn = on;
 }
 
+let gestureArmed = false;
+let visibilityArmed = false;
+
+function resumeCtx(): void {
+  if (ctx && ctx.state === "suspended") void ctx.resume().catch(() => {});
+}
+
+/**
+ * One-shot warm-up on the first real gesture. Browsers only unlock an
+ * AudioContext when `resume()` runs inside a user gesture, so the
+ * fire-and-forget resume at creation time (often timer-driven, e.g. a
+ * reveal chime) can stay suspended — and silent — forever. The next
+ * pointer/key press after creation re-resumes from inside that gesture.
+ */
+function onWarmGesture(): void {
+  gestureArmed = false;
+  if (typeof window !== "undefined") {
+    window.removeEventListener("pointerdown", onWarmGesture);
+    window.removeEventListener("keydown", onWarmGesture);
+  }
+  if (ctx) resumeCtx();
+  else audio();
+}
+
+function onVisibilityChange(): void {
+  if (typeof document !== "undefined" && document.visibilityState === "visible")
+    resumeCtx();
+}
+
+function ensureWarmListeners(): void {
+  if (typeof window === "undefined") return;
+  if (!gestureArmed) {
+    gestureArmed = true;
+    window.addEventListener("pointerdown", onWarmGesture, { once: true });
+    window.addEventListener("keydown", onWarmGesture, { once: true });
+  }
+  if (!visibilityArmed && typeof document !== "undefined") {
+    visibilityArmed = true;
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+}
+
+/**
+ * Warm up the shared AudioContext from a user gesture (call from a
+ * pointerdown/keydown handler). Resumes the context when it exists; when
+ * it does not, arms the one-time gesture listeners (and creates it right
+ * away when sound is on — callers invoke this inside a gesture, so the
+ * creation itself happens in-gesture too). Safe to call any time; a
+ * no-op without `window`. Scheduling stays synchronous elsewhere: resume
+ * is async best-effort and never blocks an `sfx` call.
+ */
+export function warmAudioOnGesture(): void {
+  if (typeof window === "undefined") return;
+  ensureWarmListeners();
+  if (ctx) resumeCtx();
+  else audio();
+}
+
 function audio(): AudioContext | null {
   if (!enabled || typeof window === "undefined") return null;
   try {
@@ -26,8 +84,14 @@ function audio(): AudioContext | null {
       (window as unknown as { webkitAudioContext?: typeof AudioContext })
         .webkitAudioContext;
     if (!AC) return null;
-    ctx ??= new AC();
-    if (ctx.state === "suspended") void ctx.resume();
+    if (!ctx) {
+      ctx = new AC();
+      // Arm the gesture warm-up the moment the context first exists: if
+      // this creation happened outside a gesture (timer-driven sfx) the
+      // resume below may be blocked, but the next tap/keypress unlocks it.
+      ensureWarmListeners();
+    }
+    resumeCtx();
     return ctx;
   } catch {
     return null;

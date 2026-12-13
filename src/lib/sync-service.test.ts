@@ -1,7 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { entriesEqual, mergeEntries } from "./sync-merge.ts";
-import type { SyncEntry } from "./sync-types.ts";
+import {
+  DEFAULT_SYNC_CATEGORIES,
+  mergeSyncCategories,
+  type SyncEntry,
+} from "./sync-types.ts";
 
 function entry(patch: Partial<SyncEntry> = {}): SyncEntry {
   return {
@@ -49,6 +53,60 @@ describe("sync merge", () => {
     const out = mergeEntries([local], [tombstone]);
     assert.equal(out.merged[0].deleted, true);
     assert.equal(out.merged[0].value, undefined);
+  });
+});
+
+describe("sync category settings merge (loadSyncSettings)", () => {
+  // Regression: the old merge only copied a stored `false` over the
+  // defaults, so an explicit stored `true` for a default-off category
+  // (todos) was silently lost on every load. loadSyncSettings itself cannot
+  // be imported in plain node (sync-service pulls in api.ts), so the pure
+  // merge it delegates to is tested here instead.
+  it("defaults todos to off and every other category to on", () => {
+    const merged = mergeSyncCategories(undefined);
+    assert.deepEqual(merged, DEFAULT_SYNC_CATEGORIES);
+    assert.equal(merged.todos.enabled, false);
+    assert.equal(merged.settings.enabled, true);
+    assert.equal(merged.chats.enabled, true);
+  });
+
+  it("honours an explicit stored true for a default-off category", () => {
+    const merged = mergeSyncCategories({ todos: { enabled: true } });
+    assert.equal(merged.todos.enabled, true);
+    assert.equal(
+      merged.settings.enabled,
+      true,
+      "unstored categories keep defaults",
+    );
+  });
+
+  it("honours an explicit stored false for a default-on category", () => {
+    const merged = mergeSyncCategories({
+      settings: { enabled: false },
+      todos: { enabled: false },
+    });
+    assert.equal(merged.settings.enabled, false);
+    assert.equal(merged.todos.enabled, false);
+    assert.equal(merged.plan.enabled, true);
+  });
+
+  it("falls back to defaults for missing or non-boolean stored values", () => {
+    const merged = mergeSyncCategories({
+      todos: {},
+      settings: { enabled: "ja" as unknown as boolean },
+    });
+    assert.equal(merged.todos.enabled, false);
+    assert.equal(merged.settings.enabled, true);
+    assert.deepEqual(mergeSyncCategories(null), DEFAULT_SYNC_CATEGORIES);
+  });
+
+  it("returns fresh objects without mutating the defaults", () => {
+    const merged = mergeSyncCategories({ todos: { enabled: true } });
+    merged.todos.enabled = false;
+    merged.settings.enabled = false;
+    assert.equal(DEFAULT_SYNC_CATEGORIES.todos.enabled, false);
+    assert.equal(DEFAULT_SYNC_CATEGORIES.settings.enabled, true);
+    assert.equal(mergeSyncCategories(undefined).todos.enabled, false);
   });
 });
 

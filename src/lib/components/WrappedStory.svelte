@@ -22,8 +22,13 @@
     seasonLabel,
     seasonOf,
   } from "#lib/cards.ts";
-  import { quests, recordQuestEvent } from "#lib/quests-store.ts";
-  import { weekStreak } from "#lib/quests.ts";
+  import {
+    quests,
+    xpLedger,
+    entriesForSeason,
+    recordQuestEvent,
+  } from "#lib/quests-store.ts";
+  import { weekStreak, earnedXp } from "#lib/quests.ts";
   import {
     buildWrapped,
     wrappedShareText,
@@ -56,7 +61,10 @@
     }).values(),
   ]);
   const opened = $derived(new Set($gradeRevealState.opened));
-  const li = $derived(levelInfo($quests.xp));
+  // Level/tier from earned ledger XP; `missionPoints` below stays the wallet.
+  const li = $derived(
+    levelInfo(earnedXp($quests, entriesForSeason($xpLedger, $quests.season))),
+  );
   const slides = $derived<WrappedSlide[]>(
     buildWrapped({
       season,

@@ -31,6 +31,15 @@
   import AddAiScheduleItemModal from "#lib/components/ai-schedule/AddAiScheduleItemModal.svelte";
   import { on } from "svelte/events";
   import { fly, slide } from "svelte/transition";
+  import {
+    applyAutomation,
+    normalizeAutomationLevel,
+    planAddLinkToItem,
+    type PlanAddDeepLink,
+    type PlanAutomationSettings,
+  } from "#lib/plan-automation.ts";
+  import type { PlanItem, PlanLesson } from "#lib/web-planner.ts";
+  import { itemsToIcs } from "#lib/plan-ics.ts";
   import { clearAiPageContext, setAiPageContext } from "#lib/ai-context.ts";
 
   let appointments = $state<CalendarEvent[]>([]);
@@ -211,6 +220,11 @@
       if (skipped.getTime() !== selectedDate.getTime()) selectedDate = skipped;
     }
     loadMerged(true);
+    // friday://plan/add link handed over by the layout (deep link): consume
+    // once on mount, and again if a link arrives while this page is open.
+    void consumePendingPlanAdd();
+    const onPendingPlanAdd = () => void consumePendingPlanAdd();
+    window.addEventListener(PENDING_PLAN_ADD_EVENT, onPendingPlanAdd);
     // Live refresh after AI plan mutations (Phase 7 item 4): web CustomEvent
     // from the facade, Tauri event from the Rust arms.
     const onChanged = () => refreshAll();
@@ -230,6 +244,7 @@
     }
     return () => {
       window.removeEventListener(schedApi.AI_SCHEDULE_CHANGED_EVENT, onChanged);
+      window.removeEventListener(PENDING_PLAN_ADD_EVENT, onPendingPlanAdd);
       unlisten?.();
       clearAiPageContext("ai-schedule");
     };
@@ -274,6 +289,9 @@
       );
       appointments = merged.magister_events;
       aiItems = merged.ai_items;
+      // Level "automatisch": top up rule-based blocks once per dataset
+      // (guarded by an items-hash key inside maybeRunAutomation).
+      void maybeRunAutomation();
     } catch (e) {
       error = String(e);
       console.error("loadMerged failed", e);
@@ -907,6 +925,250 @@
     return "bg-primary-500/10 border-primary-500/40";
   }
 
+  // ---- plan automation (Phase 4 wiring) ----
+  const PENDING_PLAN_ADD_KEY = "friday_pending_plan_add";
+  const PENDING_PLAN_ADD_EVENT = "friday:pending-plan-add";
+
+  const automationLevel = $derived(
+    normalizeAutomationLevel($userSettings.aiSchedule.planAutomationLevel),
+  );
+  let proposals = $state<PlanItem[]>([]);
+  let proposalsBusy = $state(false);
+  let autoBusy = $state(false);
+  let automationNote = $state<string | null>(null);
+  let lastAutoKey = "";
+  let autoRunning = false;
+  let consumingPending = false;
+
+  function automationSettings(): PlanAutomationSettings {
+    const s = get(userSettings).aiSchedule;
+    return {
+      schedule: {
+        bedtime: s.bedtime,
+        wakeTime: s.wakeTime,
+        blockedTimes: s.blockedTimes,
+        afterSchoolBufferMin: s.afterSchoolBufferMin,
+        planInSchoolGaps: s.planInSchoolGaps,
+      },
+      cutoffTime: s.cutoffTime,
+      blocksPerTest: s.blocksPerTest,
+      blockMinutes: s.blockMinutes,
+      lookaheadDays: s.lookaheadDays,
+    };
+  }
+
+  function planLessons(): PlanLesson[] {
+    return schedApi.toPlanLessons(appointments as unknown as unknown[]);
+  }
+
+  function planItemToAiItem(p: PlanItem): AiScheduleItem {
+    return {
+      id: p.id,
+      title: p.title,
+      description: p.description,
+      item_type: p.item_type as AiScheduleItem["item_type"],
+      start: p.start,
+      end: p.end,
+      status: p.status as AiScheduleItem["status"],
+      urgency: p.urgency,
+      related_assignment_id: p.related_assignment_id,
+      related_calendar_event_id: p.related_calendar_event_id,
+      related_subject: p.related_subject,
+      estimated_minutes: p.estimated_minutes,
+      duration_source: p.duration_source as AiScheduleItem["duration_source"],
+      source: p.source as AiScheduleItem["source"],
+      created_at: p.created_at,
+      updated_at: p.updated_at,
+      completed_at: p.completed_at,
+    };
+  }
+
+  function itemsKey(items: readonly AiScheduleItem[]): string {
+    let hash = 5381;
+    const sorted = [...items].sort((a, b) => a.id.localeCompare(b.id));
+    for (const i of sorted) {
+      const s = `${i.id}@${i.updated_at}#${i.status};`;
+      for (let k = 0; k < s.length; k++)
+        hash = ((hash << 5) + hash + s.charCodeAt(k)) >>> 0;
+    }
+    return `${items.length}:${hash.toString(36)}`;
+  }
+
+  /** "Slim voorstel": planner proposals the user confirms one by one. */
+  async function generateProposals() {
+    if (proposalsBusy) return;
+    proposalsBusy = true;
+    automationNote = null;
+    try {
+      const result = applyAutomation({
+        level: "voorstel",
+        lessons: planLessons(),
+        existingItems: await schedApi.getAllAiScheduleItems(),
+        settings: automationSettings(),
+      });
+      proposals = result.proposals;
+      if (proposals.length === 0)
+        automationNote = "Geen nieuwe voorstellen gevonden.";
+    } catch (e) {
+      error = `Voorstellen mislukt: ${e}`;
+    } finally {
+      proposalsBusy = false;
+    }
+  }
+
+  async function addProposal(p: PlanItem) {
+    try {
+      await schedApi.createAiScheduleItem(planItemToAiItem(p));
+      proposals = proposals.filter((x) => x.id !== p.id);
+      automationNote = `Toegevoegd: ${p.title}`;
+      await loadMerged(true);
+    } catch (e) {
+      error = `Toevoegen mislukt: ${e}`;
+    }
+  }
+
+  async function addAllProposals() {
+    if (proposalsBusy || proposals.length === 0) return;
+    proposalsBusy = true;
+    let added = 0;
+    const failed: string[] = [];
+    try {
+      for (const p of [...proposals]) {
+        try {
+          await schedApi.createAiScheduleItem(planItemToAiItem(p));
+          added++;
+        } catch {
+          failed.push(p.title);
+        }
+      }
+      proposals = proposals.filter((x) => failed.includes(x.title));
+      automationNote =
+        added > 0
+          ? `${added} voorstel(len) toegevoegd.`
+          : "Toevoegen mislukt.";
+      if (failed.length)
+        error = `Niet toegevoegd: ${failed.join(", ")}`;
+      await loadMerged(true);
+    } finally {
+      proposalsBusy = false;
+    }
+  }
+
+  /**
+   * Level "automatisch": persist rule-based auto blocks once per dataset.
+   * The key is a hash of the stored items; after adding blocks the key is
+   * advanced to the post-add dataset before reloading, so the reload's own
+   * trigger (and any re-render) does not refire. A manual button calls this
+   * with force=true; re-running is idempotent (deterministic ids).
+   */
+  async function maybeRunAutomation(force = false): Promise<number> {
+    if (autoRunning || automationLevel !== "automatisch") return 0;
+    const lessons = planLessons();
+    if (lessons.length === 0) return 0;
+    autoRunning = true;
+    autoBusy = true;
+    try {
+      const existing = await schedApi.getAllAiScheduleItems();
+      const key = itemsKey(existing);
+      if (!force && key === lastAutoKey) return 0;
+      const result = applyAutomation({
+        level: "automatisch",
+        lessons,
+        existingItems: existing,
+        settings: automationSettings(),
+      });
+      let added = 0;
+      for (const item of result.added) {
+        try {
+          await schedApi.createAiScheduleItem(item);
+          added++;
+        } catch (e) {
+          console.warn("auto block create failed", item.id, e);
+        }
+      }
+      lastAutoKey = itemsKey([...existing, ...result.added]);
+      if (added > 0) {
+        automationNote = `${added} automatisch blok(ken) toegevoegd.`;
+        await loadMerged(true);
+      }
+      return added;
+    } catch (e) {
+      console.warn("maybeRunAutomation failed", e);
+      return 0;
+    } finally {
+      autoRunning = false;
+      autoBusy = false;
+    }
+  }
+
+  async function applyAutomationNow() {
+    const added = await maybeRunAutomation(true);
+    if (added === 0)
+      automationNote =
+        "Automatisering toegepast — er waren geen nieuwe blokken nodig.";
+  }
+
+  /** Consume a friday://plan/add link handed over by +layout (localStorage). */
+  async function consumePendingPlanAdd() {
+    if (consumingPending) return;
+    let raw: string | null = null;
+    try {
+      raw = localStorage.getItem(PENDING_PLAN_ADD_KEY);
+      if (raw) localStorage.removeItem(PENDING_PLAN_ADD_KEY);
+    } catch {
+      return;
+    }
+    if (!raw) return;
+    consumingPending = true;
+    try {
+      const link = JSON.parse(raw) as PlanAddDeepLink;
+      if (
+        link?.kind !== "plan_add" ||
+        !link.title ||
+        !link.startIso ||
+        !link.endIso
+      )
+        return;
+      const item = planAddLinkToItem(link, schedApi.formatIso(new Date()));
+      await schedApi.createAiScheduleItem(item);
+      automationNote = `Toegevoegd via link: ${item.title}`;
+      await loadMerged(true);
+    } catch (e) {
+      error = `Toevoegen via link mislukt: ${e}`;
+    } finally {
+      consumingPending = false;
+    }
+  }
+
+  /** Download the visible (non-filler) plan window as .ics. */
+  function exportIcs() {
+    const items = aiItems.filter(
+      (i) => i.item_type !== "free_time" && i.item_type !== "sleep",
+    );
+    const blob = new Blob([itemsToIcs(items)], {
+      type: "text/calendar;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "friday-plan.ics";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function proposalWhen(p: PlanItem): string {
+    const d = new Date(p.start);
+    if (isNaN(d.getTime())) return "";
+    const day = d.toLocaleDateString("nl-NL", {
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+    });
+    return `${day} ${formatTime(p.start)}–${formatTime(p.end)}`;
+  }
+
   async function doComplete(id: string) {
     const prev = aiItems.find((i) => i.id === id);
     aiItems = aiItems.map((i) =>
@@ -1047,10 +1309,14 @@
   <header
     class="sticky top-0 z-20 bg-surface-950/90 backdrop-blur-xl border-b border-surface-800/30 px-3 py-2 md:px-4 md:py-2.5"
   >
-    <div class="flex items-center justify-between gap-2">
-      <div class="flex items-center gap-1.5 min-w-0 flex-1">
+    <div
+      class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 md:flex-nowrap"
+    >
+      <div
+        class="flex items-center gap-1.5 min-w-0 flex-1 max-sm:flex-[1_1_100%]"
+      >
         <label
-          class="flex flex-col relative cursor-pointer group min-w-0 shrink"
+          class="flex flex-col relative cursor-pointer group min-w-0 shrink max-sm:flex-1"
         >
           <input
             type="date"
@@ -1567,7 +1833,9 @@
         </div>
       </div>
 
-      <div class="flex items-center gap-1.5 shrink-0">
+      <div
+        class="flex flex-wrap items-center justify-end gap-1.5 shrink-0 max-sm:ml-auto"
+      >
         <!-- Mobile quick actions next to day nav -->
         <div class="flex md:hidden items-center gap-1.5">
           <IconButton
@@ -1707,6 +1975,42 @@
       >
       <span class="truncate">{lastPlanLabel}</span>
     </div>
+
+    <!-- Plan automation + export (Phase 4) -->
+    <div class="mt-2 flex flex-wrap items-center gap-1.5">
+      {#if automationLevel !== "handmatig"}
+        <Button
+          variant="tonal"
+          onclick={generateProposals}
+          disabled={proposalsBusy}
+          class="h-8! text-label-medium"
+        >
+          {proposalsBusy ? "Bezig…" : "✦ Slim voorstel"}
+        </Button>
+      {/if}
+      {#if automationLevel === "automatisch"}
+        <Button
+          variant="tonal"
+          onclick={applyAutomationNow}
+          disabled={autoBusy}
+          class="h-8! text-label-medium"
+        >
+          {autoBusy ? "Bezig…" : "Pas automatisering toe"}
+        </Button>
+      {/if}
+      <Button
+        variant="text"
+        onclick={exportIcs}
+        class="h-8! text-label-medium text-gray-300"
+      >
+        Exporteer .ics
+      </Button>
+      {#if automationNote}
+        <span class="text-label-small text-primary-300 truncate"
+          >{automationNote}</span
+        >
+      {/if}
+    </div>
   </header>
 
   <main
@@ -1734,6 +2038,55 @@
           onclick={() => (updateNote = null)}
           aria-label="Melding sluiten"><X size={16} /></button
         >
+      </div>
+    {/if}
+    {#if proposals.length > 0}
+      <div
+        class="bg-primary-500/10 border border-primary-500/30 rounded-m3-md p-3 space-y-2"
+        transition:slide
+      >
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-title-small text-white">Slimme voorstellen</span>
+          <span class="flex items-center gap-1.5">
+            <Button
+              variant="tonal"
+              onclick={addAllProposals}
+              disabled={proposalsBusy}
+              class="h-8! text-label-medium"
+            >
+              Alles toevoegen
+            </Button>
+            <button
+              class="text-primary-300/70 hover:text-primary-200 shrink-0"
+              onclick={() => (proposals = [])}
+              aria-label="Voorstellen sluiten"
+            >
+              <X size={16} />
+            </button>
+          </span>
+        </div>
+        {#each proposals as p (p.id)}
+          <div
+            class="flex items-center justify-between gap-2 bg-surface-800/60 border border-white/5 rounded-m3-xs px-3 py-2"
+          >
+            <div class="min-w-0">
+              <p class="text-body-small text-white truncate">{p.title}</p>
+              <p class="text-label-small text-gray-400">
+                {proposalWhen(p)}{p.related_subject
+                  ? ` · ${p.related_subject}`
+                  : ""}
+              </p>
+            </div>
+            <Button
+              variant="text"
+              onclick={() => addProposal(p)}
+              disabled={proposalsBusy}
+              class="h-8! text-label-medium text-primary-300 shrink-0"
+            >
+              Toevoegen
+            </Button>
+          </div>
+        {/each}
       </div>
     {/if}
     {#if hiddenCancelledCount > 0 && !loading && !showWeekView}
@@ -2324,6 +2677,9 @@
                   {#if item.source === "user"}<span
                       class="text-label-small px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/20"
                       >Jij</span
+                    >{:else if item.source === "auto"}<span
+                      class="text-label-small px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/20"
+                      >Auto</span
                     >{/if}
                   {#if item.status === "completed"}<span
                       class="text-label-small px-1.5 py-0.5 rounded bg-surface-700 text-gray-300"
@@ -2387,7 +2743,7 @@
         role="dialog"
         aria-modal="true"
         aria-label="Lesdetails"
-        class="relative w-full md:max-w-lg max-h-[88vh] overflow-y-auto custom-scrollbar bg-surface-900 border border-white/10 rounded-t-m3-xl md:rounded-m3-xl p-4 md:p-6 space-y-4 md:space-y-5 shadow-2xl"
+        class="relative w-full md:max-w-lg max-h-[88dvh] overflow-y-auto custom-scrollbar bg-surface-900 border border-white/10 rounded-t-m3-xl md:rounded-m3-xl p-4 pb-[max(1rem,env(safe-area-inset-bottom))] md:p-6 md:pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-4 md:space-y-5 shadow-2xl"
       >
         <div class="flex items-start justify-between gap-3">
           <div class="min-w-0">
@@ -2567,7 +2923,7 @@
         role="dialog"
         aria-modal="true"
         aria-label="Nieuwe afspraak"
-        class="relative w-full md:max-w-md max-h-[88vh] overflow-y-auto bg-surface-900 border border-white/10 rounded-t-m3-xl md:rounded-m3-xl p-4 md:p-6 space-y-3 md:space-y-4 shadow-2xl"
+        class="relative w-full md:max-w-md max-h-[88dvh] overflow-y-auto bg-surface-900 border border-white/10 rounded-t-m3-xl md:rounded-m3-xl p-4 pb-[max(1rem,env(safe-area-inset-bottom))] md:p-6 md:pb-[max(1.5rem,env(safe-area-inset-bottom))] space-y-3 md:space-y-4 shadow-2xl"
       >
         <div class="flex items-center justify-between">
           <h2 class="text-title-large text-white">Nieuwe afspraak</h2>

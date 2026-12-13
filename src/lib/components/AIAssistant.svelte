@@ -969,7 +969,7 @@
   <!-- Floating button -->
   <button
     onclick={handleOpen}
-    class="fab fixed z-50 bottom-20 md:bottom-8 right-4 md:right-8 w-14 h-14 rounded-m3-lg-inc motion-press bg-gradient-to-br from-primary-500 to-accent-500 text-on-fill shadow-2xl shadow-primary-500/40 hover:scale-105 flex items-center justify-center group"
+    class="fab fixed z-30 bottom-[calc(5rem+env(safe-area-inset-bottom))] md:bottom-8 right-4 md:right-8 w-14 h-14 rounded-m3-lg-inc motion-press bg-gradient-to-br from-primary-500 to-accent-500 text-on-fill shadow-2xl shadow-primary-500/40 hover:scale-105 flex items-center justify-center group"
     aria-label="AI Assistent"
   >
     <span class="fab-icon" class:fab-icon-open={isOpen}>
@@ -982,8 +982,9 @@
           stroke-width="2.5"
           stroke-linecap="round"
           stroke-linejoin="round"
-          ><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg
         >
+          <path d="M18 6 6 18" /><path d="m6 6 12 12" />
+        </svg>
       {:else}
         <svg
           class="w-6 h-6"
@@ -1010,7 +1011,7 @@
   <!-- Chat panel -->
   {#if isOpen}
     <div
-      class="fixed z-50 bottom-36 md:bottom-24 right-4 md:right-8 w-[calc(100vw-2rem)] md:w-[400px] max-h-[600px] h-[60vh] md:h-[500px] rounded-3xl bg-surface-900/95 backdrop-blur-2xl border border-white/10 shadow-3xl flex flex-col overflow-hidden"
+      class="fixed z-30 bottom-[calc(9rem+env(safe-area-inset-bottom))] md:bottom-24 right-4 md:right-8 w-[calc(100vw-2rem)] md:w-[400px] max-h-[600px] h-[60vh] md:h-[500px] rounded-3xl bg-surface-900/95 backdrop-blur-2xl border border-white/10 shadow-3xl flex flex-col overflow-hidden"
       in:springIn={{ y: 24, from: 0.96 }}
       out:fade={{ duration: 120 }}
     >
@@ -1028,10 +1029,11 @@
               fill="none"
               stroke="currentColor"
               stroke-width="2.5"
-              ><path
-                d="M12 2a4 4 0 0 1 4 4c0 2-2 3-4 5-2-2-4-3-4-5a4 4 0 0 1 4-4z"
-              /><path d="M12 14l-2 6h4l-2-6z" /></svg
             >
+              <path
+                d="M12 2a4 4 0 0 1 4 4c0 2-2 3-4 5-2-2-4-3-4-5a4 4 0 0 1 4-4z"
+              /><path d="M12 14l-2 6h4l-2-6z" />
+            </svg>
           </div>
           <div class="min-w-0">
             <h3 class="text-sm font-black text-white uppercase tracking-tight">
@@ -1073,10 +1075,11 @@
               fill="none"
               stroke="currentColor"
               stroke-width="2.5"
-              ><path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" /><path
-                d="M12 7v5l3 3"
-              /></svg
             >
+              <path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" /><path
+                d="M12 7v5l3 3"
+              />
+            </svg>
           </button>
           <button
             onclick={clearChat}
@@ -1089,10 +1092,11 @@
               fill="none"
               stroke="currentColor"
               stroke-width="2.5"
-              ><path d="M3 6h18" /><path
-                d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"
-              /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg
             >
+              <path d="M3 6h18" /><path
+                d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"
+              /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+            </svg>
           </button>
           <button
             onclick={() => (isOpen = false)}
@@ -1105,8 +1109,9 @@
               fill="none"
               stroke="currentColor"
               stroke-width="2.5"
-              ><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg
             >
+              <path d="M18 6 6 18" /><path d="m6 6 12 12" />
+            </svg>
           </button>
         </div>
       </div>
@@ -1154,8 +1159,9 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2.5"
-                ><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg
               >
+                <path d="M18 6 6 18" /><path d="m6 6 12 12" />
+              </svg>
             </button>
           </div>
           <div class="px-3 pt-3">
@@ -1320,13 +1326,15 @@
                         >
                           <span
                             class="text-[10px] font-semibold uppercase tracking-wider text-gray-500"
-                            >Bronnen:</span
                           >
+                            Bronnen:
+                          </span>
                           {#each sources as source}
                             <span
                               class="rounded-full bg-surface-700/60 px-2 py-0.5 text-[10px] text-gray-400"
-                              >{source}</span
                             >
+                              {source}
+                            </span>
                           {/each}
                         </div>
                       {/if}
@@ -1606,9 +1614,9 @@
               aria-label="Stop genereren"
               class="shrink-0 h-11 px-4 rounded-2xl bg-red-500/20 border border-red-500/40 text-red-200 hover:bg-red-500/30 transition-all flex items-center gap-2 text-[11px] font-bold uppercase tracking-wide active:scale-90"
             >
-              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"
-                ><rect x="6" y="6" width="12" height="12" rx="2" /></svg
-              >
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor">
+                <rect x="6" y="6" width="12" height="12" rx="2" />
+              </svg>
               Stop
             </button>
           {:else}
@@ -1626,8 +1634,9 @@
                 stroke-width="2.5"
                 stroke-linecap="round"
                 stroke-linejoin="round"
-                ><path d="m22 2-11 20-4-7-7-4 20-11z" /></svg
               >
+                <path d="m22 2-11 20-4-7-7-4 20-11z" />
+              </svg>
             </button>
           {/if}
         </div>

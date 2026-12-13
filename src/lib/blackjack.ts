@@ -55,9 +55,25 @@ export const RANKS: ReadonlyArray<Rank> = [
 
 const TEN_VALUE = new Set<Rank>(["10", "J", "Q", "K"]);
 
+/**
+ * Default shuffle RNG from `crypto.getRandomValues` (present in browsers,
+ * Tauri webviews and Node 22), so a dealt shoe cannot be predicted from a
+ * seeded `Math.random`. Falls back to `Math.random` only where WebCrypto is
+ * unavailable. `createShoe` keeps `rng` injectable for deterministic tests.
+ */
+export function cryptoRng(): number {
+  const c = globalThis.crypto;
+  if (c && typeof c.getRandomValues === "function") {
+    const buf = new Uint32Array(1);
+    c.getRandomValues(buf);
+    return buf[0] / 4294967296;
+  }
+  return Math.random();
+}
+
 export function createShoe(
   deckCount = 6,
-  rng: () => number = Math.random,
+  rng: () => number = cryptoRng,
 ): Card[] {
   const cards: Card[] = [];
   for (let d = 0; d < deckCount; d++) {

@@ -96,6 +96,7 @@
     isDemoUrl,
   } from "#lib/demo-mode.ts";
   import DemoBanner from "#lib/components/DemoBanner.svelte";
+  import { parsePlanDeepLink } from "#lib/plan-automation.ts";
 
   let { children } = $props();
 
@@ -596,6 +597,32 @@
     };
     // A native deep link with `?demo=1` (e.g. m6loapp://...?demo=1) starts the
     // demo on the next load. Web and in-app entries set the session flag first.
+    // friday://plan/add|todo/add links (Phase 4): parse + sanitize in
+    // plan-automation.ts, stash the parsed link for the target page to
+    // consume on mount, and navigate there. The window event covers the
+    // "page already open" case (no remount would consume the stash).
+    const openPlanLink = (url: string | null | undefined) => {
+      if (!url || typeof url !== "string") return;
+      const link = parsePlanDeepLink(url);
+      if (!link) return;
+      try {
+        if (link.kind === "plan_add") {
+          localStorage.setItem(
+            "friday_pending_plan_add",
+            JSON.stringify(link),
+          );
+          currentPage.set("ai-schedule");
+          window.dispatchEvent(new CustomEvent("friday:pending-plan-add"));
+        } else {
+          localStorage.setItem(
+            "friday_pending_todo_add",
+            JSON.stringify(link),
+          );
+          currentPage.set("todos");
+          window.dispatchEvent(new CustomEvent("friday:pending-todo-add"));
+        }
+      } catch {}
+    };
     const handleDeepLink = (url: string | null | undefined) => {
       if (isDemoUrl(url)) {
         // `?demo=1` on a web URL is already handled by hooks.client before app
@@ -604,6 +631,7 @@
         return;
       }
       openFriendLink(url);
+      openPlanLink(url);
     };
     handleDeepLink(location.href);
     const onHashChange = () => openFriendLink(location.href);
@@ -690,7 +718,8 @@
       unlistenSuccess: any,
       unlistenError: any,
       unlistenBack: any,
-      unlistenNotifyTick: any;
+      unlistenNotifyTick: any,
+      unlistenPlanAdd: any;
 
     (async () => {
       // This component is the sole owner of processing these events now —
@@ -731,6 +760,15 @@
           console.error("Auth error:", event.payload);
           loginError.set(String(event.payload));
         });
+
+        // friday://plan/add + friday://todo/add (mobile deep-link handler in
+        // lib.rs emits the raw URL). Cold starts also arrive via the deep-link
+        // plugin's getCurrent()/onOpenUrl above (handleDeepLink) once the
+        // "friday" scheme is registered; the create path is idempotent.
+        unlistenPlanAdd = await listen<string>(
+          "external-plan-add",
+          (event) => openPlanLink(event.payload),
+        );
       }
 
       // Desktop: JS timers can be throttled in a hidden webview, so Rust emits
@@ -906,6 +944,7 @@
       if (unlistenError) unlistenError();
       if (unlistenBack) unlistenBack();
       if (unlistenNotifyTick) unlistenNotifyTick();
+      if (unlistenPlanAdd) unlistenPlanAdd();
       notifyEngine?.stop();
       stopNotifyAdapter?.();
       const hv = (window as any).__friday_visibility_handler;
@@ -1008,6 +1047,11 @@
           label: "Friday's Plan",
           icon: `<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2" ry="2"/><line x1="16" x2="16" y1="2" y2="6"/><line x1="8" x2="8" y1="2" y2="6"/><line x1="3" x2="21" y1="10" y2="10"/><path d="M12 14l2 2 2-2"/><path d="M12 10v4"/></svg>`,
         },
+        {
+          id: "todos",
+          label: "Te doen",
+          icon: `<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><path d="m3 6 2 2 4-4"/><path d="m3 12 2 2 4-4"/></svg>`,
+        },
       ],
     },
     {
@@ -1045,6 +1089,16 @@
         },
       ],
     },
+    {
+      label: "Spelletjes",
+      items: [
+        {
+          id: "spellen",
+          label: "Spellen",
+          icon: `<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 12h4"/><path d="M8 10v4"/><path d="m15 13 .01 0"/><path d="m18 11 .01 0"/><path d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z"/></svg>`,
+        },
+      ],
+    },
   ];
 
   async function handleLogout() {
@@ -1065,6 +1119,12 @@
           } catch (_) {}
         }
         await clearWebSession();
+        // Todos are per-account too (api.ts logout() clears them on the
+        // Tauri path; this web path bypasses it): never leak them along.
+        try {
+          const { clearAllTodos } = await import("#lib/todos-store.ts");
+          await clearAllTodos();
+        } catch {}
       }
     } catch (e) {
       console.error("Logout error:", e);
@@ -1122,10 +1182,11 @@
           fill="none"
           stroke="currentColor"
           stroke-width="2"
-          ><path d="M12 8v4" /><circle cx="12" cy="16" r="1" /><path
-            d="M12 2a10 10 0 0 0-10 10c0 5.52 4.48 10 10 10s10-4.48 10-10S17.52 2 12 2z"
-          /></svg
         >
+          <path d="M12 8v4" /><circle cx="12" cy="16" r="1" /><path
+            d="M12 2a10 10 0 0 0-10 10c0 5.52 4.48 10 10 10s10-4.48 10-10S17.52 2 12 2z"
+          />
+        </svg>
       </div>
       <p class="text-title-medium text-white">Geen verbinding</p>
       <p class="text-body-small text-gray-400 leading-relaxed">
@@ -1151,7 +1212,7 @@
   </div>
 {:else}
   <div
-    class="flex flex-col md:flex-row h-[100dvh] overflow-hidden bg-surface-950 pt-[env(safe-area-inset-top)] theme-{$userSettings.themeColor} mode-{effectiveMode}"
+    class="flex flex-col md:flex-row h-full overflow-hidden bg-surface-950 pt-[env(safe-area-inset-top)] theme-{$userSettings.themeColor} mode-{effectiveMode}"
     style="--custom-primary: {$userSettings.customThemeColor || '#8b5cf6'}"
   >
     {#if $isLoggedIn}
@@ -1166,7 +1227,7 @@
           out:fade={{ duration: 120 }}
         ></div>
         <div
-          class="fixed bottom-[64px] left-0 right-0 z-50 md:hidden bg-surface-900 border border-surface-700/50 rounded-t-m3-xl shadow-2xl overflow-y-auto max-h-[70dvh]"
+          class="fixed bottom-[calc(64px+env(safe-area-inset-bottom))] left-0 right-0 z-50 md:hidden bg-surface-900 border border-surface-700/50 rounded-t-m3-xl shadow-2xl overflow-y-auto max-h-[70dvh]"
           in:springIn={{ y: 48 }}
           out:fade={{ duration: 120 }}
         >
@@ -1194,13 +1255,14 @@
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
-                ><path
+              >
+                <path
                   stroke-linecap="round"
                   stroke-linejoin="round"
                   stroke-width="2"
                   d="M6 18L18 6M6 6l12 12"
-                ></path></svg
-              >
+                ></path>
+              </svg>
             </IconButton>
           </div>
           <nav class="p-4 space-y-5 pb-6">
@@ -1217,12 +1279,9 @@
                       ? 'bg-primary-container text-on-primary-container'
                       : 'text-gray-400 hover:bg-surface-800 hover:text-gray-200'}"
                   >
-                    <span class="text-xl shrink-0"
-                      >{@html navIcon(
-                        item.icon,
-                        $currentPage === item.id,
-                      )}</span
-                    >
+                    <span class="text-xl shrink-0">
+                      {@html navIcon(item.icon, $currentPage === item.id)}
+                    </span>
                     <span class="truncate">{item.label}</span>
                   </button>
                 {/each}
@@ -1250,10 +1309,11 @@
                       stroke-width="2.5"
                       stroke-linecap="round"
                       stroke-linejoin="round"
-                      ><path
-                        d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"
-                      /><circle cx="12" cy="7" r="4" /></svg
                     >
+                      <path
+                        d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"
+                      /><circle cx="12" cy="7" r="4" />
+                    </svg>
                   </span>
                 {/if}
                 <span>Profiel</span>
@@ -1274,10 +1334,11 @@
                     stroke-width="2.5"
                     stroke-linecap="round"
                     stroke-linejoin="round"
-                    ><path
-                      d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
-                    /><circle cx="12" cy="12" r="3" /></svg
                   >
+                    <path
+                      d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+                    /><circle cx="12" cy="12" r="3" />
+                  </svg>
                 </span>
                 <span class="text-label-large">Instellingen</span>
               </button>
@@ -1296,14 +1357,15 @@
                   stroke-width="2.5"
                   stroke-linecap="round"
                   stroke-linejoin="round"
-                  ><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline
-                    points="16 17 21 12 16 7"
-                  /><line x1="21" x2="9" y1="12" y2="12" /></svg
                 >
+                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline
+                    points="16 17 21 12 16 7"
+                  /><line x1="21" x2="9" y1="12" y2="12" />
+                </svg>
               </span>
-              <span class="text-label-large"
-                >{demo ? "Demo verlaten" : "Uitloggen"}</span
-              >
+              <span class="text-label-large">
+                {demo ? "Demo verlaten" : "Uitloggen"}
+              </span>
             </button>
           </nav>
         </div>
@@ -1409,10 +1471,11 @@
               stroke-width="2.5"
               stroke-linecap="round"
               stroke-linejoin="round"
-              ><path
-                d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
-              /><circle cx="12" cy="12" r="3" /></svg
             >
+              <path
+                d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+              /><circle cx="12" cy="12" r="3" />
+            </svg>
           </span>
           {#if !sidebarCollapsed}
             <span class="truncate text-label-medium">Instellingen</span>
@@ -1450,15 +1513,16 @@
               stroke-width="2.5"
               stroke-linecap="round"
               stroke-linejoin="round"
-              ><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline
-                points="16 17 21 12 16 7"
-              /><line x1="21" x2="9" y1="12" y2="12" /></svg
             >
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline
+                points="16 17 21 12 16 7"
+              /><line x1="21" x2="9" y1="12" y2="12" />
+            </svg>
           </span>
           {#if !sidebarCollapsed}
-            <span class="truncate text-label-medium"
-              >{demo ? "Demo verlaten" : "Uitloggen"}</span
-            >
+            <span class="truncate text-label-medium">
+              {demo ? "Demo verlaten" : "Uitloggen"}
+            </span>
           {/if}
         </button>
 
@@ -1491,12 +1555,13 @@
             fill="none"
             stroke="currentColor"
             stroke-width="2.5"
-            ><path d="M12 8v4" /><circle cx="12" cy="16" r="1" /><circle
+          >
+            <path d="M12 8v4" /><circle cx="12" cy="16" r="1" /><circle
               cx="12"
               cy="12"
               r="10"
-            /></svg
-          >
+            />
+          </svg>
           <span>
             {#if browserOffline}
               Offline — je ziet opgeslagen gegevens
@@ -1528,12 +1593,13 @@
             fill="none"
             stroke="currentColor"
             stroke-width="2.5"
-            ><path d="M12 8v4" /><circle cx="12" cy="16" r="1" /><circle
+          >
+            <path d="M12 8v4" /><circle cx="12" cy="16" r="1" /><circle
               cx="12"
               cy="12"
               r="10"
-            /></svg
-          >
+            />
+          </svg>
           <span>{syncBanner}</span>
         </button>
       {/if}
