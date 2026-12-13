@@ -28,6 +28,9 @@ interface QuotesResponseQuote {
   ticker?: unknown;
   date?: unknown;
   closeMicro?: unknown;
+  /** Recent close series (ascending); expanded into one quote per point so
+   *  the UI can chart immediately. Absent on older servers → single point. */
+  closes?: unknown;
 }
 
 interface QuotesResponse {
@@ -87,6 +90,28 @@ function toLiveQuotes(data: unknown, fetchedAtMs: number): LiveStockQuote[] {
       date: parsed.date,
       fetchedAtMs,
     });
+    // Expand the close series (if the server sent one) into extra points —
+    // same ticker, each validated the same way. The UI dedupes by date.
+    if (Array.isArray(parsed.closes)) {
+      for (const point of parsed.closes) {
+        if (!point || typeof point !== "object") continue;
+        const p = point as { date?: unknown; closeMicro?: unknown };
+        if (!isValidQuoteDate(p.date)) continue;
+        if (
+          typeof p.closeMicro !== "number" ||
+          !Number.isSafeInteger(p.closeMicro) ||
+          p.closeMicro <= 0
+        ) {
+          continue;
+        }
+        out.push({
+          ticker,
+          priceMicro: p.closeMicro,
+          date: p.date,
+          fetchedAtMs,
+        });
+      }
+    }
   }
   return out;
 }
