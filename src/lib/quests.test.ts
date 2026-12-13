@@ -16,8 +16,13 @@ import {
   homeworkKey,
   DAILY_XP_CAP,
   WEEKLY_XP_CAP,
+  MAX_SEEN,
+  MAX_PRESERVED_SEEN,
+  earnedXp,
+  walletXp,
   type QuestState,
 } from "./quests.ts";
+import { appendEntry, makeEntry, type LedgerEntry } from "./xp-ledger.ts";
 
 const MON = new Date(2026, 10, 9, 10); // Monday 9 Nov 2026
 const at = (offsetDays: number, h = 10) =>
@@ -293,5 +298,106 @@ describe("display rows and storage", () => {
     assert.deepEqual(s.activeWeeks, []);
     assert.deepEqual(s.seen, { ok: "2026-11-09" });
     assert.equal(s.cardXpCredited, 12);
+  });
+});
+
+describe("earned vs wallet derivation (ledger, Phase 1)", () => {
+  const T = Date.UTC(2026, 10, 9, 10);
+  const add = (
+    entries: LedgerEntry[],
+    id: string,
+    kind: LedgerEntry["kind"],
+    delta: number,
+  ): LedgerEntry[] =>
+    appendEntry(
+      entries,
+      makeEntry(entries, { id, t: T, device: "dev-a", kind, delta }),
+    ).entries;
+
+  it("falls back to state.xp for both when no ledger is passed (today's behaviour)", () => {
+    const s = { ...emptyQuestState(MON), xp: 42 };
+    assert.equal(walletXp(s), 42);
+    assert.equal(earnedXp(s), 42);
+  });
+
+  it("derives wallet and earned from ledger entries when passed", () => {
+    let entries = add([], "card:1", "card", 40);
+    entries = add(entries, "mission:1", "mission", 10);
+    entries = add(entries, "stake:1", "game_stake", -20); // a lost hand
+    const s = emptyQuestState(MON); // compat xp field is stale on purpose
+    assert.equal(walletXp(s, entries), 30); // spendable went down…
+    assert.equal(earnedXp(s, entries), 50); // …but earned/level never does
+  });
+});
+
+describe("pruneSeen preserves keyed credit entries", () => {
+  /** Oldest-first seen map: keyed credits up front, then filler past MAX_SEEN. */
+  const bloatedSeen = (now: Date): Record<string, string> => {
+    const seen: Record<string, string> = {
+      "cardxp:old-card": "2025-01-01",
+      "card_opened:old-card": "2025-01-01",
+      [homeworkKey(4242)]: "2025-01-01",
+    };
+    for (let i = 0; i < MAX_SEEN + 600; i++) {
+      seen[`filler:${i}`] = dayKey(now);
+    }
+    return seen;
+  };
+
+  it("keeps cardxp:/card_opened:/homework: keys (even >400d old) while pruning filler", () => {
+    const seen = bloatedSeen(MON);
+    assert.ok(Object.keys(seen).length > MAX_SEEN);
+    const rolled = rollState({ ...emptyQuestState(MON), seen }, MON);
+    assert.equal(rolled.seen["cardxp:old-card"], "2025-01-01");
+    assert.equal(rolled.seen["card_opened:old-card"], "2025-01-01");
+    assert.equal(rolled.seen[homeworkKey(4242)], "2025-01-01");
+    // Non-keyed entries still prune as before, and the total stays capped.
+    assert.equal(rolled.seen["filler:0"], undefined);
+    assert.ok(Object.keys(rolled.seen).length <= MAX_SEEN);
+  });
+
+  it("re-crediting an old card after pruning is still a no-op", () => {
+    const now = dayWithHomework();
+    let s: QuestState = {
+      ...emptyQuestState(now),
+      seen: bloatedSeen(now),
+    };
+    // Same homework lesson replayed: the seen check must short-circuit.
+    const replay = applyQuestEvent(
+      s,
+      "homework_done",
+      now,
+      1,
+      homeworkKey(4242),
+    );
+    assert.deepEqual(replay.completed, []);
+    assert.equal(replay.awarded, 0);
+    assert.equal(replay.state.dailyProgress["d-homework"] ?? 0, 0);
+    assert.equal(replay.state.seen[homeworkKey(4242)], "2025-01-01");
+    // Same for the card-XP credit key the store path checks.
+    const cardReplay = applyQuestEvent(
+      s,
+      "card_opened",
+      now,
+      1,
+      "cardxp:old-card",
+    );
+    assert.equal(cardReplay.awarded, 0);
+    assert.equal(cardReplay.state.seen["cardxp:old-card"], "2025-01-01");
+    s = cardReplay.state;
+    assert.ok(s.seen["cardxp:old-card"]);
+  });
+
+  it("applies the preserved-key hard cap (newest kept) only past MAX_PRESERVED_SEEN", () => {
+    const seen: Record<string, string> = { "filler:0": dayKey(MON) };
+    for (let i = 0; i < MAX_PRESERVED_SEEN + 10; i++) {
+      seen[`cardxp:${i}`] = dayKey(MON);
+    }
+    const rolled = rollState({ ...emptyQuestState(MON), seen }, MON);
+    const keys = Object.keys(rolled.seen);
+    assert.equal(keys.length, MAX_PRESERVED_SEEN);
+    assert.equal(rolled.seen["cardxp:0"], undefined); // oldest preserved sliced
+    assert.equal(rolled.seen["filler:0"], undefined); // no budget left for filler
+    assert.ok(rolled.seen[`cardxp:${MAX_PRESERVED_SEEN + 9}`]);
   });
 });

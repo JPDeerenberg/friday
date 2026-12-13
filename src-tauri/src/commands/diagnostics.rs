@@ -243,6 +243,17 @@ pub async fn export_debug_log(
             .map_err(|e| format!("Kan logbestand niet opslaan of delen: {}", e))?;
     }
 
+    // iOS: same story as the export — the zip in the temp dir is invisible
+    // to the user unless the native share sheet hands it over.
+    #[cfg(target_os = "ios")]
+    {
+        let window = app.get_webview_window("main").ok_or_else(|| {
+            "Kan logbestand niet delen: geen hoofdvenster gevonden.".to_string()
+        })?;
+        crate::share_file::share_file(&window, &zip_path)
+            .map_err(|e| format!("Kan logbestand niet delen: {}", e))?;
+    }
+
     Ok(LogExportResult {
         success: true,
         file_name: zip_name,

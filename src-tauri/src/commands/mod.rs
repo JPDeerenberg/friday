@@ -13,4 +13,6 @@ pub mod grades;
 pub mod leermiddelen;
 pub mod messages;
 pub mod notifications;
+pub mod quotes;
 pub mod studiewijzers;
+pub mod widget_snapshot;

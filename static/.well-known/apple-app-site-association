@@ -1,0 +1,15 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": ["TEAMID.com.joris.friday"],
+        "components": [
+          {
+            "/": "*",
+            "#": "friend=*"
+          }
+        ]
+      }
+    ]
+  }
+}

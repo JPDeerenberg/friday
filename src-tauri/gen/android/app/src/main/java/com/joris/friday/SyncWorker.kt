@@ -287,6 +287,13 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
             } else {
                 Log.w(TAG, "Calendar section failed — keeping existing DND alarms")
             }
+
+            // Home-screen widget (Phase 8): repaint from snapshot.json. This
+            // existing sync path is the widget's ONLY refresh trigger —
+            // updatePeriodMillis="0", no new scheduler/alarm (AGENTS.md §6).
+            // WidgetUpdater.refresh() never throws, so this cannot break the
+            // notification/DND handling above.
+            WidgetUpdater.refresh(applicationContext)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to process sync result: $resultString", e)
             e.printStackTrace()

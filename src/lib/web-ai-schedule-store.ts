@@ -142,7 +142,9 @@ export function isDeadHomeworkItem(
 ): boolean {
   if (item.item_type !== "assignment_work") return false;
   if (item.status !== "planned") return false;
-  if (item.source !== "ai_chat") return false;
+  // Auto counts as automatically planned too (parity with Rust
+  // is_dead_homework_item, which accepts AiChat and Auto).
+  if (item.source !== "ai_chat" && item.source !== "auto") return false;
 
   if (item.related_assignment_id != null && live.liveAssignmentIds) {
     if (!live.liveAssignmentIds.has(item.related_assignment_id)) return true;

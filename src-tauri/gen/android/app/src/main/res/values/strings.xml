@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">Friday</string>
     <string name="main_activity_title">Friday</string>
+    <string name="widget_description">Volgende les, toetsen en huiswerk</string>
 </resources>

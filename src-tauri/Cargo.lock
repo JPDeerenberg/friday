@@ -1793,8 +1793,9 @@ dependencies = [
 
 [[package]]
 name = "friday"
-version = "2.25.2"
+version = "2.26.0"
 dependencies = [
+ "apple-native-keyring-store",
  "async-trait",
  "base64 0.23.1",
  "chrono",
@@ -1808,6 +1809,9 @@ dependencies = [
  "magister-core",
  "mime_guess",
  "ndk-context",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
+ "objc2-ui-kit 0.3.2",
  "pdf-extract",
  "rand 0.10.4",
  "regex",

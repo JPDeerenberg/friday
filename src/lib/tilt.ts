@@ -17,6 +17,33 @@ export interface TiltOptions {
 
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
 
+/**
+ * iOS Safari requires `DeviceOrientationEvent.requestPermission()` from a
+ * user gesture before `deviceorientation` delivers anything. One shared
+ * in-flight request for the whole page: a screenful of tilt cards must
+ * not stack a permission prompt per card on the first tap.
+ */
+let orientPermissionRequest: Promise<string> | null = null;
+
+function requestOrientPermissionOnce(
+  DOE: typeof DeviceOrientationEvent & {
+    requestPermission?: () => Promise<string>;
+  },
+): Promise<string> {
+  if (typeof DOE.requestPermission !== "function") return Promise.resolve("");
+  if (!orientPermissionRequest) {
+    try {
+      // Called synchronously from the gesture handler (via the caller) so
+      // the request happens inside the tap's transient activation. Keep
+      // the method call form: the static needs its constructor as `this`.
+      orientPermissionRequest = DOE.requestPermission!().catch(() => "denied");
+    } catch {
+      orientPermissionRequest = Promise.resolve("denied");
+    }
+  }
+  return orientPermissionRequest;
+}
+
 export function tilt(node: HTMLElement, options: TiltOptions = {}) {
   let o = { enabled: true, max: 14, gyro: true, ...options };
   let tx = 0,
@@ -31,6 +58,8 @@ export function tilt(node: HTMLElement, options: TiltOptions = {}) {
   let pointerActive = false;
   let lastPointer = 0;
   let baseBeta: number | null = null;
+  let destroyed = false;
+  let orientListening = false;
 
   const apply = () => {
     node.style.setProperty("--rx", `${cx.toFixed(2)}deg`);
@@ -92,6 +121,29 @@ export function tilt(node: HTMLElement, options: TiltOptions = {}) {
     kick();
   };
 
+  const startOrient = () => {
+    if (destroyed || orientListening || typeof window === "undefined") return;
+    window.addEventListener("deviceorientation", onOrient);
+    orientListening = true;
+  };
+
+  /** iOS: ask for sensor permission from the first tap anywhere. */
+  const onOrientGesture = () => {
+    if (typeof window === "undefined" || !("DeviceOrientationEvent" in window))
+      return;
+    const DOE =
+      window.DeviceOrientationEvent as typeof DeviceOrientationEvent & {
+        requestPermission?: () => Promise<string>;
+      };
+    if (typeof DOE.requestPermission !== "function") {
+      startOrient();
+      return;
+    }
+    void requestOrientPermissionOnce(DOE).then((answer) => {
+      if (answer === "granted") startOrient();
+    });
+  };
+
   // Only capture touch while tilt is on, so cards inside a scrolling list
   // (album tiles) never block vertical scrolling.
   const setTouchAction = () => {
@@ -104,7 +156,18 @@ export function tilt(node: HTMLElement, options: TiltOptions = {}) {
   node.addEventListener("pointercancel", onLeave);
   node.addEventListener("pointerleave", onLeave);
   if (typeof window !== "undefined" && "DeviceOrientationEvent" in window) {
-    window.addEventListener("deviceorientation", onOrient);
+    const DOE =
+      window.DeviceOrientationEvent as typeof DeviceOrientationEvent & {
+        requestPermission?: () => Promise<string>;
+      };
+    if (typeof DOE.requestPermission === "function") {
+      // iOS Safari: listening before permission delivers nothing (and the
+      // request itself must come from a gesture), so start listening only
+      // after the first tap grants it. Pointer tilt works either way.
+      window.addEventListener("pointerdown", onOrientGesture, { once: true });
+    } else {
+      startOrient();
+    }
   }
   apply();
 
@@ -115,14 +178,17 @@ export function tilt(node: HTMLElement, options: TiltOptions = {}) {
       if (!o.enabled) onLeave();
     },
     destroy() {
+      destroyed = true;
       cancelAnimationFrame(raf);
       node.removeEventListener("pointermove", onMove);
       node.removeEventListener("pointerdown", onMove);
       node.removeEventListener("pointerup", onLeave);
       node.removeEventListener("pointercancel", onLeave);
       node.removeEventListener("pointerleave", onLeave);
-      if (typeof window !== "undefined")
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pointerdown", onOrientGesture);
         window.removeEventListener("deviceorientation", onOrient);
+      }
     },
   };
 }

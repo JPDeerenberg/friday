@@ -1928,7 +1928,8 @@
                     )}"
                   >
                     <span
-                      class="week-appt-title {app.Status === 4 ||
+                      lang="nl"
+                      class="week-appt-title hyphens-auto break-words {app.Status === 4 ||
                       app.Status === 5
                         ? 'text-red-400 line-through'
                         : app.InfoType === 1 && !app.Afgerond
@@ -2290,7 +2291,7 @@
     ></div>
 
     <div
-      class="relative w-full max-w-lg elevation-3 border-t md:border border-white/10 rounded-t-m3-xl md:rounded-m3-xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh] z-10"
+      class="relative w-full max-w-lg elevation-3 border-t md:border border-white/10 rounded-t-m3-xl md:rounded-m3-xl shadow-2xl overflow-hidden flex flex-col max-h-[85dvh] pb-[env(safe-area-inset-bottom)] z-10"
       transition:fly={{
         y: 30,
         duration: 300,
@@ -2303,7 +2304,7 @@
       </div>
 
       <div
-        class="p-4 md:p-7 overflow-y-auto custom-scrollbar space-y-4 md:space-y-6"
+        class="p-4 md:p-7 overflow-y-auto overscroll-contain custom-scrollbar space-y-4 md:space-y-6"
       >
         <!-- Title area -->
         <div class="space-y-2 md:space-y-3">
@@ -2930,7 +2931,12 @@
     -webkit-line-clamp: 3;
     line-clamp: 3;
     overflow: hidden;
-    overflow-wrap: anywhere;
+    /* Hyphenate at syllable boundaries (needs lang, set on the element)
+       instead of overflow-wrap:anywhere's mid-word breaks ("Wisku/nde");
+       break-word only breaks a word that cannot fit any other way. */
+    hyphens: auto;
+    -webkit-hyphens: auto;
+    overflow-wrap: break-word;
     font-size: 10px;
     line-height: 1.15;
     font-weight: 500;
@@ -2984,7 +2990,9 @@
       -webkit-line-clamp: 2;
       line-clamp: 2;
       white-space: normal;
-      overflow-wrap: anywhere;
+      hyphens: auto;
+      -webkit-hyphens: auto;
+      overflow-wrap: break-word;
     }
     .week-appt-meta {
       margin-top: 2px;

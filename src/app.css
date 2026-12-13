@@ -26,20 +26,57 @@ html {
   touch-action: manipulation;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
+  height: 100%;
+}
+
+/* Height chain fallback for the app shell. The layout root sizes itself with
+   h-[100dvh]; dvh wins on that element where supported, but on cold-launch
+   WKWebView the dynamic viewport can transiently report the small viewport
+   (no ancestor height existed to fall back to, leaving a dead strip at the
+   bottom until a resize). html/body/#app at 100% plus -webkit-fill-available
+   on body (unsupported engines drop it and keep 100%) give the shell a
+   steady %-of-window height to resolve against. */
+html,
+body,
+#app {
+  height: 100%;
 }
 body {
+  height: -webkit-fill-available;
   overscroll-behavior-y: contain;
   overscroll-behavior-x: none;
+}
+
+/* The layout's <main> is the real scroller; stop overscroll chaining to the
+   window/body rubber-band behind sheets and drawers. */
+main {
+  overscroll-behavior-y: contain;
+}
+
+/* Interactive elements only: kill the iOS long-press callout and the grey
+   tap flash. Body text keeps its callout so messages stay selectable. */
+button,
+a,
+input,
+select,
+textarea,
+[role="button"] {
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 /* iOS Safari zooms into an input whose computed font-size is below 16px.
    When zoom is allowed on web/PWA, keep form controls at 16px on touch
    devices so focusing a field does not jump the page. The Android app keeps
-   pinch zoom off and can use its normal compact font sizes. */
+   pinch zoom off and can use its normal compact font sizes. Rich-text
+   editors are contenteditable (ProseMirror), so they need the same rule or
+   focusing them zooms too. */
 @media (pointer: coarse) {
   input,
   select,
-  textarea {
+  textarea,
+  [contenteditable="true"],
+  .ProseMirror {
     font-size: 16px !important;
   }
 }

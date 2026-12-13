@@ -9,7 +9,13 @@
   import { personId, userSettings, currentPage } from "#lib/stores.ts";
   import { gradeRevealState } from "#lib/grade-reveal.ts";
   import { loadCurrentYearGrades } from "#lib/current-year-grades.ts";
-  import { quests, seedCardXpOnce } from "#lib/quests-store.ts";
+  import {
+    quests,
+    xpLedger,
+    entriesForSeason,
+    seedCardXpOnce,
+  } from "#lib/quests-store.ts";
+  import { earnedXp } from "#lib/quests.ts";
   import {
     buildCards,
     levelInfo,
@@ -33,7 +39,12 @@
   const season = seasonOf(null);
   const gradeXp = $derived(seasonXp(cards, opened, season));
   const xp = $derived($quests.xp);
-  const li = $derived(levelInfo(xp));
+  // Level runs on earned XP from the ledger (never decreases when a stake
+  // is lost); the wallet (`xp` above) is only the displayed spendable total.
+  const earned = $derived(
+    earnedXp($quests, entriesForSeason($xpLedger, $quests.season)),
+  );
+  const li = $derived(levelInfo(earned));
   const career = $derived(careerInfo($gradeRevealState.tally.xp));
   const hidden = $derived(cards.filter((c) => !opened.has(c.id)).length);
 
