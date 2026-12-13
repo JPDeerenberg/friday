@@ -1,6 +1,6 @@
 //! Live end-of-day quotes for the Beurs paper-trading game (Spellen),
 //! primarily via Yahoo Finance's chart API:
-//! `https://query1.finance.yahoo.com/v8/finance/chart/<symbol>?range=5d&interval=1d`
+//! `https://query1.finance.yahoo.com/v8/finance/chart/<symbol>?range=1mo&interval=1d`
 //! (fallback host `query2.finance.yahoo.com` on 429/5xx/network errors).
 //! The latest non-null close becomes `closeMicro = round(close * 1e6)`
 //! (see `src/lib/stocks.ts`); its date is the bar timestamp shifted by
@@ -104,6 +104,15 @@ fn stooq_symbol(ticker: &str) -> Option<&'static str> {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ClosePointOut {
+    /// Close date, "YYYY-MM-DD".
+    pub date: String,
+    /// Close price in integer micro-units (round(close * 1e6)).
+    pub close_micro: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StockQuoteOut {
     pub ticker: String,
     /// Quote (close) date, "YYYY-MM-DD".
@@ -112,6 +121,8 @@ pub struct StockQuoteOut {
     pub close_micro: i64,
     /// When this quote was fetched upstream (epoch ms).
     pub fetched_at_ms: i64,
+    /// Recent close series (ascending by date; last element = date/close_micro).
+    pub closes: Vec<ClosePointOut>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -220,6 +231,47 @@ fn format_epoch_date(timestamp_secs: i64, gmtoffset_secs: i64) -> String {
 /// Pure and total: takes the last bar whose close is a positive finite
 /// number (skipping `null` closes), dating it by `timestamp + gmtoffset`.
 /// A non-null `chart.error`, missing/empty series, or non-JSON input
+/// Parse a Yahoo chart response into the full valid close series
+/// (ascending; null/non-finite/non-positive bars skipped). Empty on any
+/// chart error or non-JSON body.
+fn parse_yahoo_series(body: &str) -> Vec<(String, i64)> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(chart) = value.get("chart") else { return Vec::new() };
+    if chart.get("error").is_some_and(|e| !e.is_null()) {
+        return Vec::new();
+    }
+    let Some(first) = chart.get("result").and_then(|r| r.as_array()).and_then(|a| a.first()) else {
+        return Vec::new();
+    };
+    let gmtoffset = first
+        .get("meta")
+        .and_then(|meta| meta.get("gmtoffset"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let (Some(timestamps), Some(closes)) = (
+        first.get("timestamp").and_then(|v| v.as_array()),
+        first.get("indicators").and_then(|i| i.get("quote")).and_then(|q| q.as_array()).and_then(|a| a.first()).and_then(|q| q.get("close")).and_then(|c| c.as_array()),
+    ) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, i64)> = Vec::new();
+    for (timestamp, close) in timestamps.iter().zip(closes.iter()) {
+        let (Some(timestamp), Some(close)) = (timestamp.as_i64(), close.as_f64()) else { continue };
+        if !close.is_finite() || close <= 0.0 { continue; }
+        let micro = (close * 1_000_000.0).round() as i64;
+        if micro <= 0 { continue; }
+        let date = format_epoch_date(timestamp, gmtoffset);
+        if !is_valid_date(&date) { continue; }
+        match out.last_mut() {
+            Some((d, m)) if *d == date => *m = micro,
+            _ => out.push((date, micro)),
+        }
+    }
+    out
+}
+
 /// (e.g. an HTML bot-check page) all yield None.
 fn parse_yahoo_latest_close(body: &str) -> Option<(String, i64)> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -285,43 +337,126 @@ fn http_client() -> &'static reqwest::Client {
 async fn fetch_yahoo_latest(
     client: &reqwest::Client,
     yahoo: &str,
-) -> Result<(String, i64), String> {
+) -> Result<Vec<(String, i64)>, String> {
     let mut last_error = "Yahoo Finance niet bereikbaar.".to_string();
     for host in YAHOO_HOSTS {
-        let url = format!("https://{host}/v8/finance/chart/{yahoo}?range=5d&interval=1d");
-        let resp = match client
-            .get(&url)
-            .header("User-Agent", BROWSER_USER_AGENT)
-            .header("Accept", "application/json")
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(_) => {
-                last_error = "Yahoo Finance niet bereikbaar.".to_string();
-                continue;
+        // Two attempts per host: Yahoo rate-limits (429) intermittently by IP,
+        // and a short pause often clears a transient throttle. A 404 still
+        // breaks out immediately (wrong symbol — retrying cannot help).
+        for attempt in 0..2 {
+            let url = format!("https://{host}/v8/finance/chart/{yahoo}?range=1mo&interval=1d");
+            let resp = match client
+                .get(&url)
+                .header("User-Agent", BROWSER_USER_AGENT)
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(_) => {
+                    last_error = "Yahoo Finance niet bereikbaar.".to_string();
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(900)).await;
+                        continue;
+                    }
+                    continue;
+                }
+            };
+            let status = resp.status();
+            if !status.is_success() {
+                last_error = format!("Yahoo Finance gaf HTTP {}.", status.as_u16());
+                if status.as_u16() == 429 || status.is_server_error() {
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(900)).await;
+                        continue;
+                    }
+                    continue;
+                }
+                // 404 etc.: wrong symbol, no retry, no mirror host.
+                return Err(last_error);
             }
-        };
-        let status = resp.status();
-        if !status.is_success() {
-            last_error = format!("Yahoo Finance gaf HTTP {}.", status.as_u16());
-            if status.as_u16() == 429 || status.is_server_error() {
-                continue;
+            let text = match resp.text().await {
+                Ok(text) => text,
+                Err(_) => {
+                    last_error = "Yahoo-antwoord niet leesbaar.".to_string();
+                    continue;
+                }
+            };
+            let series = parse_yahoo_series(&text);
+            if series.is_empty() {
+                return Err("Geen koersdata ontvangen.".to_string());
             }
-            break;
+            return Ok(series);
         }
-        let text = match resp.text().await {
-            Ok(text) => text,
-            Err(_) => {
-                last_error = "Yahoo-antwoord niet leesbaar.".to_string();
-                continue;
-            }
-        };
-        return parse_yahoo_latest_close(&text)
-            .ok_or_else(|| "Geen koersdata ontvangen.".to_string());
     }
     Err(last_error)
+}
+
+/// Parse a Nasdaq API chart response (`api.nasdaq.com/api/quote/<SYM>/chart`):
+/// `data.lastSalePrice` ("$338.45") + `data.timeAsOf` ("Dec 11, 2026").
+/// US-ticker fallback only (see `fetch_one`).
+fn parse_nasdaq_latest(body: &str) -> Option<(String, i64)> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let data = value.get("data")?;
+    let price_raw = data.get("lastSalePrice")?.as_str()?;
+    let price: f64 = price_raw
+        .trim()
+        .trim_start_matches('$')
+        .replace(',', "")
+        .parse()
+        .ok()?;
+    if !price.is_finite() || price <= 0.0 {
+        return None;
+    }
+    let micro = (price * 1_000_000.0).round() as i64;
+    if micro <= 0 {
+        return None;
+    }
+    let month_num = |abbr: &str| -> Option<u32> {
+        Some(match abbr {
+            "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6,
+            "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+            _ => return None,
+        })
+    };
+    let time_as_of = data.get("timeAsOf")?.as_str()?;
+    // "Dec 11, 2026" (a trailing time-of-day variant is ignored).
+    let mut parts = time_as_of.split_whitespace();
+    let month = month_num(parts.next()?)?;
+    let day: u32 = parts.next()?.trim_end_matches(',').parse().ok()?;
+    let year: u32 = parts.next()?.parse().ok()?;
+    let date = format!("{year:04}-{month:02}-{day:02}");
+    if !is_valid_date(&date) {
+        return None;
+    }
+    Some((date, micro))
+}
+
+/// Fetch one US ticker's last sale price from the Nasdaq API (fallback when
+/// Yahoo is throttled/unreachable; US tickers only — `yahoo == ticker`).
+/// Fixed host, symbol is a validated whitelist ticker.
+async fn fetch_nasdaq_latest(
+    client: &reqwest::Client,
+    ticker: &str,
+) -> Result<Vec<(String, i64)>, String> {
+    let url = format!("https://api.nasdaq.com/api/quote/{ticker}/chart?assetclass=stocks");
+    let resp = client
+        .get(&url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|_| "Nasdaq niet bereikbaar.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("Nasdaq gaf HTTP {}.", resp.status().as_u16()));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|_| "Nasdaq-antwoord niet leesbaar.".to_string())?;
+    parse_nasdaq_latest(&text).map(|latest| vec![latest]).ok_or_else(|| "Geen koersdata ontvangen.".to_string())
 }
 
 /// Fetch one symbol's latest close from Stooq (fallback only; see the
@@ -329,7 +464,7 @@ async fn fetch_yahoo_latest(
 async fn fetch_stooq_latest(
     client: &reqwest::Client,
     stooq: &str,
-) -> Result<(String, i64), String> {
+) -> Result<Vec<(String, i64)>, String> {
     let url = format!("https://stooq.com/q/d/l/?s={stooq}&i=d");
     let resp = client
         .get(&url)
@@ -343,7 +478,7 @@ async fn fetch_stooq_latest(
         .text()
         .await
         .map_err(|_| "Stooq-antwoord niet leesbaar.".to_string())?;
-    parse_latest_close(&text).ok_or_else(|| "Geen koersdata ontvangen.".to_string())
+    parse_latest_close(&text).map(|latest| vec![latest]).ok_or_else(|| "Geen koersdata ontvangen.".to_string())
 }
 
 /// Fetch one ticker's latest close: Yahoo Finance first, Stooq as a
@@ -356,18 +491,35 @@ async fn fetch_one(
     yahoo: &str,
     stooq: &str,
 ) -> Result<StockQuoteOut, String> {
-    let (date, close_micro) = match fetch_yahoo_latest(client, yahoo).await {
+    let series = match fetch_yahoo_latest(client, yahoo).await {
         Ok(latest) => latest,
-        Err(yahoo_error) => match fetch_stooq_latest(client, stooq).await {
-            Ok(latest) => latest,
-            Err(_) => return Err(yahoo_error),
-        },
+        Err(yahoo_error) => {
+            // US tickers: Nasdaq's own API as a second source when Yahoo is
+            // throttled/down (Yahoo symbols without a suffix are the US ones).
+            let nasdaq = if yahoo == ticker {
+                fetch_nasdaq_latest(client, ticker).await
+            } else {
+                Err("Nasdaq alleen voor Amerikaanse aandelen.".to_string())
+            };
+            match nasdaq {
+                Ok(latest) => latest,
+                Err(_) => match fetch_stooq_latest(client, stooq).await {
+                    Ok(latest) => latest,
+                    Err(_) => return Err(yahoo_error),
+                },
+            }
+        }
     };
+    let (date, close_micro) = series.last().cloned().expect("non-empty series");
     Ok(StockQuoteOut {
         ticker: ticker.to_string(),
         date,
         close_micro,
         fetched_at_ms: now_ms(),
+        closes: series
+            .into_iter()
+            .map(|(date, close_micro)| ClosePointOut { date, close_micro })
+            .collect(),
     })
 }
 
@@ -504,6 +656,22 @@ mod tests {
         );
         assert_eq!(parse_yahoo_latest_close(""), None);
         assert_eq!(parse_yahoo_latest_close(SAMPLE_CSV), None);
+    }
+
+    
+    #[test]
+    fn parse_nasdaq_takes_last_sale_price_and_time_as_of_date() {
+        let body = r#"{"data":{"symbol":"AAPL","timeAsOf":"Dec 11, 2026","lastSalePrice":"$338.45","previousClose":"$341.43"}}"#;
+        assert_eq!(parse_nasdaq_latest(body), Some(("2026-12-11".to_string(), 338_450_000)));
+        assert_eq!(parse_nasdaq_latest("{}"), None);
+        assert_eq!(
+            parse_nasdaq_latest(r#"{"data":{"timeAsOf":"Dec 11, 2026","lastSalePrice":"N/A"}}"#),
+            None
+        );
+        assert_eq!(
+            parse_nasdaq_latest(r#"{"data":{"timeAsOf":"Foo 11, 2026","lastSalePrice":"$1.00"}}"#),
+            None
+        );
     }
 
     #[test]

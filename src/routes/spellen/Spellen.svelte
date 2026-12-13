@@ -41,7 +41,7 @@
 
   const STOCKS_KEY = "friday_stocks_v1";
   const BEURS_DISCLAIMER =
-    "Speelgeld, geen beleggingsadvies. Koersen zijn de slotkoers van de vorige beursdag en komen automatisch binnen; handelen kan alleen tegen zo'n opgehaalde koers — zelf een koers invoeren kan niet.";
+    "Speelgeld in XP, geen beleggingsadvies. Koersen (in euro's) worden 1-op-1 omgezet naar XP en komen automatisch binnen als slotkoers van de vorige beursdag; handelen kan alleen tegen zo'n opgehaalde koers — zelf een koers invoeren kan niet.";
 
   function localTodayKey(date = new Date()): string {
     const year = date.getFullYear();
@@ -173,11 +173,20 @@
     writeLocal(STOCKS_KEY, JSON.stringify(next));
   }
 
-  function formatEuro(micro: number): string {
-    return new Intl.NumberFormat("nl-NL", {
-      style: "currency",
-      currency: "EUR",
-    }).format(micro / MICRO_PER_EURO);
+  /**
+   * Beurs amounts are XP, not euros: fetched EUR closes are taken 1-op-1 as
+   * XP per share (see BEURS_DISCLAIMER), so the micro math is unchanged —
+   * only the displayed unit is XP. Large totals render without decimals,
+   * per-share prices keep cents precision.
+   */
+  function formatXp(micro: number): string {
+    const value = micro / MICRO_PER_EURO;
+    const decimals = Math.abs(value) >= 10000 ? 0 : 2;
+    const formatted = new Intl.NumberFormat("nl-NL", {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    }).format(value);
+    return `${formatted} XP`;
   }
 
   function formatShares(qtyMicro: number): string {
@@ -252,7 +261,7 @@
     "invalid-date": "Er is geen geldige koersdatum. Vernieuw eerst de koersen.",
     "stale-quote": "Deze koers is te oud. Vernieuw eerst de koersen.",
     "invalid-amount": "Vul een geldig bedrag in.",
-    "below-min-position": "Kopen kan vanaf € 50 per keer.",
+    "below-min-position": "Kopen kan vanaf 50 XP per keer.",
     "insufficient-cash": "Niet genoeg speelgeld in kas.",
     "too-many-positions":
       "Je hebt al 5 verschillende aandelen. Verkoop er eerst een.",
@@ -273,7 +282,7 @@
   /**
    * The only quote a trade may settle at: the latest close actually fetched
    * from the quote source (stored by refreshLiveQuotes). There is deliberately
-   * NO way to type your own price — that would let anyone buy at €0,01 or sell
+   * NO way to type your own price — that would let anyone buy at 0,01 XP or sell
    * at an invented high price and farm XP/P&L.
    */
   function tradeQuote(): (StockQuote & { fetchedAtMs?: number }) | null {
@@ -314,7 +323,7 @@
       }
       // The quote came from the stored fetched series, so quotes are unchanged.
       updateStocks({ portfolio: result.state, quotes: stocks.quotes });
-      stockMessage = `Gekocht voor ${formatEuro(result.costMicro)}: ${formatShares(result.qtyMicro)} aandelen ${result.ticker}.`;
+      stockMessage = `Gekocht voor ${formatXp(result.costMicro)}: ${formatShares(result.qtyMicro)} aandelen ${result.ticker}.`;
     } else {
       const result = sellStock(stocks.portfolio, quote, qtyMicro, opts);
       if (!result.ok) {
@@ -325,11 +334,11 @@
       updateStocks({ portfolio: result.state, quotes: stocks.quotes });
       const pnl =
         result.pnlMicro > 0
-          ? `winst ${formatEuro(result.pnlMicro)}`
+          ? `winst ${formatXp(result.pnlMicro)}`
           : result.pnlMicro < 0
-            ? `verlies ${formatEuro(result.pnlMicro)}`
+            ? `verlies ${formatXp(result.pnlMicro)}`
             : "geen winst of verlies";
-      stockMessage = `Verkocht voor ${formatEuro(result.proceedsMicro)}: ${formatShares(result.qtyMicro)} aandelen ${result.ticker} (${pnl}).`;
+      stockMessage = `Verkocht voor ${formatXp(result.proceedsMicro)}: ${formatShares(result.qtyMicro)} aandelen ${result.ticker} (${pnl}).`;
     }
   }
 
@@ -502,33 +511,109 @@
   const selectedDayBps = $derived(dayChangeBps(stockTicker));
 
   const sparkline = $derived.by(() => {
-    const series = quoteSeries(stockTicker).slice(-30);
+    const series = quoteSeries(stockTicker).slice(-60);
     if (series.length < 2) return null;
     const width = 100;
-    const height = 32;
+    const height = 36;
     const pad = 3;
     const values = series.map((point) => point.closeMicro);
     const min = Math.min(...values);
     const max = Math.max(...values);
     const range = max - min;
     const stepX = (width - pad * 2) / (series.length - 1);
-    const points = series
-      .map((point, index) => {
-        const x = pad + index * stepX;
-        const y =
-          range === 0
-            ? height / 2
-            : pad + (1 - (point.closeMicro - min) / range) * (height - pad * 2);
-        return `${x.toFixed(2)},${y.toFixed(2)}`;
-      })
-      .join(" ");
+    const pts = series.map((point, index) => {
+      const x = pad + index * stepX;
+      const y =
+        range === 0
+          ? height / 2
+          : pad + (1 - (point.closeMicro - min) / range) * (height - pad * 2);
+      return { date: point.date, closeMicro: point.closeMicro, x, y };
+    });
+    const points = pts.map((pt) => `${pt.x.toFixed(2)},${pt.y.toFixed(2)}`).join(" ");
     return {
       points,
       area: `${pad},${height - pad} ${points} ${width - pad},${height - pad}`,
+      pts,
       up: values[values.length - 1] >= values[0],
       from: series[0].date,
       to: series[series.length - 1].date,
     };
+  });
+
+  // Scrub position on the selected-stock chart (pointer/touch drag).
+  let scrubIdx = $state<number | null>(null);
+  const scrubPoint = $derived(
+    scrubIdx !== null && sparkline ? (sparkline.pts[scrubIdx] ?? null) : null,
+  );
+  function onChartPointer(e: PointerEvent): void {
+    if (!sparkline) return;
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = (e.clientX - rect.left) / rect.width;
+    const idx = Math.round(ratio * (sparkline.pts.length - 1));
+    scrubIdx = Math.max(0, Math.min(sparkline.pts.length - 1, idx));
+  }
+
+  // Portfolio allocation donut segments (cash + each position).
+  const ALLOC_COLORS = [
+    "#c4b5fd",
+    "#6ee7b7",
+    "#fcd34d",
+    "#93c5fd",
+    "#f9a8d4",
+    "#fca5a5",
+  ];
+  const allocation = $derived.by(() => {
+    const segs = [
+      {
+        label: "XP in kas",
+        micro: stocks.portfolio.cashMicro,
+        color: ALLOC_COLORS[0],
+      },
+      ...positions.map((pos, i) => ({
+        label: pos.ticker,
+        micro: pos.valueMicro,
+        color: ALLOC_COLORS[(i + 1) % ALLOC_COLORS.length],
+      })),
+    ].filter((s) => s.micro > 0);
+    const total = Math.max(1, totalValueMicro);
+    const C = 2 * Math.PI * 44;
+    let acc = 0;
+    return segs.map((s) => {
+      const frac = s.micro / total;
+      const seg = {
+        ...s,
+        pct: Math.round(frac * 100),
+        dash: `${Math.max(0, frac * C - 1.5).toFixed(2)} ${(C - Math.max(0, frac * C - 1.5)).toFixed(2)}`,
+        offset: (-acc * C).toFixed(2),
+      };
+      acc += frac;
+      return seg;
+    });
+  });
+
+  // Tiny per-position sparklines for the positions list.
+  const miniSparks = $derived.by(() => {
+    const out: Record<string, { points: string; up: boolean }> = {};
+    for (const pos of positions) {
+      const series = quoteSeries(pos.ticker).slice(-20);
+      if (series.length < 2) continue;
+      const w = 100;
+      const h = 28;
+      const pad = 4;
+      const values = series.map((point) => point.closeMicro);
+      const min = Math.min(...values);
+      const range = Math.max(...values) - min || 1;
+      const pts = series
+        .map((point, index) => {
+          const x = pad + (index * (w - pad * 2)) / (series.length - 1);
+          const y = pad + (1 - (point.closeMicro - min) / range) * (h - pad * 2);
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(" ");
+      out[pos.ticker] = { points: pts, up: values[values.length - 1] >= values[0] };
+    }
+    return out;
   });
 
   /** "Alles" = the whole selected position's value, or all cash when none is held. */
@@ -536,9 +621,9 @@
     selectedPosition ? selectedPosition.valueMicro : stocks.portfolio.cashMicro,
   );
   const quickAmountChips = $derived([
-    { label: "€ 10", value: "10" },
-    { label: "€ 50", value: "50" },
-    { label: "€ 100", value: "100" },
+    { label: "10 XP", value: "10" },
+    { label: "50 XP", value: "50" },
+    { label: "100 XP", value: "100" },
     { label: "Alles", value: amountInputValue(allesMicro) },
   ]);
 
@@ -657,12 +742,20 @@
           <!-- Portfolio summary -->
           <div class="space-y-3" in:springIn={{ y: 12 }}>
             <div
-              class="elevation-2 rounded-m3-xl bg-primary-container text-on-primary-container p-4"
+              class="relative elevation-2 overflow-hidden rounded-m3-xl bg-primary-container text-on-primary-container p-4"
             >
-              <div class="flex flex-wrap items-start justify-between gap-3">
+              <div
+                aria-hidden="true"
+                class="beurs-drift pointer-events-none absolute -right-12 -top-20 h-48 w-48 rounded-full bg-white/15 blur-3xl"
+              ></div>
+              <div
+                aria-hidden="true"
+                class="beurs-drift2 pointer-events-none absolute -bottom-24 -left-10 h-44 w-44 rounded-full bg-emerald-300/10 blur-3xl"
+              ></div>
+              <div class="relative flex flex-wrap items-start justify-between gap-3">
                 <div class="min-w-0">
                   <p class="text-label-medium opacity-80">
-                    Totale waarde · incl. kas
+                    Totale waarde in XP
                   </p>
                   <p
                     class="text-headline-medium-em tabular-nums {totalFlash ===
@@ -672,7 +765,7 @@
                         ? 'beurs-total-down'
                         : ''}"
                   >
-                    {formatEuro(displayedTotalMicro)}
+                    {formatXp(displayedTotalMicro)}
                   </p>
                 </div>
                 <span
@@ -687,13 +780,46 @@
                     />
                   {/if}
                   {pnlArrow(totalPnlMicro)}
-                  {totalPnlMicro >= 0 ? "+" : ""}{formatEuro(totalPnlMicro)} ({signedPercent(
+                  {totalPnlMicro >= 0 ? "+" : ""}{formatXp(totalPnlMicro)} ({signedPercent(
                     totalPnlBps,
                   )})
                 </span>
+                <div class="relative h-24 w-24 shrink-0" aria-hidden="true">
+                  <svg viewBox="0 0 120 120" class="h-24 w-24 -rotate-90">
+                    <circle
+                      cx="60"
+                      cy="60"
+                      r="44"
+                      fill="none"
+                      stroke="rgba(255,255,255,0.12)"
+                      stroke-width="13"
+                    />
+                    {#each allocation as seg (seg.label)}
+                      <circle
+                        class="beurs-seg"
+                        cx="60"
+                        cy="60"
+                        r="44"
+                        fill="none"
+                        stroke={seg.color}
+                        stroke-width="13"
+                        stroke-dasharray={seg.dash}
+                        stroke-dashoffset={seg.offset}
+                      />
+                    {/each}
+                  </svg>
+                  <div
+                    class="absolute inset-0 flex flex-col items-center justify-center text-center"
+                  >
+                    <span class="text-title-medium tabular-nums"
+                      >{investedPct}%</span
+                    >
+                    <span class="text-label-small opacity-75">belegd</span>
+                  </div>
+                </div>
               </div>
               <div
-                class="mt-3 h-2 overflow-hidden rounded-m3-full bg-black/25"
+                class="relative mt-3 h-2 overflow-hidden rounded-m3-full bg-black/25"
                 role="img"
                 aria-label="Verdeling: {investedPct}% belegd, {cashPct}% in kas"
               >
@@ -702,10 +828,23 @@
                   style="width:{investedPct}%"
                 ></div>
               </div>
+              <div class="relative mt-2.5 flex flex-wrap gap-1.5">
+                {#each allocation as seg (seg.label)}
+                  <span
+                    class="inline-flex items-center gap-1 rounded-m3-full bg-black/20 px-2 py-0.5 text-label-small tabular-nums"
+                  >
+                    <span
+                      class="h-2 w-2 rounded-full"
+                      style="background:{seg.color}"
+                    ></span>
+                    {seg.label} · {seg.pct}%
+                  </span>
+                {/each}
+              </div>
               {#if totalDayPnlMicro !== null}
-                <p class="mt-2 text-body-small tabular-nums opacity-90">
+                <p class="relative mt-2 text-body-small tabular-nums opacity-90">
                   Vandaag: {pnlArrow(totalDayPnlMicro)}
-                  {totalDayPnlMicro >= 0 ? "+" : ""}{formatEuro(
+                  {totalDayPnlMicro >= 0 ? "+" : ""}{formatXp(
                     totalDayPnlMicro,
                   )}
                 </p>
@@ -716,9 +855,9 @@
               <div
                 class="rounded-m3-lg border border-white/5 bg-surface-800/60 p-3"
               >
-                <p class="text-label-medium text-gray-400">Kas</p>
+                <p class="text-label-medium text-gray-400">XP in kas</p>
                 <p class="text-title-medium text-gray-100 tabular-nums">
-                  {formatEuro(stocks.portfolio.cashMicro)}
+                  {formatXp(stocks.portfolio.cashMicro)}
                 </p>
                 <p class="text-body-small text-gray-500 tabular-nums">
                   {cashPct}%
@@ -729,7 +868,7 @@
               >
                 <p class="text-label-medium text-gray-400">Belegd</p>
                 <p class="text-title-medium text-gray-100 tabular-nums">
-                  {formatEuro(investedMicro)}
+                  {formatXp(investedMicro)}
                 </p>
                 <p class="text-body-small text-gray-500">
                   {investedPct}%
@@ -788,7 +927,7 @@
               </h3>
               {#if selectedLatest}
                 <span class={tinyChipClass + " bg-white/5 text-gray-300"}>
-                  {formatEuro(selectedLatest.closeMicro)} · {formatDateKey(
+                  {formatXp(selectedLatest.closeMicro)} · {formatDateKey(
                     selectedLatest.date,
                   )}
                 </span>
@@ -827,37 +966,88 @@
 
             {#if sparkline}
               <div
-                class={sparkline.up ? "text-emerald-300" : "text-red-300"}
+                class="{sparkline.up
+                  ? 'text-emerald-300'
+                  : 'text-red-300'} relative"
                 in:springIn={{ y: 8 }}
               >
-                <svg
-                  viewBox="0 0 100 32"
-                  preserveAspectRatio="none"
-                  class="h-16 w-full"
+                <div
+                  class="relative touch-pan-y"
+                  onpointerdown={onChartPointer}
+                  onpointermove={(e) => {
+                    if (e.buttons > 0 || e.pointerType === "touch")
+                      onChartPointer(e);
+                  }}
+                  onpointerup={() => (scrubIdx = null)}
+                  onpointerleave={() => (scrubIdx = null)}
                   role="img"
                   aria-label="Koersverloop van {stockTicker}, {formatDateKey(
                     sparkline.from,
-                  )} tot {formatDateKey(sparkline.to)}"
+                  )} tot {formatDateKey(sparkline.to)}. Sleep om een dag te bekijken."
                 >
-                  <polygon
-                    points={sparkline.area}
-                    fill="currentColor"
-                    opacity="0.12"
-                  />
-                  <polyline
-                    points={sparkline.points}
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.8"
-                    stroke-linejoin="round"
-                    stroke-linecap="round"
-                    vector-effect="non-scaling-stroke"
-                  />
-                </svg>
-                <p class="text-body-small text-gray-500 tabular-nums">
-                  {formatDateKey(sparkline.from)} – {formatDateKey(
-                    sparkline.to,
-                  )}
+                  <svg
+                    viewBox="0 0 100 36"
+                    preserveAspectRatio="none"
+                    class="h-28 w-full"
+                    aria-hidden="true"
+                  >
+                    <defs>
+                      <linearGradient
+                        id="beurs-area-grad"
+                        x1="0"
+                        y1="0"
+                        x2="0"
+                        y2="1"
+                      >
+                        <stop offset="0%" stop-color="currentColor" stop-opacity="0.35" />
+                        <stop offset="100%" stop-color="currentColor" stop-opacity="0.02" />
+                      </linearGradient>
+                    </defs>
+                    <polygon points={sparkline.area} fill="url(#beurs-area-grad)" />
+                    <polyline
+                      points={sparkline.points}
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linejoin="round"
+                      stroke-linecap="round"
+                      vector-effect="non-scaling-stroke"
+                    />
+                    {#if scrubPoint}
+                      <line
+                        x1={scrubPoint.x}
+                        y1="2"
+                        x2={scrubPoint.x}
+                        y2="34"
+                        stroke="currentColor"
+                        stroke-width="1"
+                        stroke-dasharray="2 2"
+                        vector-effect="non-scaling-stroke"
+                      />
+                      <circle
+                        cx={scrubPoint.x}
+                        cy={scrubPoint.y}
+                        r="2.2"
+                        fill="currentColor"
+                        stroke="#131022"
+                        stroke-width="1"
+                        vector-effect="non-scaling-stroke"
+                      />
+                    {/if}
+                  </svg>
+                  {#if scrubPoint}
+                    <span
+                      class="pointer-events-none absolute right-1 top-1 rounded-m3-full bg-surface-800/95 px-2.5 py-1 text-label-medium tabular-nums text-gray-100 shadow-lg"
+                    >
+                      {formatDateKey(scrubPoint.date)} · {formatXp(
+                        scrubPoint.closeMicro,
+                      )}
+                    </span>
+                  {/if}
+                </div>
+                <p class="mt-1 flex justify-between text-body-small text-gray-500 tabular-nums">
+                  <span>{formatDateKey(sparkline.from)}</span>
+                  <span>{formatDateKey(sparkline.to)}</span>
                 </p>
               </div>
             {:else}
@@ -884,7 +1074,7 @@
               </div>
               <div>
                 <label class={labelClass} for="spellen-bedrag">
-                  Bedrag (€)
+                  Bedrag (XP)
                 </label>
                 <input
                   id="spellen-bedrag"
@@ -913,7 +1103,7 @@
             </div>
             <p class="text-body-small text-gray-500">
               Alles = je hele positie in {stockTicker}, of je kas als je niets
-              hebt. Kopen vanaf € 50; verkopen pas bij een koers van een latere
+              hebt. Kopen vanaf 50 XP; verkopen pas bij een koers van een latere
               dag. Handelen gebeurt tegen de laatst opgehaalde koers hierboven —
               je kunt geen eigen koers invoeren.
             </p>
@@ -1033,7 +1223,7 @@
                           <p
                             class="mt-1 text-body-small text-gray-400 tabular-nums"
                           >
-                            {formatShares(pos.qtyMicro)} aandelen · kosten {formatEuro(
+                            {formatShares(pos.qtyMicro)} aandelen · kosten {formatXp(
                               pos.costBasisMicro,
                             )}
                           </p>
@@ -1041,7 +1231,7 @@
                             <p
                               class="text-body-small text-gray-500 tabular-nums"
                             >
-                              Laatste koers: {formatEuro(latest.closeMicro)} ({formatDateKey(
+                              Laatste koers: {formatXp(latest.closeMicro)} ({formatDateKey(
                                 latest.date,
                               )})
                             </p>
@@ -1053,7 +1243,7 @@
                         </div>
                         <div class="text-right shrink-0 tabular-nums">
                           <p class="text-body-large text-gray-100">
-                            {formatEuro(pos.valueMicro)}
+                            {formatXp(pos.valueMicro)}
                           </p>
                           <p
                             class="text-body-small {pos.pnlMicro >= 0
@@ -1061,11 +1251,33 @@
                               : 'text-red-300'}"
                           >
                             {pnlArrow(pos.pnlMicro)}
-                            {pos.pnlMicro >= 0 ? "+" : ""}{formatEuro(
+                            {pos.pnlMicro >= 0 ? "+" : ""}{formatXp(
                               pos.pnlMicro,
                             )}
                             ({signedPercent(pos.pnlBps)})
                           </p>
+                          {#if miniSparks[pos.ticker]}
+                            <svg
+                              viewBox="0 0 100 28"
+                              preserveAspectRatio="none"
+                              class="mt-1.5 h-6 w-20 self-end {miniSparks[
+                                pos.ticker
+                              ].up
+                                ? 'text-emerald-400/80'
+                                : 'text-red-400/80'}"
+                              aria-hidden="true"
+                            >
+                              <polyline
+                                points={miniSparks[pos.ticker].points}
+                                fill="none"
+                                stroke="currentColor"
+                                stroke-width="2"
+                                stroke-linejoin="round"
+                                stroke-linecap="round"
+                                vector-effect="non-scaling-stroke"
+                              />
+                            </svg>
+                          {/if}
                         </div>
                       </div>
                     </button>
@@ -1111,11 +1323,37 @@
       transform: scale(1);
     }
   }
+  /* Donut segment transitions + hero glow drift (eye-candy, still under
+     reduced motion below). */
+  .beurs-seg {
+    transition:
+      stroke-dasharray 0.6s ease,
+      stroke-dashoffset 0.6s ease;
+  }
+  .beurs-drift {
+    animation: beurs-drift 9s ease-in-out infinite alternate;
+  }
+  .beurs-drift2 {
+    animation: beurs-drift 12s ease-in-out infinite alternate-reverse;
+  }
+  @keyframes beurs-drift {
+    from {
+      transform: translate(0, 0) scale(1);
+    }
+    to {
+      transform: translate(-20px, 12px) scale(1.1);
+    }
+  }
   @media (prefers-reduced-motion: reduce) {
     .beurs-spin,
     .beurs-total-up,
-    .beurs-total-down {
+    .beurs-total-down,
+    .beurs-drift,
+    .beurs-drift2 {
       animation: none;
+    }
+    .beurs-seg {
+      transition: none;
     }
   }
 </style>
