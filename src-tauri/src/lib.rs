@@ -6,8 +6,11 @@ mod auth;
 mod client;
 mod commands;
 mod desktop_notify;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 mod models;
 mod secure_store;
+mod share_file;
 mod tls;
 
 #[cfg(target_os = "android")]
@@ -135,7 +138,19 @@ pub fn run() {
                 app.deep_link().on_open_url(move |event| {
                     for url in event.urls() {
                         let raw = url.as_str();
-                        if url.scheme() == "m6loapp" {
+                        // Phase 4 plan/todo links (friday://plan/add?...,
+                        // friday://todo/add?...): pass the raw URL through;
+                        // the frontend parses/sanitizes it (plan-automation.ts
+                        // `parsePlanDeepLink`) and stores a pending item.
+                        let is_plan_link = url.scheme() == "friday"
+                            && matches!(
+                                url.host_str(),
+                                Some("plan") | Some("todo")
+                            )
+                            && matches!(url.path(), "/add" | "/add/");
+                        if is_plan_link {
+                            app_handle.emit("external-plan-add", raw).ok();
+                        } else if url.scheme() == "m6loapp" {
                             app_handle.emit("auth-callback", raw).ok();
                         } else if raw.contains("friend=") {
                             // Friend link (https://fridayapp.nl/#friend=…): queue it for
@@ -272,11 +287,15 @@ pub fn run() {
             commands::ai_schedule::get_merged_schedule,
             commands::ai_schedule::update_ai_schedule,
             commands::ai_schedule::set_homework_duration,
+            // Beurs (Spellen): live EOD quotes via Stooq
+            commands::quotes::get_stock_quotes,
             // Export
             commands::export::export_all_data,
             // Diagnostics
             commands::diagnostics::export_debug_log,
             commands::diagnostics::clear_debug_logs,
+            // Widget snapshot (Android widget reads filesDir/snapshot.json)
+            commands::widget_snapshot::write_widget_snapshot,
         ])
         .plugin(tauri_plugin_dialog::init())
         .run(tauri::generate_context!())

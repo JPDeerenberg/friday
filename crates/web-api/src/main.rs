@@ -15,6 +15,7 @@ mod ai;
 mod auth;
 mod net_guard;
 mod proxy;
+mod quotes;
 mod ratelimit;
 
 use std::net::{IpAddr, SocketAddr};
@@ -22,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, RawQuery, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -69,6 +70,12 @@ struct AppState {
     /// Guarded client for AI SSE streaming: same guard, idle read timeout
     /// instead of a total timeout (long answers must not be cut off).
     ai_stream_http: reqwest::Client,
+    /// Plain fixed-host client for Stooq EOD quotes (10s timeout): the host
+    /// and symbols are compile-time constants in `quotes.rs`, so there is no
+    /// user-controlled URL for the SSRF guard to police.
+    quotes_http: reqwest::Client,
+    /// One-hour in-memory EOD quote cache (bounded by the 30-ticker whitelist).
+    quotes_cache: Arc<quotes::QuoteCache>,
     /// Request/failure budgets (login + all `/api/*` routes).
     limits: Arc<Mutex<ratelimit::Limiters>>,
 }
@@ -204,7 +211,8 @@ async fn index() -> impl IntoResponse {
             "login": "POST /api/auth/login",
             "refresh": "POST /api/auth/refresh",
             "proxy": "ANY /api/magister/*",
-            "ai": "POST /api/ai/chat, /api/ai/validate, /api/ai/models"
+            "ai": "POST /api/ai/chat, /api/ai/validate, /api/ai/models",
+            "quotes": "GET /api/quotes?symbols=ASML,AAPL"
         }
     }))
 }
@@ -397,6 +405,40 @@ async fn ai_models(State(state): State<AppState>, Json(body): Json<ai::ValidateR
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct QuotesQuery {
+    symbols: Option<String>,
+}
+
+/// Latest EOD closes for the Beurs game from Stooq's daily CSV feed.
+/// Symbols are validated against the whitelist in `quotes.rs` (anything
+/// else is a 400); per-symbol upstream failures return in `errors` with
+/// HTTP 200 so one bad symbol never blocks the rest. Runs inside the
+/// `/api/*` rate-limit group; upstream fetches are cached for an hour.
+async fn stock_quotes(
+    State(state): State<AppState>,
+    Query(query): Query<QuotesQuery>,
+) -> Response {
+    let tickers = match quotes::parse_symbols_param(query.symbols.as_deref()) {
+        Ok(tickers) => tickers,
+        Err(message) => {
+            let cref = new_ref();
+            return error_json(StatusCode::BAD_REQUEST, &message, &cref);
+        }
+    };
+    let response = quotes::fetch_quotes(&state.quotes_http, &state.quotes_cache, &tickers).await;
+    if !response.errors.is_empty() {
+        let cref = new_ref();
+        // Counts only: no upstream body, no client data beyond public tickers.
+        eprintln!(
+            "[{cref}] quotes: {} ok, {} mislukt",
+            response.quotes.len(),
+            response.errors.len()
+        );
+    }
+    (StatusCode::OK, Json(serde_json::to_value(&response).unwrap())).into_response()
+}
+
 /// Resolve a Magister indirection link to its real target URL (see the
 /// `__resolve` branch of `magister_proxy`). Mirrors desktop
 /// `get_redirect_location`: 302 Location header first, JSON `location`
@@ -547,6 +589,12 @@ fn build_state() -> AppState {
             .expect("proxy client build"),
         ai_http: net_guard::ai_client(),
         ai_stream_http: net_guard::ai_stream_client(),
+        quotes_http: magister_core::tls::client_builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent("Friday-Beurs/1.0")
+            .build()
+            .expect("quotes client build"),
+        quotes_cache: Arc::new(quotes::QuoteCache::new()),
         limits: Arc::new(Mutex::new(ratelimit::Limiters::new())),
     }
 }
@@ -610,6 +658,7 @@ fn build_router(state: AppState, cors: CorsLayer) -> Router {
         .merge(ai_meta)
         .merge(ai_chat_route)
         .merge(magister_routes)
+        .merge(Router::new().route("/api/quotes", get(stock_quotes)))
         .layer(ConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
         .layer(middleware::from_fn_with_state(state.clone(), api_rate_limit));
 

@@ -83,6 +83,15 @@ export default defineConfig(async () => ({
     sveltekit({
       preprocess: vitePreprocess(),
       adapter: adapter({ fallback: "index.html" }),
+      // SvelteKit auto-registers src/service-worker.js when
+      // `serviceWorker.register` is true (the default). Native Tauri builds
+      // run on a custom-protocol origin (tauri.localhost) where SW
+      // registration is unverified noise, so disable registration only for
+      // Tauri CLI builds (TAURI_ENV_PLATFORM is unset for plain web builds).
+      // Web builds keep `register: true` exactly as before.
+      serviceWorker: {
+        register: process.env.TAURI_ENV_PLATFORM ? false : true,
+      },
       // Subpath hosting is optional: set BASE_PATH when the static build is
       // served from a subdirectory (e.g. self-hosted Caddy under a path).
       // Default empty (root-based): Tauri, dev, and the GitHub Pages custom

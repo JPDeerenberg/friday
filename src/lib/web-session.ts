@@ -21,6 +21,7 @@ import {
   type SessionTokens,
 } from "./backend.ts";
 import { demoSessionTokens, isDemoMode } from "./demo-mode.ts";
+import { parseHttpDateMs } from "./trusted-time.ts";
 import type { TierA } from "./web-tier-b.ts";
 
 const DB_NAME = "friday-session";
@@ -103,6 +104,84 @@ export async function clearWebSession(): Promise<void> {
   try {
     const db = await getDb();
     await db.delete(STORE_NAME, SESSION_KEY);
+  } catch {
+    // Clearing must never fail logout.
+  }
+}
+
+// ------------------------------------------------------- trusted server time
+//
+// The `Date` header of web-api responses is the only server clock this app
+// can see (there is no authoritative Friday server; see trusted-time.ts).
+// `backend.ts` `apiFetch` — the one fetch wrapper every web call goes
+// through — reports each response's header via `noteServerDateHeader`.
+// Both marks only ever increase and live in localStorage (demo mode swaps
+// in its memory storage, so demo values never touch the real keys).
+// quests-store reads them back for trustedNow() and clears both on logout.
+
+export const TRUSTED_HIGHWATER_KEY = "friday_trusted_highwater_v1";
+export const TRUSTED_SERVER_DATE_KEY = "friday_trusted_serverdate_v1";
+
+function readTrustedMs(key: string): number | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeTrustedMs(key: string, ms: number): void {
+  try {
+    if (typeof localStorage !== "undefined")
+      localStorage.setItem(key, String(Math.floor(ms)));
+  } catch {
+    // storage blocked/full: trusted time simply stays unanchored this load
+  }
+}
+
+/** Persisted trusted-time high-water mark (ms), or null when never seen. */
+export function getTrustedHighWaterMs(): number | null {
+  return readTrustedMs(TRUSTED_HIGHWATER_KEY);
+}
+
+/** Latest server `Date` header seen (ms), or null when no response yet. */
+export function getLastServerDateMs(): number | null {
+  return readTrustedMs(TRUSTED_SERVER_DATE_KEY);
+}
+
+/** Raise the high-water mark (never lowers it). */
+export function persistTrustedHighWaterMs(ms: number): void {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return;
+  if (Math.floor(ms) > (readTrustedMs(TRUSTED_HIGHWATER_KEY) ?? 0))
+    writeTrustedMs(TRUSTED_HIGHWATER_KEY, ms);
+}
+
+/** Record a server timestamp: raises both the last-seen date and the mark. */
+export function noteServerDateMs(ms: number | null | undefined): void {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return;
+  const floored = Math.floor(ms);
+  if (floored > (readTrustedMs(TRUSTED_SERVER_DATE_KEY) ?? 0))
+    writeTrustedMs(TRUSTED_SERVER_DATE_KEY, floored);
+  persistTrustedHighWaterMs(floored);
+}
+
+/** Record a response `Date` header value (see backend.ts apiFetch). */
+export function noteServerDateHeader(
+  value: string | null | undefined,
+): void {
+  noteServerDateMs(parseHttpDateMs(value));
+}
+
+/** Forget both trusted-time marks — call on logout (via clearXpLedger). */
+export function clearTrustedTime(): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.removeItem(TRUSTED_HIGHWATER_KEY);
+    localStorage.removeItem(TRUSTED_SERVER_DATE_KEY);
   } catch {
     // Clearing must never fail logout.
   }

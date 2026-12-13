@@ -384,3 +384,122 @@ jobs:
           # release would wipe the app. fdroid/ itself is still fully synced
           # from publish_dir; only unrelated files (the app) are preserved.
           keep_files: true
+
+  # Phase 9: macOS universal build. Runs scripts/build-mac.sh (ad-hoc
+  # signed app+dmg; the script reads the version from package.json and
+  # temporarily syncs it into tauri.conf.json, then restores the file).
+  # Not notarized — see docs/INSTALL.md. The Windows/Linux matrix entries
+  # above are unchanged.
+  build-macos:
+    needs: create-release
+    permissions:
+      contents: write
+    runs-on: macos-15
+    name: Build (macOS)
+    env:
+      RUSTC_WRAPPER: ""
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: "pnpm"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: 'aarch64-apple-darwin,x86_64-apple-darwin'
+
+      - name: Rust Cache
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Build macOS app and DMG (universal, ad-hoc signed)
+        run: bash scripts/build-mac.sh
+
+      - name: Upload macOS DMG to Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: v${{ needs.create-release.outputs.app_version }}
+          files: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+
+  # Phase 9: unsigned iOS IPA (Route A in docs/INSTALL.md), uploaded as a
+  # workflow artifact only — Sideloadly re-signs it on a Mac with a free
+  # Apple ID, so it is deliberately not a release asset. The job fails
+  # loudly on any real failure; there is no prerequisite skip gate and
+  # no continue-on-error masking a build failure. If
+  # src-tauri/gen/apple is absent from the checkout (it is not required
+  # to be committed), it is generated in-runner with
+  # `pnpm tauri ios init --ci` after installing xcodegen, cocoapods and
+  # libimobiledevice via Homebrew (all three must be on PATH for
+  # tauri ios init/build). scripts/build-ios-ipa.sh then builds with
+  # `pnpm tauri ios build --target aarch64 --debug --no-sign` and
+  # publishes build/Friday-<version>.ipa; if-no-files-found fails the
+  # upload if no IPA was produced.
+  build-ios:
+    needs: create-release
+    runs-on: macos-15
+    name: Build (iOS unsigned IPA)
+    env:
+      RUSTC_WRAPPER: ""
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: "pnpm"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: 'aarch64-apple-ios,aarch64-apple-ios-sim'
+
+      - name: Rust Cache
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install iOS build tools (Homebrew)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install xcodegen cocoapods libimobiledevice
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Generate iOS project if missing
+        run: if [ ! -d src-tauri/gen/apple ]; then pnpm tauri ios init --ci; fi
+
+      - name: Build unsigned IPA (Route A)
+        run: bash scripts/build-ios-ipa.sh
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: friday-ios-unsigned-ipa
+          path: build/Friday-*.ipa
+          if-no-files-found: error

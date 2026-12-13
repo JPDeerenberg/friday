@@ -10,11 +10,18 @@ export type AiScheduleItemType =
   | "free_time"
   | "sleep";
 
-export type AiScheduleStatus = "planned" | "in_progress" | "completed" | "dismissed";
+export type AiScheduleStatus =
+  "planned" | "in_progress" | "completed" | "dismissed";
 
-export type AiScheduleSource = "ai_chat" | "user";
+// "auto" = rule-based blocks from plan-automation.ts (Phase 4). Supported
+// end-to-end: the Rust mirror (models/ai_schedule.rs `AiScheduleSource::Auto`)
+// round-trips "auto" over serde, and the locking semantics treat Auto like
+// AiChat (rearrangeable on regenerate, dead-homework reconciled, manual edit
+// promotes Auto -> User) — see commands/ai_schedule.rs and ai-schedule.ts.
+export type AiScheduleSource = "ai_chat" | "user" | "auto";
 
-export type DurationSource = "user_entered" | "ai_estimated" | "subject_average";
+export type DurationSource =
+  "user_entered" | "ai_estimated" | "subject_average";
 
 export interface AiScheduleItem {
   id: string;

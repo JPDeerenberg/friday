@@ -9,7 +9,15 @@
  * Keep it free of `#lib` runtime imports (cards.ts only has type imports) so
  * plain Node can load it in the test runner.
  */
-import { RARITY_META, type CardData, type Rarity } from "./cards.ts";
+import {
+  RARITY_META,
+  type CardData,
+  type OpenMode,
+  type Rarity,
+} from "./cards.ts";
+
+export { OPEN_MODES, modeForCard } from "./cards.ts";
+export type { OpenModeSetting } from "./cards.ts";
 
 export type RevealIntensity = "uit" | "normaal" | "vol";
 
@@ -191,4 +199,194 @@ export function signatureFx(profile: RevealProfile): SignatureFx {
     goldrain: big && profile.signature === "gold",
     glitch: on && profile.signature === "glitch",
   };
+}
+
+// ---------------------------------------------------------------- gestures
+//
+// Phase-2 open gestures (shake/dial/slots/crack/flick) next to the originals.
+// This is pure timing data: a component drives progress 0..1 its own way, and
+// these profiles only say when the anticipation, ticks, impact and settle
+// beats fall, how long a nominal full-effort run takes, and which haptic
+// pattern belongs to each beat. `durationMs` is the nominal time at full
+// effort (hold-to-charge length, slot spin length, fallback animation
+// length); a user-driven gesture may take longer or shorter — `onDone` fires
+// on progress, not on this clock.
+//
+// INVARIANT: nothing here reads rarity, and `modeForCard` (cards.ts) reads
+// nothing but the card id + setting. Swapping modes can never change rarity
+// or XP; tier in the components is colour/scale only.
+
+export type GestureCueKind =
+  "anticipation" | "tick" | "impact" | "settle" | "shown" | "fade";
+
+export interface GestureCue {
+  /** Milliseconds from gesture start. */
+  at: number;
+  kind: GestureCueKind;
+  /** Phase length for `anticipation`/`settle`/`fade`. */
+  ms?: number;
+}
+
+export interface HapticBeat {
+  at: number;
+  /** `navigator.vibrate` pattern (see `buzz` in card-feedback.ts). */
+  pattern: number | number[];
+}
+
+export interface GestureProfile {
+  mode: OpenMode;
+  /** Nominal full-effort duration: progress reaches 1 at this point. */
+  durationMs: number;
+  /** Length of the wind-up before the committing motion. */
+  anticipationMs: number;
+  /** When `onDone` fires (== `durationMs`; kept explicit for integrators). */
+  impactAtMs: number;
+  /** Pause between impact and `shown` (0 in reduced motion). */
+  settleMs: number;
+  /** When the card is fully shown: impact + settle (reduced: the fade end). */
+  shownAtMs: number;
+  cues: GestureCue[];
+  haptics: HapticBeat[];
+  reducedMotion: boolean;
+}
+
+interface GestureSpec {
+  durationMs: number;
+  anticipationMs: number;
+  settleMs: number;
+  /** Tick beats strictly inside (0, durationMs). */
+  ticks: number[];
+  tickPattern: number | number[];
+  impactPattern: number | number[];
+}
+
+const GESTURE_SPECS: Record<OpenMode, GestureSpec> = {
+  tear: {
+    durationMs: 450,
+    anticipationMs: 120,
+    settleMs: 220,
+    ticks: [150, 300],
+    tickPattern: 6,
+    impactPattern: [25, 20, 50],
+  },
+  scratch: {
+    durationMs: 1300,
+    anticipationMs: 200,
+    settleMs: 200,
+    ticks: [200, 450, 700, 950, 1150],
+    tickPattern: 4,
+    impactPattern: [18],
+  },
+  hold: {
+    durationMs: 1450,
+    anticipationMs: 300,
+    settleMs: 250,
+    ticks: [400, 800, 1150],
+    tickPattern: 8,
+    impactPattern: [30],
+  },
+  tap: {
+    durationMs: 120,
+    anticipationMs: 0,
+    settleMs: 180,
+    ticks: [],
+    tickPattern: 6,
+    impactPattern: [10],
+  },
+  shake: {
+    durationMs: 900,
+    anticipationMs: 300,
+    settleMs: 300,
+    ticks: [250, 500, 750],
+    tickPattern: 8,
+    impactPattern: [35, 30, 60],
+  },
+  dial: {
+    durationMs: 1100,
+    anticipationMs: 150,
+    settleMs: 250,
+    ticks: [220, 440, 660, 880],
+    tickPattern: 6,
+    impactPattern: [30, 30, 70],
+  },
+  slots: {
+    durationMs: 1800,
+    anticipationMs: 200,
+    settleMs: 350,
+    ticks: [600, 1100, 1600],
+    tickPattern: 10,
+    impactPattern: [40, 40, 90],
+  },
+  crack: {
+    durationMs: 800,
+    anticipationMs: 350,
+    settleMs: 300,
+    ticks: [300, 550],
+    tickPattern: [12, 20],
+    impactPattern: [45, 30, 80],
+  },
+  flick: {
+    durationMs: 600,
+    anticipationMs: 180,
+    settleMs: 220,
+    ticks: [350],
+    tickPattern: 8,
+    impactPattern: [25, 20, 50],
+  },
+};
+
+/** Reduced-motion gesture: a plain fade into `shown`, nothing before it. */
+const REDUCED_GESTURE_MS = 120;
+
+export function gestureProfile(
+  mode: OpenMode,
+  reducedMotion = false,
+): GestureProfile {
+  if (reducedMotion) {
+    return {
+      mode,
+      durationMs: REDUCED_GESTURE_MS,
+      anticipationMs: 0,
+      impactAtMs: REDUCED_GESTURE_MS,
+      settleMs: 0,
+      shownAtMs: REDUCED_GESTURE_MS,
+      cues: [
+        { at: 0, kind: "fade", ms: REDUCED_GESTURE_MS },
+        { at: REDUCED_GESTURE_MS, kind: "shown" },
+      ],
+      haptics: [],
+      reducedMotion: true,
+    };
+  }
+
+  const spec = GESTURE_SPECS[mode];
+  const cues: GestureCue[] = [
+    { at: 0, kind: "anticipation", ms: spec.anticipationMs },
+    ...spec.ticks.map((at): GestureCue => ({ at, kind: "tick" })),
+    { at: spec.durationMs, kind: "impact" },
+    { at: spec.durationMs, kind: "settle", ms: spec.settleMs },
+    { at: spec.durationMs + spec.settleMs, kind: "shown" },
+  ];
+  return {
+    mode,
+    durationMs: spec.durationMs,
+    anticipationMs: spec.anticipationMs,
+    impactAtMs: spec.durationMs,
+    settleMs: spec.settleMs,
+    shownAtMs: spec.durationMs + spec.settleMs,
+    cues: cues.sort((a, b) => a.at - b.at),
+    haptics: [
+      ...spec.ticks.map((at): HapticBeat => ({
+        at,
+        pattern: spec.tickPattern,
+      })),
+      { at: spec.durationMs, pattern: spec.impactPattern },
+    ],
+    reducedMotion: false,
+  };
+}
+
+/** The profile's cues as a sorted copy (safe for integrators to consume). */
+export function gestureCues(profile: GestureProfile): GestureCue[] {
+  return [...profile.cues].sort((a, b) => a.at - b.at);
 }

@@ -246,6 +246,17 @@ export async function logout(): Promise<void> {
   // De bewaarde kopie hoort bij dit account: nooit meenemen naar de volgende.
   await clearOffline();
   await clearGradeMemory();
+  // Todos are per-account too: never leak them into the next login.
+  try {
+    const { clearAllTodos } = await import("./todos-store.ts");
+    await clearAllTodos();
+  } catch {}
+  // XP ledger + trusted-time marks are per-account too: never leak them into
+  // the next login (the per-device id itself stays — it names this device).
+  try {
+    const { clearXpLedger } = await import("./quests-store.ts");
+    clearXpLedger();
+  } catch {}
   if (isWebBuild()) {
     const tokens = await loadWebSession();
     if (tokens) {

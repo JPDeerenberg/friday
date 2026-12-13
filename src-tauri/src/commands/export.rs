@@ -390,6 +390,19 @@ pub async fn export_all_data(
             export_location = Some(outcome.location);
         }
 
+        // iOS has no Downloads folder the user can reach: hand the archive
+        // to the native share sheet instead of leaving it in the sandbox.
+        #[cfg(target_os = "ios")]
+        {
+            use tauri::Manager;
+            let window = app.get_webview_window("main").ok_or_else(|| {
+                "Kan zip-bestand niet delen: geen hoofdvenster gevonden.".to_string()
+            })?;
+            crate::share_file::share_file(&window, &zip_path)
+                .map_err(|e| format!("Kan zip-bestand niet delen: {}", e))?;
+            export_location = Some("shared".to_string());
+        }
+
         // The user only sees the single shared archive, not the individual JSONs.
         exported_files = vec![zip_name];
     }

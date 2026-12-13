@@ -174,9 +174,14 @@ pub(crate) fn is_dead_homework_item(
     live_assignment_ids: Option<&std::collections::HashSet<i64>>,
     live_homework_event_ids: Option<&std::collections::HashSet<i64>>,
 ) -> bool {
+    // Auto counts as automatically planned too (Phase 4 rule-based blocks),
+    // exactly like AiChat; only User items are exempt from the reconcile.
     if item.item_type != AiScheduleItemType::AssignmentWork
         || item.status != AiScheduleStatus::Planned
-        || item.source != AiScheduleSource::AiChat
+        || !matches!(
+            item.source,
+            AiScheduleSource::AiChat | AiScheduleSource::Auto
+        )
     {
         return false;
     }
@@ -354,10 +359,14 @@ pub async fn update_ai_schedule_item(
     if updated.status != AiScheduleStatus::Completed {
         updated.completed_at = None;
     }
-    // Any manual edit via this command promotes AiChat -> User so the next
-    // "Update AI Schedule" treats it as a fixed constraint instead of
-    // silently rearranging it.
-    if updated.source == crate::models::ai_schedule::AiScheduleSource::AiChat {
+    // Any manual edit via this command promotes AiChat/Auto -> User so the
+    // next "Update AI Schedule" treats it as a fixed constraint instead of
+    // silently rearranging it. (Auto behaves exactly like AiChat here.)
+    if matches!(
+        updated.source,
+        crate::models::ai_schedule::AiScheduleSource::AiChat
+            | crate::models::ai_schedule::AiScheduleSource::Auto
+    ) {
         updated.source = crate::models::ai_schedule::AiScheduleSource::User;
     }
     items[idx] = updated.clone();
@@ -781,7 +790,7 @@ pub async fn perform_update_inner(
     );
 
     // Now mutate state: prune old Completed/Dismissed past items outside window? Spec: on each Update, items with status Completed/Dismissed and end in past can be pruned.
-    // We'll do pruning, then remove old rearrangeable items in window (Planned AiChat not locked, plus Sleep/FreeTime), then insert new_items.
+    // We'll do pruning, then remove old rearrangeable items in window (Planned AiChat/Auto not locked, plus Sleep/FreeTime), then insert new_items.
     {
         let mut items = schedule_state.items.write().await;
         // Bewaar created_at per id vóór het opruimen, zodat een item dat
@@ -820,7 +829,7 @@ pub async fn perform_update_inner(
             }
         });
 
-        // Remove existing rearrangeable items in window (Planned AiChat etc, plus all Sleep/FreeTime in window)
+        // Remove existing rearrangeable items in window (Planned AiChat/Auto etc, plus all Sleep/FreeTime in window)
         items.retain(|item| {
             let s_date = crate::ai::schedule::iso_to_naive(&item.start).map(|d| d.date());
             let e_date = crate::ai::schedule::iso_to_naive(&item.end).map(|d| d.date());
@@ -841,9 +850,15 @@ pub async fn perform_update_inner(
             {
                 return false;
             }
-            // If Planned and source AiChat, remove (rearrangeable)
+            // If Planned and source AiChat/Auto, remove (rearrangeable).
+            // Auto blocks are regenerated like AiChat ones; only locked
+            // (handled above) or User items survive a regenerate.
             if item.status == AiScheduleStatus::Planned
-                && item.source == crate::models::ai_schedule::AiScheduleSource::AiChat
+                && matches!(
+                    item.source,
+                    crate::models::ai_schedule::AiScheduleSource::AiChat
+                        | crate::models::ai_schedule::AiScheduleSource::Auto
+                )
             {
                 return false;
             }

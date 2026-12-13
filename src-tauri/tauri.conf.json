@@ -57,6 +57,9 @@
           "host": "fridayapp.nl",
           "scheme": ["https"],
           "path": ["/"]
+        },
+        {
+          "scheme": ["friday"]
         }
       ]
     }

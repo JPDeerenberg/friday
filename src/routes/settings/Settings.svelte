@@ -50,6 +50,10 @@
     isAndroidTauri,
   } from "#lib/notify-adapters.ts";
   import {
+    isIOSApp as isIOSAppRuntime,
+    isIOSDevice as isIOSDeviceRuntime,
+  } from "#lib/backend.ts";
+  import {
     getAiConfig,
     setAiConfig,
     validateAiKey,
@@ -148,6 +152,7 @@
     { id: "calendar", label: "Lokale agendabewerkingen" },
     { id: "grades", label: "Cijfercombinaties" },
     { id: "chats", label: "AI-gesprekken" },
+    { id: "todos", label: "Te doen (staat standaard uit)" },
   ];
 
   function patchSync(patch: Partial<SyncSettings>): void {
@@ -223,7 +228,12 @@
   const demo = isDemoMode();
   const isWeb = isWebBuild();
   const isAndroidApp = !demo && isAndroidTauri();
-  const isDesktopApp = !isWeb && !isAndroidApp;
+  const isIOSApp = !demo && isIOSAppRuntime();
+  // Device-wide (also true in Safari on iPhone/iPad): drives UI that the
+  // iOS app and mobile Safari both cannot honour (permission button,
+  // download-folder picker, "gedeeld" export copy).
+  const isIOSDevice = !demo && isIOSDeviceRuntime();
+  const isDesktopApp = !isWeb && !isAndroidApp && !isIOSApp;
   const navItems = $derived.by(() => {
     const items = sections
       .filter((s) => !s.hideOnWeb || !isWeb)
@@ -528,7 +538,7 @@
         console.error("Failed to load disable all notifications config", e);
       });
 
-    if (!isAndroidApp) {
+    if (!isAndroidApp && !isIOSApp) {
       void getDefaultNotifyAdapter()
         .permission()
         .then((permission) => {
@@ -554,7 +564,7 @@
             dndAccessGranted = granted;
           })
           .catch(() => {});
-        if (!isAndroidApp) {
+        if (!isAndroidApp && !isIOSApp) {
           void getDefaultNotifyAdapter()
             .permission()
             .then((permission) => {
@@ -749,7 +759,9 @@
           text:
             result.reason === "permission"
               ? "Meldingen zijn geblokkeerd. Zet ze aan met de knop hierboven."
-              : `Melding niet verstuurd (${result.reason ?? "onbekend"}).`,
+              : result.reason === "unsupported" && isIOSDevice
+                ? "Meldingen worden op iPhone en iPad nog niet ondersteund."
+                : `Melding niet verstuurd (${result.reason ?? "onbekend"}).`,
         };
       } else {
         notifyTestResult = { ok: true, text: "Testmelding verstuurd." };
@@ -768,6 +780,12 @@
   }
 
   function notifyPermissionDescription(): string {
+    // First, before the web/desktop remediation texts below: on iOS neither
+    // the browser instructions nor the Windows/Linux system-settings paths
+    // apply (and the permission row itself is hidden there).
+    if (isIOSDevice) {
+      return "Meldingen worden op iPhone en iPad nog niet ondersteund. De meldingenpagina blijft wel werken.";
+    }
     if (notifyPermission === "granted") {
       return isWeb
         ? "Meldingen werken zolang Friday in deze browser open is. Sluit je het tabblad, dan stopt het controleren."
@@ -994,10 +1012,30 @@
         const warning = result.error ? `\nLet op: ${result.error}` : "";
         if (isMobile) {
           const zipFile = result.files[0] ?? "friday-export.zip";
-          const where = result.location ? ` in ${result.location}` : " gedeeld";
           exportOk = true;
-          exportResult = `1 zip-bestand${where}: ${zipFile}${warning}`;
-          addLog("info", `Export voltooid: ${zipFile}${where}`);
+          if (result.location === "shared") {
+            // iOS: the Rust side presented the native share sheet.
+            exportResult = `1 zip-bestand gedeeld: ${zipFile}${warning}`;
+            addLog("info", `Export voltooid: ${zipFile} gedeeld`);
+          } else if (result.location) {
+            // Android: the Rust side shared/saved the zip and reports where.
+            exportResult = `1 zip-bestand in ${result.location}: ${zipFile}${warning}`;
+            addLog("info", `Export voltooid: ${zipFile} in ${result.location}`);
+          } else if (demo) {
+            // Demo mode takes the web Blob download path, never the Rust
+            // share sheet — don't claim a share that didn't happen.
+            exportResult = `Export gestart (demo): ${zipFile}${warning}`;
+            addLog("info", `Export gestart (demo): ${zipFile}`);
+          } else if (isIOSDevice) {
+            // iOS: the zip exists on-device but nothing was shared/saved
+            // yet (Rust only sets `location` on Android) — don't claim a
+            // share that never happened.
+            exportResult = `Export gemaakt op dit apparaat (delen volgt in een update): ${zipFile}${warning}`;
+            addLog("info", `Export voltooid: ${zipFile} (nog niet gedeeld)`);
+          } else {
+            exportResult = `1 zip-bestand gedeeld: ${zipFile}${warning}`;
+            addLog("info", `Export voltooid: ${zipFile} gedeeld`);
+          }
         } else {
           const fileList = result.files.join(", ");
           exportOk = true;
@@ -1028,10 +1066,13 @@
       const result = await exportDebugLog($userSettings.downloadDir || "");
       if (result.success) {
         logExportOk = true;
-        logExportResult = isMobile
+        // LogExportResult has no location/share field: the Rust side shares
+        // the zip on Android (JNI) and iOS (UIActivityViewController).
+        logExportResult = isIOSDevice
           ? `Logbestand gedeeld: ${result.file_name}`
-          : `Logbestand geëxporteerd: ${result.file_name}`;
-        logExportOk = true;
+          : isMobile
+            ? `Logbestand gedeeld: ${result.file_name}`
+            : `Logbestand geëxporteerd: ${result.file_name}`;
         addLog("info", `Log-export voltooid: ${result.file_name}`);
       } else if (result.error) {
         logExportOk = false;
@@ -1508,6 +1549,13 @@
           description: "Geef docenten een eigen naam. Geldt overal in de app.",
           type: "teachers-editor",
         },
+        {
+          id: "gamesEnabled",
+          label: "Spelletjes",
+          description:
+            "Toon de Spellen-pagina met Blackjack, Rekensprint, Memory en de speelbeurs. Uit: de spelletjes zijn verborgen; op de Spellen-pagina zelf lees je hoe je ze weer aanzet.",
+          type: "toggle",
+        },
       ],
     },
     {
@@ -1608,6 +1656,32 @@
           id: "cardSound",
           label: "Geluid bij kaarten",
           description: "Korte, zelfgemaakte geluidjes tijdens het openen.",
+          type: "toggle",
+        },
+        {
+          id: "revealStyle",
+          label: "Onthul-stijl",
+          description:
+            "Hoe je cijfers opent. Automatisch wisselt per kaart; je zeldzaamheid en XP blijven altijd hetzelfde.",
+          type: "select",
+          options: [
+            { value: "auto", label: "Automatisch (wisselend)" },
+            { value: "tear", label: "Scheuren" },
+            { value: "scratch", label: "Krassen" },
+            { value: "hold", label: "Vasthouden" },
+            { value: "tap", label: "Tikken" },
+            { value: "shake", label: "Schudden" },
+            { value: "dial", label: "Kluis" },
+            { value: "slots", label: "Gokkast" },
+            { value: "crack", label: "Breken" },
+            { value: "flick", label: "Slingeren" },
+          ],
+        },
+        {
+          id: "revealPredict",
+          label: "Voorspel je cijfer",
+          description:
+            "Raad eerst je cijfer. Zit je er dichtbij, dan krijg je een kleine XP-bonus (max. 6 per dag).",
           type: "toggle",
         },
         {
@@ -1792,6 +1866,7 @@
           type: "action",
           action: () => requestNotifyPermission(),
           hideOnAndroid: true,
+          hideOnIOS: true,
         },
         {
           id: "notifyIntervalMinutes",
@@ -2012,6 +2087,7 @@
             "Kies waar gedownloade bestanden en exports worden opgeslagen. Leeg = systeemstandaard (op Android: Download/Friday).",
           type: "download-dir",
           hideOnWeb: true,
+          hideOnIOS: true,
         },
       ],
     },
@@ -3008,6 +3084,149 @@
 
                     <div class="w-full h-px bg-white/5"></div>
 
+                    <!-- Plan automation (Phase 4) -->
+                    <div class="space-y-3">
+                      <div>
+                        <p class="text-title-small text-gray-100">
+                          Slimme planning
+                        </p>
+                        <p class="text-label-medium text-gray-500 mt-1">
+                          Automatische leerblokken voor toetsen. Handmatig:
+                          er gebeurt niets automatisch. Voorstel: de
+                          planner stelt blokken voor op Friday's Plan en jij
+                          voegt ze zelf toe. Automatisch: Friday zet zelf
+                          leerblokken klaar (herkenbaar aan het Auto-label);
+                          je eigen en AI-blokken blijven onaangeroerd.
+                        </p>
+                      </div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div>
+                          <p class="text-title-small text-gray-100">Niveau</p>
+                          <p class="text-label-medium text-gray-500 mt-1">
+                            Hoe ver Friday zelf gaat met plannen.
+                          </p>
+                        </div>
+                        <select
+                          aria-label="Niveau slimme planning"
+                          value={$userSettings.aiSchedule.planAutomationLevel}
+                          onchange={(e) =>
+                            updateAiSchedule({
+                              planAutomationLevel: e.currentTarget
+                                .value as typeof $userSettings.aiSchedule.planAutomationLevel,
+                            })}
+                          class="w-44 shrink-0 bg-surface-800/80 border border-white/10 rounded-m3-xs px-3 py-2.5 text-body-medium text-white focus:outline-none focus:border-primary-500/50"
+                        >
+                          <option value="handmatig">Handmatig</option>
+                          <option value="voorstel">Voorstel</option>
+                          <option value="automatisch">Automatisch</option>
+                        </select>
+                      </div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div>
+                          <p class="text-title-small text-gray-100">
+                            Niet plannen na
+                          </p>
+                          <p class="text-label-medium text-gray-500 mt-1">
+                            Automatische leerblokken eindigen nooit na dit
+                            tijdstip.
+                          </p>
+                        </div>
+                        <input
+                          type="time"
+                          aria-label="Niet plannen na"
+                          value={$userSettings.aiSchedule.cutoffTime}
+                          onchange={(e) => {
+                            if (/^\d{2}:\d{2}$/.test(e.currentTarget.value))
+                              updateAiSchedule({
+                                cutoffTime: e.currentTarget.value,
+                              });
+                          }}
+                          class="w-32 shrink-0 bg-surface-800/80 border border-white/10 rounded-m3-xs px-3 py-2.5 text-body-medium text-white focus:outline-none focus:border-primary-500/50"
+                        />
+                      </div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div>
+                          <p class="text-title-small text-gray-100">
+                            Blokken per toets
+                          </p>
+                          <p class="text-label-medium text-gray-500 mt-1">
+                            Aantal automatische leerblokken per toets.
+                          </p>
+                        </div>
+                        <input
+                          type="number"
+                          aria-label="Blokken per toets"
+                          min="0"
+                          max="10"
+                          step="1"
+                          value={$userSettings.aiSchedule.blocksPerTest}
+                          onchange={(e) => {
+                            const v = parseInt(e.currentTarget.value, 10);
+                            if (!isNaN(v))
+                              updateAiSchedule({
+                                blocksPerTest: Math.max(0, Math.min(10, v)),
+                              });
+                          }}
+                          class="w-20 shrink-0 bg-surface-800/80 border border-white/10 rounded-m3-xs px-3 py-2.5 text-body-medium text-white text-center focus:outline-none focus:border-primary-500/50"
+                        />
+                      </div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div>
+                          <p class="text-title-small text-gray-100">
+                            Minuten per blok
+                          </p>
+                          <p class="text-label-medium text-gray-500 mt-1">
+                            Duur van één automatisch leerblok.
+                          </p>
+                        </div>
+                        <input
+                          type="number"
+                          aria-label="Minuten per blok"
+                          min="5"
+                          max="240"
+                          step="5"
+                          value={$userSettings.aiSchedule.blockMinutes}
+                          onchange={(e) => {
+                            const v = parseInt(e.currentTarget.value, 10);
+                            if (!isNaN(v))
+                              updateAiSchedule({
+                                blockMinutes: Math.max(5, Math.min(240, v)),
+                              });
+                          }}
+                          class="w-20 shrink-0 bg-surface-800/80 border border-white/10 rounded-m3-xs px-3 py-2.5 text-body-medium text-white text-center focus:outline-none focus:border-primary-500/50"
+                        />
+                      </div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div>
+                          <p class="text-title-small text-gray-100">
+                            Kijk vooruit (dagen)
+                          </p>
+                          <p class="text-label-medium text-gray-500 mt-1">
+                            Automatische blokken staan hoogstens zoveel dagen
+                            vóór de toets.
+                          </p>
+                        </div>
+                        <input
+                          type="number"
+                          aria-label="Kijk vooruit in dagen"
+                          min="1"
+                          max="31"
+                          step="1"
+                          value={$userSettings.aiSchedule.lookaheadDays}
+                          onchange={(e) => {
+                            const v = parseInt(e.currentTarget.value, 10);
+                            if (!isNaN(v))
+                              updateAiSchedule({
+                                lookaheadDays: Math.max(1, Math.min(31, v)),
+                              });
+                          }}
+                          class="w-20 shrink-0 bg-surface-800/80 border border-white/10 rounded-m3-xs px-3 py-2.5 text-body-medium text-white text-center focus:outline-none focus:border-primary-500/50"
+                        />
+                      </div>
+                    </div>
+
+                    <div class="w-full h-px bg-white/5"></div>
+
                     <!-- Blocked times -->
                     <div class="space-y-3">
                       <div>
@@ -3301,7 +3520,7 @@
                       <SyncHealthCard />
                     {/if}
                     {#each section.settings as setting (setting.id)}
-                      {#if (!setting.hideOnWeb || !isWeb) && (!setting.hideOnAndroid || !isAndroidApp) && (!setting.androidOnly || isAndroidApp) && (!setting.desktopOnly || isDesktopApp) && (setting.type !== "action" || !setting.compactFor)}
+                      {#if (!setting.hideOnWeb || !isWeb) && (!setting.hideOnAndroid || !isAndroidApp) && (!setting.hideOnIOS || !isIOSDevice) && (!setting.androidOnly || isAndroidApp) && (!setting.desktopOnly || isDesktopApp) && (setting.type !== "action" || !setting.compactFor)}
                         <div
                           class="glass p-5 rounded-m3-md border-white/5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-6 transition-all hover:bg-surface-800/40 {setting.type ===
                             'letters-editor' ||

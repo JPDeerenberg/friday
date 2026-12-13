@@ -2,7 +2,7 @@ use crate::auth::AuthFlow;
 use crate::client::{MagisterClient, SharedClient, TokenSet};
 use crate::models::account::ApiAccount;
 use tauri::{AppHandle, State};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
 
 /// Start a new auth flow by opening a webview window.
@@ -18,7 +18,7 @@ pub async fn start_login_flow(
     let url = auth.generate_login_url(tenant.as_deref(), username.as_deref());
     c.auth_flow = Some(auth);
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         use tauri_plugin_opener::OpenerExt;
         app.opener()
@@ -27,7 +27,7 @@ pub async fn start_login_flow(
         return Ok(());
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         // Close existing login window if any
         if let Some(window) = Manager::<Wry>::get_webview_window(&app, "magister-login") {
@@ -38,15 +38,19 @@ pub async fn start_login_flow(
         let app_clone = app.clone();
 
         // Create a new webview window for login (works on desktop and Android/iOS)
-        let builder = WebviewWindowBuilder::new(
+        let mut builder = WebviewWindowBuilder::new(
             &app,
             "magister-login",
             WebviewUrl::External(url.parse().unwrap()),
         )
         .title("Magister Login")
         .inner_size(500.0, 700.0)
-        .resizable(false)
-        .center();
+        .resizable(false);
+        // `center()` only exists on Tauri's desktop builder impl.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            builder = builder.center();
+        }
 
         // Intercept m6loapp:// redirects inside the webview
         builder

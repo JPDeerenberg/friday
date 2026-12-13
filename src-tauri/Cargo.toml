@@ -1,6 +1,6 @@
 [package]
 name = "friday"
-version = "2.25.2"
+version = "2.26.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -14,11 +14,22 @@ edition = "2021"
 name = "friday_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# stdio launcher for the MCP core (src/bin/friday-mcp.rs). Default OFF:
+# `required-features` keeps default builds to the single `friday` bin.
+[[bin]]
+name = "friday-mcp"
+path = "src/bin/friday-mcp.rs"
+required-features = ["mcp"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = "0.1.1"
+# JNI crate: every use is in `jni.rs` / Android-gated blocks in
+# `commands/notifications.rs` and `secure_store.rs`, so keep it off
+# desktop/iOS graphs entirely.
+jni = "0.21.1"
 # Android: Keystore-backed SharedPreferences store. `cli` enables the store
 # selection API; `android-native-keyring-store` is the actual Keystore backend.
 # (`cli` alone does not pull in the android store — the optional dep must be
@@ -77,7 +88,6 @@ tauri-plugin-deep-link = "2"
 # (Note: `[target.'cfg(debug_assertions)'.dependencies]` does NOT work — Cargo
 # ignores debug_assertions for dep selection, hence the explicit feature.)
 tauri-plugin-mcp-bridge = { version = "0.13", optional = true }
-jni = "0.21.1"
 dirs = "7"
 async-trait = "0.1"
 # Attachment text extraction for the AI `read_attachment_text` tool.
@@ -95,6 +105,18 @@ fs4 = "1.1"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 keyring = { version = "4.1", features = ["v1"] }
 
+# iOS: apple-native-keyring-store (pulled in by keyring above) hard-errors
+# without its `protected` feature on iOS. A direct dep unifies the feature
+# on; keyring `v1` still selects the macOS keychain store on desktop.
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["protected"] }
+# iOS share sheet (share_file.rs): present UIActivityViewController from Rust.
+# All three crates are already in Cargo.lock at these versions via
+# tauri/wry/tao, so this adds direct deps only — no new versions.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSObject", "NSString", "NSURL", "objc2-core-foundation"] }
+objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "UIActivity", "UIActivityViewController", "UIApplication", "UIPopoverPresentationController", "UIPresentationController", "UIResponder", "UIView", "UIViewController", "UIWindow"] }
+
 # Desktop-only lifecycle: native OS notifications, tray and start-at-login.
 # Kept out of Android builds (Kotlin remains the only Android notifier).
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
@@ -106,6 +128,9 @@ tauri-plugin-autostart = "2.7.0"
 # `tauri build`) use default features = no bridge.
 [features]
 devtools = ["tauri-plugin-mcp-bridge"]
+# Friday MCP server core (src-tauri/src/mcp/): std-only protocol/auth/filter
+# code, compiled only on request. Default builds are unchanged.
+mcp = []
 
 [profile.dev]
 debug = "line-tables-only"

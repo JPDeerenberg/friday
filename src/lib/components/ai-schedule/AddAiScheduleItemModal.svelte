@@ -93,7 +93,7 @@
     ></button>
 
     <div
-      class="glass border border-surface-700/40 rounded-t-m3-xl md:rounded-m3-xl w-full md:max-w-lg shadow-2xl relative flex flex-col max-h-[90vh]"
+      class="glass border border-surface-700/40 rounded-t-m3-xl md:rounded-m3-xl w-full md:max-w-lg shadow-2xl relative flex flex-col max-h-[90dvh] pb-[env(safe-area-inset-bottom)]"
     >
       <div
         class="flex items-center justify-between px-5 py-4 border-b border-surface-800 shrink-0"

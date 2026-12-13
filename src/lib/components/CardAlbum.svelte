@@ -35,7 +35,13 @@
   } from "#lib/card-catalog.ts";
   import { gradeRevealState, toggleShowcase } from "#lib/grade-reveal.ts";
   import { effectsTier } from "#lib/effects-tier.ts";
-  import { quests, seedCardXpOnce } from "#lib/quests-store.ts";
+  import {
+    entriesForSeason,
+    quests,
+    seedCardXpOnce,
+    xpLedger,
+  } from "#lib/quests-store.ts";
+  import { earnedXp } from "#lib/quests.ts";
 
   let {
     cards,
@@ -73,7 +79,11 @@
   // The current season shows the shared wallet (missions + cards + Blackjack);
   // older season tabs stay grade-only.
   const li = $derived(
-    levelInfo(activeSeason === currentSeason ? $quests.xp : seasonPoints),
+    levelInfo(
+      activeSeason === currentSeason
+        ? earnedXp($quests, entriesForSeason($xpLedger, $quests.season))
+        : seasonPoints,
+    ),
   );
   const career = $derived(careerInfo(tally.xp));
   const completeSets = $derived(countCompleteSets(cards, openedSet));

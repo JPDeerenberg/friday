@@ -18,6 +18,13 @@
   import IconButton from "#lib/components/IconButton.svelte";
   import LoadingIndicator from "#lib/components/LoadingIndicator.svelte";
   import NextLessonHero from "#lib/components/NextLessonHero.svelte";
+  import CrackGesture from "#lib/components/reveal/CrackGesture.svelte";
+  import DialGesture from "#lib/components/reveal/DialGesture.svelte";
+  import FlickGesture from "#lib/components/reveal/FlickGesture.svelte";
+  import ShakeGesture from "#lib/components/reveal/ShakeGesture.svelte";
+  import SlotsGesture from "#lib/components/reveal/SlotsGesture.svelte";
+  import { gestureProfile } from "#lib/reveal-choreography.ts";
+  import type { OpenMode } from "#lib/cards.ts";
   import Switch from "#lib/components/Switch.svelte";
   import { prefersReducedMotion, setMotionMode } from "#lib/motion.ts";
   import type { MotionStyle } from "#lib/stores.ts";
@@ -85,6 +92,29 @@
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   });
+
+  // Reveal lab (Phase 2): the five new open gestures × rarity tier.
+  const REVEAL_MODES: { id: OpenMode; label: string }[] = [
+    { id: "shake", label: "Schudden" },
+    { id: "dial", label: "Draaien" },
+    { id: "slots", label: "Slotmachine" },
+    { id: "crack", label: "Kraken" },
+    { id: "flick", label: "Vegen" },
+  ];
+  const REVEAL_TIERS = [0, 1, 2, 3, 4, 5, 6];
+  let revealMode = $state<OpenMode>("shake");
+  let revealTier = $state(3);
+  let revealProgress = $state(0);
+  let revealDone = $state(false);
+  let revealSession = $state(0);
+  const revealPreview = $derived(
+    gestureProfile(revealMode, effectiveMotion === "uit"),
+  );
+  function resetReveal() {
+    revealSession++;
+    revealProgress = 0;
+    revealDone = false;
+  }
 
   let toggleOn = $state(true);
   let toggleOff = $state(false);
@@ -507,6 +537,104 @@
         <div class="space-y-1">
           <p class="text-label-small text-gray-500">Geen lessen</p>
           <NextLessonHero events={heroNone} />
+        </div>
+      </div>
+    </section>
+
+    <!-- Reveal lab -->
+    <section class="space-y-3">
+      {@render sectionTitle(
+        "Openkaarten-lab",
+        "De vijf nieuwe openingsgebaren (fase 2) per zeldzaamheidstier. Elk gebaar heeft dezelfde knop-fallback (tikken, vasthouden of Enter) en respecteert de bewegingsstand hierboven. Tier is alleen kleur/intensiteit — hij verandert nooit zeldzaamheid of XP.",
+      )}
+      <div class="space-y-3 rounded-m3-lg border border-surface-800/60 bg-surface-900/40 p-4">
+        <div
+          class="flex flex-wrap items-center gap-2"
+          role="group"
+          aria-label="Openmodus"
+        >
+          <span class="w-16 shrink-0 text-label-small text-gray-500">Modus</span>
+          {#each REVEAL_MODES as option (option.id)}
+            <Chip
+              variant="filter"
+              selected={revealMode === option.id}
+              onclick={() => {
+                revealMode = option.id;
+                resetReveal();
+              }}
+              class="min-h-[48px]">{option.label}</Chip
+            >
+          {/each}
+        </div>
+        <div
+          class="flex flex-wrap items-center gap-2"
+          role="group"
+          aria-label="Zeldzaamheidstier"
+        >
+          <span class="w-16 shrink-0 text-label-small text-gray-500">Tier</span>
+          {#each REVEAL_TIERS as tier (tier)}
+            <Chip
+              variant="filter"
+              selected={revealTier === tier}
+              onclick={() => (revealTier = tier)}
+              class="min-h-[48px]">{tier}</Chip
+            >
+          {/each}
+        </div>
+
+        <div class="flex flex-col items-center gap-3 py-2">
+          {#key `${revealMode}-${revealSession}`}
+            {#if revealMode === "shake"}
+              <ShakeGesture
+                tier={revealTier}
+                reducedMotion={effectiveMotion === "uit"}
+                onProgress={(p) => (revealProgress = p)}
+                onDone={() => (revealDone = true)}
+              />
+            {:else if revealMode === "dial"}
+              <DialGesture
+                tier={revealTier}
+                reducedMotion={effectiveMotion === "uit"}
+                onProgress={(p) => (revealProgress = p)}
+                onDone={() => (revealDone = true)}
+              />
+            {:else if revealMode === "slots"}
+              <SlotsGesture
+                tier={revealTier}
+                reducedMotion={effectiveMotion === "uit"}
+                onProgress={(p) => (revealProgress = p)}
+                onDone={() => (revealDone = true)}
+              />
+            {:else if revealMode === "crack"}
+              <CrackGesture
+                tier={revealTier}
+                reducedMotion={effectiveMotion === "uit"}
+                onProgress={(p) => (revealProgress = p)}
+                onDone={() => (revealDone = true)}
+              />
+            {:else}
+              <FlickGesture
+                tier={revealTier}
+                reducedMotion={effectiveMotion === "uit"}
+                onProgress={(p) => (revealProgress = p)}
+                onDone={() => (revealDone = true)}
+              />
+            {/if}
+          {/key}
+        </div>
+
+        <p class="text-center text-label-small text-gray-400" role="status">
+          Voortgang: {Math.round(revealProgress * 100)}% — {revealDone
+            ? "klaar!"
+            : "nog niet klaar"}
+          · duur {revealPreview.durationMs} ms · aanloop {revealPreview
+            .anticipationMs} ms · shown na {revealPreview.shownAtMs} ms
+          {#if revealPreview.reducedMotion}
+            · minder beweging: alleen fade → shown
+          {/if}
+        </p>
+        <div class="flex justify-center">
+          <Button variant="tonal" onclick={resetReveal}>Opnieuw</Button>
         </div>
       </div>
     </section>

@@ -22,10 +22,19 @@
     compareForPack,
     countCompleteSets,
     levelInfo,
+    modeForCard,
     type CardData,
+    type OpenMode,
+    type OpenModeSetting,
   } from "#lib/cards.ts";
+  import ShakeGesture from "#lib/components/reveal/ShakeGesture.svelte";
+  import DialGesture from "#lib/components/reveal/DialGesture.svelte";
+  import SlotsGesture from "#lib/components/reveal/SlotsGesture.svelte";
+  import CrackGesture from "#lib/components/reveal/CrackGesture.svelte";
+  import FlickGesture from "#lib/components/reveal/FlickGesture.svelte";
   import { gradeRevealState, recordOpen } from "#lib/grade-reveal.ts";
   import {
+    awardXp,
     creditCardXpOnce,
     quests,
     recordQuestEvent,
@@ -47,6 +56,8 @@
     preview = false,
     intensity = "vol",
     sound = false,
+    openMode = "auto",
+    predictEnabled = false,
     onrevealed,
     onclose,
   }: {
@@ -57,12 +68,16 @@
     preview?: boolean;
     intensity?: "uit" | "normaal" | "vol";
     sound?: boolean;
+    /** Which gesture opens cards ("auto" picks per card, see cards.ts). */
+    openMode?: OpenModeSetting;
+    /** Prediction mini-game: guess the grade before opening for bonus XP. */
+    predictEnabled?: boolean;
     onrevealed?: (card: CardData) => void;
     onclose: () => void;
   } = $props();
 
   type Phase = "intro" | "await" | "charge" | "impact" | "shown" | "summary";
-  type Mode = "tear" | "scratch" | "hold" | "tap";
+  type Mode = OpenMode;
 
   const cards = untrack(() => [...queue].sort(compareForPack));
   const total = cards.length;
@@ -96,6 +111,10 @@
   let packQuestCounted = false;
   let stampText = $state<string | null>(null);
   let xpGain = $state(0);
+  // Prediction mini-game (optional): the guess stays unread until reveal.
+  let predictValue = $state(5.5);
+  let predictMade = $state(false);
+  let predictBonus = $state(0);
   let levelUpTitle = $state<string | null>(null);
   let torn = $state(false);
   let packGone = $state(false);
@@ -118,11 +137,25 @@
   const meta = $derived(RARITY_META[card.rarity]);
   const tier = $derived(meta.tier);
   const profile = $derived(revealProfile(card, level));
-  const effMode = $derived<Mode>(plain ? "tap" : card.mode);
+  const effMode = $derived<Mode>(plain ? "tap" : modeForCard(card.id, openMode));
+  const newGesture = $derived(
+    effMode === "shake" ||
+      effMode === "dial" ||
+      effMode === "slots" ||
+      effMode === "crack" ||
+      effMode === "flick",
+  );
   const rc = $derived(showRarity ? meta.color : NEUTRAL);
   const rc2 = $derived(showRarity ? meta.color2 : NEUTRAL2);
   const cardScale = $derived(
-    Math.max(8, Math.min(18, (viewH - 330) / 22.4, (viewW - 56) / 16)),
+    Math.max(
+      8,
+      Math.min(
+        18,
+        (viewH - (predictEnabled ? 430 : 330)) / 22.4,
+        (viewW - 56) / 16,
+      ),
+    ),
   );
   const isLast = $derived(index >= total - 1);
   const levelNow = $derived(levelInfo($gradeRevealState.tally.xp));
@@ -337,6 +370,9 @@
     shakeLvl = 0;
     stampText = null;
     xpGain = 0;
+    predictValue = 5.5;
+    predictMade = false;
+    predictBonus = 0;
     levelUpTitle = null;
     torn = false;
     packGone = false;
@@ -741,6 +777,76 @@
     }, 2400);
   }
 
+  // ---------------------------------------------------------------- predict
+  const PREDICT_KEY = "friday_predict_v1";
+  const PREDICT_DAILY_KEY = "friday_predict_daily_v1";
+  /** Max prediction-bonus XP per day (two perfect guesses). */
+  const PREDICT_DAILY_CAP = 6;
+
+  function predictDayKey(now = new Date()): string {
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    return `${now.getFullYear()}-${m}-${d}`;
+  }
+  function loadNumberMap(key: string): Record<string, number> {
+    try {
+      const raw = localStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  function formatPredict(v: number): string {
+    return (Math.round(v * 10) / 10).toFixed(1).replace(".", ",");
+  }
+
+  /**
+   * Score this card's prediction, once per card id: within 0.5 → 3 XP,
+   * within 1.0 → 1 XP, capped at PREDICT_DAILY_CAP XP per day. A scored card
+   * (even 0) never pays again, so replays cannot farm bonus XP. The guess is
+   * only read here, i.e. after the reveal. Never runs in preview.
+   */
+  function awardPredictBonus(c: CardData): number {
+    predictBonus = 0;
+    if (preview || !predictEnabled || !predictMade) return 0;
+    const scored = loadNumberMap(PREDICT_KEY);
+    const key = String(c.id);
+    if (key in scored) {
+      predictBonus = scored[key] ?? 0;
+      return predictBonus;
+    }
+    const actual = c.valueNum;
+    const diff =
+      actual === null || !Number.isFinite(actual)
+        ? Infinity
+        : Math.abs(predictValue - actual);
+    const earned = diff <= 0.5 + 1e-9 ? 3 : diff <= 1 + 1e-9 ? 1 : 0;
+    let awarded = 0;
+    if (earned > 0) {
+      const daily = loadNumberMap(PREDICT_DAILY_KEY);
+      const today = predictDayKey();
+      const used = daily[today] ?? 0;
+      awarded = Math.min(earned, Math.max(0, PREDICT_DAILY_CAP - used));
+      if (awarded > 0) awardXp(awarded);
+      // Keep only today's counter so the map cannot grow without bound.
+      try {
+        localStorage.setItem(
+          PREDICT_DAILY_KEY,
+          JSON.stringify({ [today]: used + awarded }),
+        );
+      } catch {}
+    }
+    scored[key] = awarded;
+    try {
+      localStorage.setItem(PREDICT_KEY, JSON.stringify(scored));
+    } catch {}
+    predictBonus = awarded;
+    return awarded;
+  }
+
   function record(c: CardData) {
     const beforeXp = get(quests).xp;
     if (!preview) {
@@ -759,12 +865,13 @@
           packQuestCounted = true;
         }
         creditCardXpOnce(c.id, c.xp);
-        recordQuestEvent("card_opened");
+        recordQuestEvent("card_opened", 1, `card_opened:${c.id}`);
+        awardPredictBonus(c);
         onrevealed?.(c);
       }
     }
     xpGain = c.xp;
-    packXp += c.xp;
+    packXp += c.xp + predictBonus;
     if (!preview) {
       const afterXp = get(quests).xp;
       if (levelInfo(afterXp).level > levelInfo(beforeXp).level) {
@@ -869,7 +976,9 @@
         });
         if (res.openedNow) {
           creditCardXpOnce(c.id, c.xp);
-          recordQuestEvent("card_opened");
+          recordQuestEvent("card_opened", 1, `card_opened:${c.id}`);
+          // Only the card on screen can carry a prediction.
+          if (c.id === cards[index]?.id) awardPredictBonus(c);
           onrevealed?.(c);
         }
       }
@@ -1232,6 +1341,9 @@
     if (e.key === "Escape") {
       e.preventDefault();
       onclose();
+    } else if (e.target instanceof HTMLInputElement) {
+      // The prediction slider keeps its own keys (arrows, Tab, …).
+      return;
     } else if (
       e.key === "Enter" ||
       (e.key === " " && !(e.target instanceof HTMLButtonElement))
@@ -1253,12 +1365,22 @@
     scratch: "Kras de folie weg met je vinger",
     hold: "Houd de kaart ingedrukt",
     tap: "Tik om te openen",
+    shake: "Schud je telefoon om te openen",
+    dial: "Draai de knop naar de combinatie",
+    slots: "Start de gokkast en wacht tot hij stopt",
+    crack: "Houd ingedrukt om het ei te kraken",
+    flick: "Veeg de kaart omhoog om te openen",
   };
   const MODE_ICON: Record<Mode, IconName> = {
     tear: "scissors",
     scratch: "coin",
     hold: "zap",
     tap: "pointer",
+    shake: "smartphone",
+    dial: "compass",
+    slots: "gamepad",
+    crack: "package",
+    flick: "rocket",
   };
 
   const best = $derived(cards[cards.length - 1]);
@@ -1420,19 +1542,117 @@
 
       <div class="below" class:hide={cinematic}>
         {#if phase === "await" || phase === "intro" || phase === "charge"}
+          {#if phase === "await" && predictEnabled}
+            <div class="predict">
+              <p class="predictq">Wat denk je dat je hebt gehaald?</p>
+              <div class="predictrow">
+                <input
+                  type="range"
+                  min="1"
+                  max="10"
+                  step="0.1"
+                  value={predictValue}
+                  aria-label="Je voorspelling (1 tot 10)"
+                  oninput={(e) => {
+                    predictValue =
+                      Math.round(
+                        Number(
+                          (e.currentTarget as HTMLInputElement).value,
+                        ) * 10,
+                      ) / 10;
+                    predictMade = true;
+                  }}
+                />
+                <span class="predictval" aria-live="polite">
+                  {predictMade ? formatPredict(predictValue) : "–"}
+                </span>
+              </div>
+              {#if predictMade}
+                <button
+                  type="button"
+                  class="link"
+                  onclick={() => (predictMade = false)}>Overslaan</button
+                >
+              {/if}
+            </div>
+          {/if}
+          {#if phase === "await" && newGesture}
+            <div class="gesturehost">
+              {#key `${index}:${effMode}`}
+                {#if effMode === "shake"}
+                  <ShakeGesture
+                    onProgress={(p) => setProgress(p)}
+                    onDone={() => {
+                      setProgress(1, true);
+                      complete();
+                    }}
+                    reducedMotion={plain || reduced}
+                    {tier}
+                    disabled={phase !== "await"}
+                  />
+                {:else if effMode === "dial"}
+                  <DialGesture
+                    onProgress={(p) => setProgress(p)}
+                    onDone={() => {
+                      setProgress(1, true);
+                      complete();
+                    }}
+                    reducedMotion={plain || reduced}
+                    {tier}
+                    disabled={phase !== "await"}
+                  />
+                {:else if effMode === "slots"}
+                  <SlotsGesture
+                    onProgress={(p) => setProgress(p)}
+                    onDone={() => {
+                      setProgress(1, true);
+                      complete();
+                    }}
+                    reducedMotion={plain || reduced}
+                    {tier}
+                    disabled={phase !== "await"}
+                  />
+                {:else if effMode === "crack"}
+                  <CrackGesture
+                    onProgress={(p) => setProgress(p)}
+                    onDone={() => {
+                      setProgress(1, true);
+                      complete();
+                    }}
+                    reducedMotion={plain || reduced}
+                    {tier}
+                    disabled={phase !== "await"}
+                  />
+                {:else if effMode === "flick"}
+                  <FlickGesture
+                    onProgress={(p) => setProgress(p)}
+                    onDone={() => {
+                      setProgress(1, true);
+                      complete();
+                    }}
+                    reducedMotion={plain || reduced}
+                    {tier}
+                    disabled={phase !== "await"}
+                  />
+                {/if}
+              {/key}
+            </div>
+          {/if}
           <p class="prompt">{MODE_TEXT[effMode]}</p>
           <div class="progressbar" class:hidden={effMode === "tap"}>
             <i bind:this={barEl}></i>
           </div>
-          <button
-            type="button"
-            id="pack-primary"
-            class="btn ghost"
-            onclick={autoOpen}
-            disabled={phase !== "await"}
-          >
-            Direct openen
-          </button>
+          {#if !newGesture}
+            <button
+              type="button"
+              id="pack-primary"
+              class="btn ghost"
+              onclick={autoOpen}
+              disabled={phase !== "await"}
+            >
+              Direct openen
+            </button>
+          {/if}
           {#if total > 1 && !preview}
             <button type="button" class="link" onclick={revealAllNow}
               >Alles direct tonen</button
@@ -1443,6 +1663,11 @@
             <span class="xp">+{xpGain} XP</span>
             <span class="rarity" style="color:{meta.color}">{meta.label}</span>
           </div>
+          {#if predictBonus > 0}
+            <p class="predictbonus" in:fly={{ y: 10, duration: 300 }}>
+              +{predictBonus} bonus voor je voorspelling
+            </p>
+          {/if}
           <button type="button" id="pack-primary" class="btn" onclick={next}>
             {isLast
               ? total > 1
@@ -2097,12 +2322,53 @@
     min-height: 7.5rem;
     transition: opacity 0.4s;
   }
+  .gesturehost {
+    width: min(18rem, 100%);
+  }
   .prompt {
     font-size: 0.95rem;
     font-weight: 600;
     color: #e5e7eb;
     text-align: center;
     max-width: 18rem;
+  }
+  .predict {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.35rem;
+    width: min(18rem, 100%);
+  }
+  .predictq {
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: #e5e7eb;
+    text-align: center;
+  }
+  .predictrow {
+    display: flex;
+    align-items: center;
+    gap: 0.8rem;
+    width: 100%;
+  }
+  .predictrow input[type="range"] {
+    flex: 1;
+    min-width: 0;
+    accent-color: var(--rc);
+    touch-action: none;
+  }
+  .predictval {
+    min-width: 2.2rem;
+    font-size: 1.05rem;
+    font-weight: 800;
+    color: #fde68a;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .predictbonus {
+    font-size: 0.85rem;
+    font-weight: 700;
+    color: #fde68a;
   }
   .progressbar {
     width: 9rem;

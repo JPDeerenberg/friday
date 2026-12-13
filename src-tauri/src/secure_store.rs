@@ -7,8 +7,10 @@
 //! Desktop uses keyring's `v1` feature, which auto-selects the platform store.
 //! Android uses the Keystore-backed store, which requires ndk-context to be
 //! initialized first (see `jni.rs` / `MainActivity.kt`).
+//! iOS has no `v1` store, so it uses keyring-core directly with
+//! apple-native-keyring-store's Protected Data store as the default store.
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use std::sync::OnceLock;
 
 /// Service name used for all Friday keyring entries.
@@ -79,9 +81,31 @@ pub fn ensure_store() -> Result<(), String> {
     .clone()
 }
 
+/// Ensure the iOS Protected Data store is installed as the default store.
+/// Mirrors the Android branch: one-time init, failures propagate as `Err`
+/// (never a plaintext fallback). `Store::new()` does no I/O, so unlike
+/// Android there is no async-init race to retry through.
+#[cfg(target_os = "ios")]
+pub fn ensure_store() -> Result<(), String> {
+    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    INIT.get_or_init(|| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let store = apple_native_keyring_store::protected::Store::new()
+                .map_err(|e| e.to_string())?;
+            keyring_core::set_default_store(store);
+            Ok(())
+        }));
+        match result {
+            Ok(inner) => inner,
+            Err(_) => Err("iOS keyring store initialization panicked".to_string()),
+        }
+    })
+    .clone()
+}
+
 /// Ensure the platform credential store is ready before use.
 /// On desktop the `v1` store is selected lazily by keyring itself, so nothing to do.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn ensure_store() -> Result<(), String> {
     Ok(())
 }
@@ -149,11 +173,13 @@ fn entry(username: &str) -> Result<keyring_core::Entry, String> {
     #[cfg(target_os = "android")]
     reload_shared_prefs();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        #[cfg(target_os = "android")]
+        // Android and iOS both go through keyring-core's default store
+        // (installed by `ensure_store` above); desktop keeps the `v1` Entry.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             keyring_core::Entry::new(SERVICE, username).map_err(|e| e.to_string())
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             keyring::Entry::new(SERVICE, username)
                 .map(|e| e.inner)

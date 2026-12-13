@@ -21,6 +21,9 @@ import {
   sanitizeCompensation,
   type CompensationConfig,
 } from "./grades/compensation.ts";
+// cards.ts only has type-only imports, so importing OPEN_MODES here is
+// cycle-free (safe for the plain-Node stores tests too).
+import { OPEN_MODES, type OpenModeSetting } from "./cards.ts";
 
 export const isLoggedIn = writable(false);
 export const personId = writable<number | null>(null);
@@ -146,12 +149,19 @@ export const DEFAULT_SETTINGS = {
   cardIntensity: "vol" as "uit" | "normaal" | "vol",
   // Synthesized sounds during card reveals.
   cardSound: false,
+  // How cards are opened: "auto" (decided per card) or one fixed gesture.
+  // Valid values mirror OPEN_MODES in cards.ts plus "auto" (validated on load).
+  revealStyle: "auto" as OpenModeSetting,
+  // Voorspel-minigame bij het openen: gok eerst je cijfer voor bonus-XP.
+  revealPredict: false,
   compactView: false,
   // Automatisch alles offline bewaren (agenda, cijfers, berichten, ...) voor
   // als Magister of je internet er niet is. Geldt voor de hele app.
   offlineStorage: true,
   // Cijfers die de school tijdelijk verbergt blijven 10 dagen zichtbaar.
   restoreHiddenGrades: true,
+  // Spelletjes-pagina (Blackjack, Rekensprint, Memory en speelbeurs).
+  gamesEnabled: true,
   insufficientThreshold: 5.5,
   // SE (schoolexamen) herkenning: "auto" | "magister" | "off". Alleen deze
   // twee sleutels horen bij Task E — andere settings blijven onaangeroerd.
@@ -208,6 +218,20 @@ export const DEFAULT_SETTINGS = {
     // When false, the whole school day counts as busy (plan at home only).
     // When true, gaps between lessons (tussenuren) are plannable too.
     planInSchoolGaps: false,
+    // Plan automation (Phase 4): "handmatig" | "voorstel" | "automatisch".
+    // See plan-automation.ts; unknown values normalize to "handmatig".
+    planAutomationLevel: "handmatig" as
+      | "handmatig"
+      | "voorstel"
+      | "automatisch",
+    // No auto block may end after this time ("HH:MM").
+    cutoffTime: "21:00" as string,
+    // Study blocks per upcoming test (auto level).
+    blocksPerTest: 2 as number,
+    // Minutes per auto block.
+    blockMinutes: 45 as number,
+    // Auto blocks land within this many days before the test.
+    lookaheadDays: 7 as number,
   },
 };
 
@@ -251,6 +275,50 @@ export function loadSettings() {
           merged.aiSchedule.planInSchoolGaps =
             DEFAULT_SETTINGS.aiSchedule.planInSchoolGaps;
         }
+        // Plan automation (Phase 4): unknown level -> safest ("handmatig");
+        // cutoff must be HH:MM; counts clamp to the ranges the UI offers.
+        if (
+          !["handmatig", "voorstel", "automatisch"].includes(
+            merged.aiSchedule.planAutomationLevel,
+          )
+        ) {
+          merged.aiSchedule.planAutomationLevel =
+            DEFAULT_SETTINGS.aiSchedule.planAutomationLevel;
+        }
+        if (
+          typeof merged.aiSchedule.cutoffTime !== "string" ||
+          !/^([01]\d|2[0-3]):[0-5]\d$/.test(merged.aiSchedule.cutoffTime)
+        ) {
+          merged.aiSchedule.cutoffTime =
+            DEFAULT_SETTINGS.aiSchedule.cutoffTime;
+        }
+        const autoClamp = (
+          value: unknown,
+          fallback: number,
+          min: number,
+          max: number,
+        ): number =>
+          typeof value === "number" && Number.isFinite(value)
+            ? Math.min(max, Math.max(min, Math.trunc(value)))
+            : fallback;
+        merged.aiSchedule.blocksPerTest = autoClamp(
+          merged.aiSchedule.blocksPerTest,
+          DEFAULT_SETTINGS.aiSchedule.blocksPerTest,
+          0,
+          10,
+        );
+        merged.aiSchedule.blockMinutes = autoClamp(
+          merged.aiSchedule.blockMinutes,
+          DEFAULT_SETTINGS.aiSchedule.blockMinutes,
+          5,
+          240,
+        );
+        merged.aiSchedule.lookaheadDays = autoClamp(
+          merged.aiSchedule.lookaheadDays,
+          DEFAULT_SETTINGS.aiSchedule.lookaheadDays,
+          1,
+          31,
+        );
       }
       merged.letterGradeRules = sanitizeRules((parsed as any).letterGradeRules);
       if (!RETAKE_RULES.includes(merged.retakeRule)) {
@@ -280,8 +348,14 @@ export function loadSettings() {
       if (!MOTION_STYLES.includes(merged.motionStyle)) {
         merged.motionStyle = DEFAULT_SETTINGS.motionStyle;
       }
+      if (!["auto", ...OPEN_MODES].includes(merged.revealStyle)) {
+        merged.revealStyle = DEFAULT_SETTINGS.revealStyle;
+      }
+      merged.revealPredict = merged.revealPredict === true;
       // Missing stored value means "on"; only an explicit false disables it.
       merged.uiHaptics = (parsed as any).uiHaptics !== false;
+      // Spelletjes staan standaard aan; alleen een expliciete false zet ze uit.
+      merged.gamesEnabled = (parsed as any).gamesEnabled !== false;
       // Desktop/web notifications. The interval choices match Settings;
       // anything else (old/corrupt storage) falls back to 15 minutes.
       merged.notifyEnabled = (parsed as any).notifyEnabled !== false;
