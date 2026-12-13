@@ -41,7 +41,7 @@
 
   const STOCKS_KEY = "friday_stocks_v1";
   const BEURS_DISCLAIMER =
-    "Speelgeld, geen beleggingsadvies. Koersen: slotkoers vorige beursdag, of voer zelf in.";
+    "Speelgeld, geen beleggingsadvies. Koersen zijn de slotkoers van de vorige beursdag en komen automatisch binnen; handelen kan alleen tegen zo'n opgehaalde koers — zelf een koers invoeren kan niet.";
 
   function localTodayKey(date = new Date()): string {
     const year = date.getFullYear();
@@ -248,9 +248,9 @@
 
   const stockReasonText: Record<StockRejectReason, string> = {
     "not-whitelisted": "Dit aandeel staat niet op de toegestane lijst.",
-    "invalid-price": "Vul een geldige koers in (meer dan € 0).",
-    "invalid-date": "Vul een geldige datum in.",
-    "stale-quote": "Deze koers is te oud. Voer een nieuwe koers in.",
+    "invalid-price": "Er is geen geldige koers beschikbaar. Vernieuw eerst de koersen.",
+    "invalid-date": "Er is geen geldige koersdatum. Vernieuw eerst de koersen.",
+    "stale-quote": "Deze koers is te oud. Vernieuw eerst de koersen.",
     "invalid-amount": "Vul een geldig bedrag in.",
     "below-min-position": "Kopen kan vanaf € 50 per keer.",
     "insufficient-cash": "Niet genoeg speelgeld in kas.",
@@ -265,47 +265,39 @@
   };
 
   let stockTicker = $state(STOCK_WHITELIST[0].ticker);
-  let stockDate = $state(localTodayKey());
-  let stockPrice = $state("");
   let stockAmount = $state("");
   let stockMessage = $state<string | null>(null);
   let stockError = $state<string | null>(null);
   let tradePanelEl = $state<HTMLDivElement | null>(null);
 
-  function formQuote(): (StockQuote & { fetchedAtMs: number }) | null {
-    const priceMicro = parseEuroToMicro(stockPrice);
-    if (!priceMicro) {
-      stockError = "Vul een geldige koers in, bijvoorbeeld 182,40.";
+  /**
+   * The only quote a trade may settle at: the latest close actually fetched
+   * from the quote source (stored by refreshLiveQuotes). There is deliberately
+   * NO way to type your own price — that would let anyone buy at €0,01 or sell
+   * at an invented high price and farm XP/P&L.
+   */
+  function tradeQuote(): (StockQuote & { fetchedAtMs?: number }) | null {
+    const latest = latestQuoteInfo(stockTicker);
+    if (!latest) {
+      stockError =
+        "Nog geen opgehaalde koers voor dit aandeel. Tik op Vernieuwen om de koersen op te halen.";
       return null;
     }
-    if (!isValidQuoteDate(stockDate)) {
-      stockError = "Vul een geldige datum in.";
-      return null;
-    }
+    const point = (stocks.quotes[stockTicker] ?? []).find(
+      (candidate) => candidate.date === latest.date,
+    );
     return {
       ticker: stockTicker,
-      priceMicro,
-      date: stockDate,
-      fetchedAtMs: Date.now(),
+      priceMicro: latest.closeMicro,
+      date: latest.date,
+      fetchedAtMs: point?.fetchedAtMs,
     };
-  }
-
-  function saveQuote(): void {
-    stockMessage = null;
-    stockError = null;
-    const quote = formQuote();
-    if (!quote) return;
-    updateStocks({
-      portfolio: stocks.portfolio,
-      quotes: withQuote(stocks.quotes, quote),
-    });
-    stockMessage = `Koers van ${quote.ticker} (${formatDateKey(quote.date)}) opgeslagen: ${formatEuro(quote.priceMicro)} per aandeel.`;
   }
 
   function tradeStock(kind: "buy" | "sell"): void {
     stockMessage = null;
     stockError = null;
-    const quote = formQuote();
+    const quote = tradeQuote();
     if (!quote) return;
     const amountMicro = parseEuroToMicro(stockAmount);
     if (!amountMicro) {
@@ -320,10 +312,8 @@
         stockError = stockReasonText[result.reason];
         return;
       }
-      updateStocks({
-        portfolio: result.state,
-        quotes: withQuote(stocks.quotes, quote),
-      });
+      // The quote came from the stored fetched series, so quotes are unchanged.
+      updateStocks({ portfolio: result.state, quotes: stocks.quotes });
       stockMessage = `Gekocht voor ${formatEuro(result.costMicro)}: ${formatShares(result.qtyMicro)} aandelen ${result.ticker}.`;
     } else {
       const result = sellStock(stocks.portfolio, quote, qtyMicro, opts);
@@ -331,10 +321,8 @@
         stockError = stockReasonText[result.reason];
         return;
       }
-      updateStocks({
-        portfolio: result.state,
-        quotes: withQuote(stocks.quotes, quote),
-      });
+      // The quote came from the stored fetched series, so quotes are unchanged.
+      updateStocks({ portfolio: result.state, quotes: stocks.quotes });
       const pnl =
         result.pnlMicro > 0
           ? `winst ${formatEuro(result.pnlMicro)}`
@@ -378,20 +366,13 @@
       const live = await fetchQuotes(liveQuoteTickers());
       if (live.length === 0) {
         quotesNotice =
-          "Koersen ophalen is niet gelukt. Je kunt hieronder een koers handmatig invoeren.";
+          "Koersen ophalen is niet gelukt. Probeer het later opnieuw met Vernieuwen.";
         return;
       }
       let nextQuotes = stocks.quotes;
       for (const quote of live) nextQuotes = withQuote(nextQuotes, quote);
       updateStocks({ portfolio: stocks.portfolio, quotes: nextQuotes });
       quotesUpdatedAtMs = Date.now();
-      const selected = live.find((quote) => quote.ticker === stockTicker);
-      if (selected) {
-        stockDate = selected.date;
-        stockPrice = (selected.priceMicro / MICRO_PER_EURO)
-          .toFixed(2)
-          .replace(".", ",");
-      }
       stockMessage = `Koersen bijgewerkt (${live.length} ${live.length === 1 ? "aandeel" : "aandelen"}).`;
     } finally {
       quotesRefreshing = false;
@@ -621,7 +602,7 @@
     "inline-flex items-center gap-1 rounded-m3-sm px-2 py-0.5 text-label-small tabular-nums";
 </script>
 
-<div class="flex flex-col bg-surface-950 min-h-full">
+<div class="flex flex-col bg-surface-950 h-full min-h-0">
   <header
     class="sticky top-0 z-20 border-b border-surface-800/50 bg-surface-950/95 backdrop-blur"
   >
@@ -881,8 +862,8 @@
               </div>
             {:else}
               <p class="text-body-small text-gray-500">
-                Nog geen koersreeks voor {stockTicker} — ververs de koersen of voer
-                er zelf een in.
+                Nog geen koersreeks voor {stockTicker} — ververs de koersen om
+                er een op te halen.
               </p>
             {/if}
 
@@ -900,28 +881,6 @@
                     </option>
                   {/each}
                 </select>
-              </div>
-              <div>
-                <label class={labelClass} for="spellen-datum">Datum</label>
-                <input
-                  id="spellen-datum"
-                  type="date"
-                  bind:value={stockDate}
-                  class={fieldClass}
-                />
-              </div>
-              <div>
-                <label class={labelClass} for="spellen-koers">
-                  Koers per aandeel (€)
-                </label>
-                <input
-                  id="spellen-koers"
-                  type="text"
-                  inputmode="decimal"
-                  bind:value={stockPrice}
-                  placeholder="bijv. 182,40"
-                  class={fieldClass}
-                />
               </div>
               <div>
                 <label class={labelClass} for="spellen-bedrag">
@@ -955,13 +914,11 @@
             <p class="text-body-small text-gray-500">
               Alles = je hele positie in {stockTicker}, of je kas als je niets
               hebt. Kopen vanaf € 50; verkopen pas bij een koers van een latere
-              dag.
+              dag. Handelen gebeurt tegen de laatst opgehaalde koers hierboven —
+              je kunt geen eigen koers invoeren.
             </p>
 
             <div class="flex flex-wrap gap-2">
-              <Button variant="tonal" size="sm" onclick={saveQuote}>
-                Koers opslaan
-              </Button>
               <Button size="sm" onclick={() => tradeStock("buy")}>Koop</Button>
               <Button
                 variant="outlined"

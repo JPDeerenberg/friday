@@ -1159,7 +1159,7 @@
   }
 </script>
 
-<div class="flex flex-col bg-surface-950 overflow-x-hidden">
+<div class="flex flex-col h-full min-h-0 bg-surface-950 overflow-x-hidden">
   <!-- Sticky Header -->
   <div
     class="sticky top-0 z-10 bg-surface-950/95 backdrop-blur border-b border-surface-800/50 px-4 py-3 pb-0"
@@ -1368,7 +1368,7 @@
     </div>
   </div>
 
-  <main class="flex-1 overflow-y-auto overflow-x-hidden p-4 md:p-6 space-y-5">
+  <main class="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 md:p-6 space-y-5">
     {#if revealEnabled && !loading}
       {#if $gradePeek}
         <button
