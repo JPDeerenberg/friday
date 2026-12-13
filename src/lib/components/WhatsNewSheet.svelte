@@ -37,7 +37,7 @@
     aria-labelledby="whats-new-title"
   >
     <div
-      class="w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-surface-900 border border-surface-700 p-5 sm:p-6 max-h-[85vh] overflow-y-auto"
+      class="w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-surface-900 border border-surface-700 p-5 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] max-h-[85dvh] overflow-y-auto overscroll-contain"
     >
       <div class="flex items-start justify-between gap-4 mb-3">
         <div>

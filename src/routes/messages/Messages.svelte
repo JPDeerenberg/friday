@@ -399,10 +399,11 @@
           stroke-width="2"
           stroke-linecap="round"
           stroke-linejoin="round"
-          ><path
-            d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"
-          /></svg
         >
+          <path
+            d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"
+          />
+        </svg>
         Bijlagen
         {#if messageAttachments.length > 0}
           <span class="text-gray-600">({messageAttachments.length})</span>
@@ -434,14 +435,15 @@
                 stroke-width="2"
                 stroke-linecap="round"
                 stroke-linejoin="round"
-                ><path
-                  d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"
-                /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg
               >
+                <path
+                  d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"
+                /><path d="M14 2v4a2 2 0 0 0 2 2h4" />
+              </svg>
               <span class="min-w-0 flex-1">
-                <span class="block truncate text-body-medium text-gray-200"
-                  >{attachment.naam}</span
-                >
+                <span class="block truncate text-body-medium text-gray-200">
+                  {attachment.naam}
+                </span>
                 <span class="block text-label-small text-gray-600">
                   {#if downloadingAttachment === attachment.id}
                     Downloaden...
@@ -458,10 +460,11 @@
                 stroke-width="2"
                 stroke-linecap="round"
                 stroke-linejoin="round"
-                ><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline
-                  points="7 10 12 15 17 10"
-                /><line x1="12" y1="15" x2="12" y2="3" /></svg
               >
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline
+                  points="7 10 12 15 17 10"
+                /><line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
             </button>
           {/each}
         </div>
@@ -490,8 +493,10 @@
             stroke="currentColor"
             stroke-width="3"
             stroke-linecap="round"
-            stroke-linejoin="round"><path d="M12 5v14M5 12h14" /></svg
+            stroke-linejoin="round"
           >
+            <path d="M12 5v14M5 12h14" />
+          </svg>
           Nieuw
         </Button>
         <IconButton
@@ -508,10 +513,11 @@
             stroke-width="2.5"
             stroke-linecap="round"
             stroke-linejoin="round"
-            ><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path
-              d="M21 3v5h-5"
-            /></svg
           >
+            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path
+              d="M21 3v5h-5"
+            />
+          </svg>
         </IconButton>
       </div>
       <div class="flex-1 overflow-y-auto p-2 space-y-0.5">
@@ -561,10 +567,9 @@
               fill="none"
               stroke="currentColor"
               stroke-width="2.5"
-              ><circle cx="11" cy="11" r="8" /><path
-                d="m21 21-4.35-4.35"
-              /></svg
             >
+              <circle cx="11" cy="11" r="8" /><path d="m21 21-4.35-4.35" />
+            </svg>
             <!-- svelte-ignore a11y_autofocus -->
             <input
               type="text"
@@ -579,8 +584,10 @@
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
-                stroke-width="2.5"><path d="M18 6 6 18M6 6l12 12" /></svg
+                stroke-width="2.5"
               >
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
             </IconButton>
           </div>
         {:else}
@@ -593,10 +600,9 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2.5"
-                ><circle cx="11" cy="11" r="8" /><path
-                  d="m21 21-4.35-4.35"
-                /></svg
               >
+                <circle cx="11" cy="11" r="8" /><path d="m21 21-4.35-4.35" />
+              </svg>
             </IconButton>
             <IconButton
               onclick={refresh}
@@ -612,10 +618,11 @@
                 stroke-width="2.5"
                 stroke-linecap="round"
                 stroke-linejoin="round"
-                ><path
-                  d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"
-                /><path d="M21 3v5h-5" /></svg
               >
+                <path
+                  d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"
+                /><path d="M21 3v5h-5" />
+              </svg>
             </IconButton>
             <IconButton
               onclick={() => (showCompose = true)}
@@ -627,10 +634,11 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2.5"
-                ><path
-                  d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"
-                /><path d="m15 5 4 4" /></svg
               >
+                <path
+                  d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"
+                /><path d="m15 5 4 4" />
+              </svg>
             </IconButton>
           </div>
         {/if}
@@ -674,8 +682,9 @@
           fill="none"
           stroke="currentColor"
           stroke-width="2.5"
-          ><circle cx="11" cy="11" r="8" /><path d="m21 21-4.35-4.35" /></svg
         >
+          <circle cx="11" cy="11" r="8" /><path d="m21 21-4.35-4.35" />
+        </svg>
         <input
           type="text"
           bind:value={searchQuery}
@@ -693,8 +702,10 @@
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              stroke-width="2.5"><path d="M18 6 6 18M6 6l12 12" /></svg
+              stroke-width="2.5"
             >
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
           </IconButton>
         {/if}
       </div>
@@ -716,8 +727,9 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="3"
-                ><circle cx="12" cy="12" r="4" fill="currentColor" /></svg
               >
+                <circle cx="12" cy="12" r="4" fill="currentColor" />
+              </svg>
             {:else if f.id === "priority"}
               <svg
                 class="w-2.5 h-2.5"
@@ -725,10 +737,9 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2.5"
-                ><polygon
-                  points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"
-                /></svg
               >
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+              </svg>
             {/if}
             {f.label}
           </Chip>
@@ -760,10 +771,11 @@
               fill="none"
               stroke="currentColor"
               stroke-width="1.5"
-              ><rect width="20" height="16" x="2" y="4" rx="2" /><path
-                d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"
-              /></svg
             >
+              <rect width="20" height="16" x="2" y="4" rx="2" /><path
+                d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"
+              />
+            </svg>
             <p class="text-gray-600 text-body-medium">Geen berichten</p>
           </div>
         {:else}
@@ -802,14 +814,15 @@
                       stroke-width="2"
                       stroke-linecap="round"
                       stroke-linejoin="round"
-                      ><path
-                        d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"
-                      /></svg
                     >
+                      <path
+                        d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"
+                      />
+                    </svg>
                   {/if}
-                  <span class="text-label-small text-gray-600"
-                    >{formatDate(msg.verzondenOp ?? "")}</span
-                  >
+                  <span class="text-label-small text-gray-600">
+                    {formatDate(msg.verzondenOp ?? "")}
+                  </span>
                 </div>
               </div>
               <p class="text-body-small text-gray-500 truncate mt-0.5 pl-4.5">
@@ -820,11 +833,15 @@
                   <span
                     class="flex items-center gap-1 text-label-small text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-m3-sm border border-amber-500/20"
                   >
-                    <svg class="w-3 h-3" viewBox="0 0 24 24" fill="currentColor"
-                      ><polygon
-                        points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"
-                      /></svg
+                    <svg
+                      class="w-3 h-3"
+                      viewBox="0 0 24 24"
+                      fill="currentColor"
                     >
+                      <polygon
+                        points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"
+                      />
+                    </svg>
                     Prioriteit
                   </span>
                 </div>
@@ -853,11 +870,9 @@
               <span
                 class="flex items-center gap-1 text-label-small text-amber-400 bg-amber-500/10 border border-amber-500/25 px-2.5 py-1 rounded-m3-sm shrink-0"
               >
-                <svg class="w-3 h-3" viewBox="0 0 24 24" fill="currentColor"
-                  ><polygon
-                    points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"
-                  /></svg
-                >
+                <svg class="w-3 h-3" viewBox="0 0 24 24" fill="currentColor">
+                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                </svg>
                 Prioriteit
               </span>
             {/if}
@@ -905,8 +920,10 @@
                 stroke="currentColor"
                 stroke-width="2.5"
                 stroke-linecap="round"
-                stroke-linejoin="round"><path d="m9 17-5-5 5-5m10 5H5" /></svg
+                stroke-linejoin="round"
               >
+                <path d="m9 17-5-5 5-5m10 5H5" />
+              </svg>
               Beantwoord
             </Button>
           </div>
@@ -924,10 +941,11 @@
               fill="none"
               stroke="currentColor"
               stroke-width="1.5"
-              ><rect width="20" height="16" x="2" y="4" rx="2" /><path
-                d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"
-              /></svg
             >
+              <rect width="20" height="16" x="2" y="4" rx="2" /><path
+                d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"
+              />
+            </svg>
           </div>
           <p class="text-gray-600 text-body-medium">
             Selecteer een bericht om te lezen
@@ -951,8 +969,10 @@
             stroke="currentColor"
             stroke-width="2.5"
             stroke-linecap="round"
-            stroke-linejoin="round"><path d="m15 18-6-6 6-6" /></svg
+            stroke-linejoin="round"
           >
+            <path d="m15 18-6-6 6-6" />
+          </svg>
           Terug
         </Button>
       </div>
@@ -1010,8 +1030,10 @@
                 stroke="currentColor"
                 stroke-width="2.5"
                 stroke-linecap="round"
-                stroke-linejoin="round"><path d="m9 17-5-5 5-5m10 5H5" /></svg
+                stroke-linejoin="round"
               >
+                <path d="m9 17-5-5 5-5m10 5H5" />
+              </svg>
               Beantwoorden
             </Button>
           </div>
@@ -1034,7 +1056,7 @@
     ></button>
 
     <div
-      class="elevation-3 border border-surface-700/40 rounded-t-m3-xl md:rounded-m3-xl w-full md:max-w-lg shadow-2xl relative flex flex-col max-h-[90vh]"
+      class="elevation-3 border border-surface-700/40 rounded-t-m3-xl md:rounded-m3-xl w-full md:max-w-lg shadow-2xl relative flex flex-col max-h-[90dvh] pb-[env(safe-area-inset-bottom)]"
     >
       <!-- Header -->
       <div
@@ -1047,8 +1069,9 @@
             fill="none"
             stroke="currentColor"
             stroke-width="2.5"
-            ><path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" /></svg
           >
+            <path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+          </svg>
           Nieuw bericht
         </h3>
         <IconButton
@@ -1061,8 +1084,10 @@
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
-            stroke-width="2.5"><path d="M18 6 6 18M6 6l12 12" /></svg
+            stroke-width="2.5"
           >
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
         </IconButton>
       </div>
 
@@ -1072,8 +1097,10 @@
         <div>
           <label
             for="composeQuery"
-            class="text-label-medium text-gray-500 block mb-1.5">Aan</label
+            class="text-label-medium text-gray-500 block mb-1.5"
           >
+            Aan
+          </label>
           <div class="flex flex-wrap gap-1.5 mb-2">
             {#each composeRecipients as r}
               <span
@@ -1098,13 +1125,14 @@
                     fill="none"
                     stroke="currentColor"
                     stroke-width="3"
-                    ><line x1="18" y1="6" x2="6" y2="18" /><line
+                  >
+                    <line x1="18" y1="6" x2="6" y2="18" /><line
                       x1="6"
                       y1="6"
                       x2="18"
                       y2="18"
-                    /></svg
-                  >
+                    />
+                  </svg>
                 </IconButton>
               </span>
             {/each}
@@ -1128,8 +1156,9 @@
                 >
                   {c.roepnaam ?? c.voorletters}
                   {c.achternaam}
-                  {#if c.code}<span class="text-gray-500 ml-1">({c.code})</span
-                    >{/if}
+                  {#if c.code}<span class="text-gray-500 ml-1">
+                      ({c.code})
+                    </span>{/if}
                 </button>
               {/each}
             </div>
@@ -1141,8 +1170,9 @@
           <label
             for="composeSubject"
             class="text-label-medium text-gray-500 block mb-1.5"
-            >Onderwerp</label
           >
+            Onderwerp
+          </label>
           <input
             id="composeSubject"
             type="text"
@@ -1155,8 +1185,10 @@
         <div>
           <label
             for="composeContent"
-            class="text-label-medium text-gray-500 block mb-1.5">Bericht</label
+            class="text-label-medium text-gray-500 block mb-1.5"
           >
+            Bericht
+          </label>
           <textarea
             id="composeContent"
             bind:value={composeContent}
@@ -1181,8 +1213,10 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2.5"
-                stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg
+                stroke-linecap="round"
               >
+                <path d="M12 5v14M5 12h14" />
+              </svg>
               Bestand
             </label>
             <input
@@ -1216,13 +1250,14 @@
                     stroke-width="2"
                     stroke-linecap="round"
                     stroke-linejoin="round"
-                    ><path
+                  >
+                    <path
                       d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"
-                    /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg
-                  >
-                  <span class="flex-1 truncate text-body-small text-gray-200"
-                    >{attachment.naam}</span
-                  >
+                    /><path d="M14 2v4a2 2 0 0 0 2 2h4" />
+                  </svg>
+                  <span class="flex-1 truncate text-body-small text-gray-200">
+                    {attachment.naam}
+                  </span>
                   <IconButton
                     size="sm"
                     onclick={() => removeComposeAttachment(attachment.id)}
@@ -1233,8 +1268,10 @@
                       viewBox="0 0 24 24"
                       fill="none"
                       stroke="currentColor"
-                      stroke-width="3"><path d="M18 6 6 18M6 6l12 12" /></svg
+                      stroke-width="3"
                     >
+                      <path d="M18 6 6 18M6 6l12 12" />
+                    </svg>
                   </IconButton>
                 </div>
               {/each}
@@ -1252,7 +1289,7 @@
         </p>
       {/if}
       <div
-        class="shrink-0 border-t border-surface-800 px-5 py-4 bg-surface-900 flex gap-3"
+        class="shrink-0 border-t border-surface-800 px-5 py-4 pb-[calc(1rem+env(safe-area-inset-bottom))] bg-surface-900 flex gap-3"
       >
         <Button
           variant="tonal"
@@ -1288,8 +1325,9 @@
               stroke-width="2.5"
               stroke-linecap="round"
               stroke-linejoin="round"
-              ><path d="m22 2-7 20-4-9-9-4Z" /><path d="M22 2 11 13" /></svg
             >
+              <path d="m22 2-7 20-4-9-9-4Z" /><path d="M22 2 11 13" />
+            </svg>
             Verzenden
           {/if}
         </Button>

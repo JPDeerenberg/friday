@@ -15,6 +15,7 @@
  */
 
 import type { IconName } from "#lib/icons.ts";
+import { earnedOf, walletOf, type LedgerEntry } from "./xp-ledger.ts";
 
 export type QuestEvent =
   | "app_open"
@@ -359,19 +360,58 @@ export function emptyQuestState(now: Date): QuestState {
   };
 }
 
+/**
+ * Keyed credit entries that pruning must never age/slice away. Evicting one
+ * lets a replay mint XP again (e.g. `cardxp:` re-credits an opened card when
+ * the reveal list has also reset). Their counts are bounded by real-world
+ * objects — grades opened, lessons ticked — not by page refreshes, so keeping
+ * them is cheap: hundreds of cards per season, homework lessons in the low
+ * thousands over a school career. Everything else (day-event keys, hand ids)
+ * prunes exactly as before. `homework:` is preserved for the same reason:
+ * evicting it re-counts the same lesson towards mission progress.
+ */
+const PRESERVED_SEEN_PREFIXES = [
+  "cardxp:",
+  "card_opened:",
+  "homework:",
+] as const;
+
+/**
+ * Hard cap for preserved keys alone (newest kept). Only reached by deliberate
+ * key farming — realistic counts stay far below it — but it bounds the map
+ * (and the sync document carrying it) no matter what.
+ */
+export const MAX_PRESERVED_SEEN = 6000;
+
 function pruneSeen(
   seen: Record<string, string>,
   now: Date,
 ): Record<string, string> {
   const entries = Object.entries(seen);
   if (entries.length <= MAX_SEEN - 500) return seen;
+
+  const isPreserved = (key: string) =>
+    PRESERVED_SEEN_PREFIXES.some((prefix) => key.startsWith(prefix));
+  const kept = new Set(
+    entries
+      .filter(([key]) => isPreserved(key))
+      .slice(-MAX_PRESERVED_SEEN)
+      .map(([key]) => key),
+  );
+
   const cutoff = new Date(now);
   cutoff.setDate(cutoff.getDate() - SEEN_MAX_AGE_DAYS);
   const cutoffKey = dayKey(cutoff);
-  const kept = entries.filter(
-    ([, day]) => typeof day === "string" && day >= cutoffKey,
+  const fresh = entries.filter(
+    ([key, day]) =>
+      !isPreserved(key) && typeof day === "string" && day >= cutoffKey,
   );
-  return Object.fromEntries(kept.slice(-MAX_SEEN));
+  const budget = Math.max(0, MAX_SEEN - kept.size);
+  const keptFresh = budget > 0 ? fresh.slice(-budget) : [];
+  for (const [key] of keptFresh) kept.add(key);
+
+  // Rebuild in original insertion order so "newest" keeps its meaning.
+  return Object.fromEntries(entries.filter(([key]) => kept.has(key)));
 }
 
 /** Rolls the state over to today / this week / this school year. Never removes XP earned this season. */
@@ -558,4 +598,29 @@ export function sanitizeQuestState(raw: unknown, now: Date): QuestState {
     cardXpSeeded: r.cardXpSeeded === true,
     cardXpCredited: isNum(r.cardXpCredited) ? r.cardXpCredited : 0,
   };
+}
+
+// ------------------------------------------------- earned vs wallet (ledger)
+
+/**
+ * Phase 1 split: `earned` drives level and never decreases; `wallet` is the
+ * spendable balance staking/losses draw from (PLAN 1.4). While the ledger
+ * (`xp-ledger.ts`) is not yet authoritative, callers that pass no entries keep
+ * today's behaviour exactly: `state.xp` is both, as before. Once the store
+ * passes its ledger entries, level should be fed `earnedXp(state, entries)`
+ * and spend checks `walletXp(state, entries)`; the fallback can then go away.
+ * `state.xp` itself stays a derived/compat field until every reader migrates.
+ */
+export function walletXp(
+  state: QuestState,
+  entries?: readonly LedgerEntry[],
+): number {
+  return entries ? walletOf(entries) : state.xp;
+}
+
+export function earnedXp(
+  state: QuestState,
+  entries?: readonly LedgerEntry[],
+): number {
+  return entries ? earnedOf(entries) : state.xp;
 }

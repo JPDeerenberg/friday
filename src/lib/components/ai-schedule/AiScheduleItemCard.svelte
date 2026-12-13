@@ -90,6 +90,11 @@
             class="text-label-small px-1.5 py-0.5 rounded bg-primary-500/15 text-primary-300 border border-primary-500/20"
             >AI</span
           >
+        {:else if item.source === "auto"}
+          <span
+            class="text-label-small px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/20"
+            >Auto</span
+          >
         {:else}
           <span
             class="text-label-small px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/20"

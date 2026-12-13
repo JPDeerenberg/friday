@@ -21,7 +21,9 @@
     studiewijzers: () => import("./studiewijzers/Studiewijzers.svelte"),
     activiteiten: () => import("./activiteiten/Activiteiten.svelte"),
     "ai-schedule": () => import("./ai-schedule/AiSchedule.svelte"),
+    todos: () => import("./todos/Todos.svelte"),
     friends: () => import("./friends/Friends.svelte"),
+    spellen: () => import("./spellen/Spellen.svelte"),
     profile: () => import("./profile/Profile.svelte"),
     settings: () => import("./settings/Settings.svelte"),
   };

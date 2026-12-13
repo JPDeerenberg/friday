@@ -16,7 +16,8 @@
   import { loadCurrentYearGrades } from "#lib/current-year-grades.ts";
   import { buildCards, levelInfo, seasonLabel, seasonOf } from "#lib/cards.ts";
   import { numericGrade } from "#lib/quick-grades.ts";
-  import { quests } from "#lib/quests-store.ts";
+  import { quests, xpLedger, entriesForSeason } from "#lib/quests-store.ts";
+  import { earnedXp } from "#lib/quests.ts";
   import type { Grade } from "#lib/types.ts";
 
   let { onopen }: { onopen: () => void } = $props();
@@ -67,7 +68,10 @@
   // Every grade that could be counted is still face-down: show a neutral
   // "cards to open" message instead of a zero average or zero count.
   const allHidden = $derived(hiddenCards > 0 && visibleCount === 0);
-  const level = $derived(levelInfo($quests.xp));
+  // Level from earned ledger XP; the footer/aria totals stay the wallet.
+  const level = $derived(
+    levelInfo(earnedXp($quests, entriesForSeason($xpLedger, $quests.season))),
+  );
   const averageText = $derived(
     average === null ? "—" : average.toFixed(1).replace(".", ","),
   );

@@ -227,9 +227,11 @@ export async function updateAiScheduleItem(
     if (updated.status === "completed" && !updated.completed_at)
       updated.completed_at = updated.updated_at;
     if (updated.status !== "completed") updated.completed_at = null;
-    // Manual edits promote AiChat -> User: the next Update treats the item
-    // as a fixed constraint instead of silently rearranging it.
-    if (updated.source === "ai_chat") updated.source = "user";
+    // Manual edits promote AiChat/Auto -> User: the next Update treats the
+    // item as a fixed constraint instead of silently rearranging it.
+    // (Mirrors update_ai_schedule_item in commands/ai_schedule.rs.)
+    if (updated.source === "ai_chat" || updated.source === "auto")
+      updated.source = "user";
     const before: AiScheduleItem = { ...items[idx] };
     items[idx] = updated;
     recordMutation("update_ai_schedule_item", updated.id, before, updated);
@@ -409,7 +411,9 @@ async function webPerformUpdate(
   }
 
   // Locked: completed/dismissed/in-progress/User-source in window.
-  // FreeTime/Sleep regenerate, never locked.
+  // FreeTime/Sleep regenerate, never locked. Planned AiChat and Auto items
+  // are likewise rearrangeable (not locked) — regenerate prunes them below,
+  // exactly like the desktop planner; a manual edit promotes them to User.
   const lockedItems = existingItems
     .filter((item) => {
       const s = isoToWall(item.start);
@@ -755,7 +759,10 @@ export function toPlanLessons(raw: unknown[]): PlanLesson[] {
     }));
 }
 
-/** Locked items for an ms range (web twin of Rust locked_items_in_window). */
+/**
+ * Locked items for an ms range (web twin of Rust locked_items_in_window).
+ * Planned AiChat/Auto items are not locked (rearrangeable), same as Rust.
+ */
 function lockedInRange(
   items: AiScheduleItem[],
   startMs: number,

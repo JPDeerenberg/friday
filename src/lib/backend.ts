@@ -21,6 +21,7 @@ import {
   probeServerHealth,
 } from "./web-circuit.ts";
 import { demoSessionTokens, isDemoMode } from "./demo-mode.ts";
+import { noteServerDateHeader } from "./web-session.ts";
 
 // Tokens live in the browser (IndexedDB via cache.ts patterns). The backend
 // never sees them except as a per-request Authorization header.
@@ -164,6 +165,13 @@ async function apiFetch(
     external || !opts.timeoutMs ? undefined : timeoutSignal(opts.timeoutMs);
   try {
     const res = await fetch(input, { ...init, signal: external ?? timeout });
+    // Trusted-time anchor: remember this response's server Date (see
+    // web-session.ts). Fire-and-forget — capture must never break a call.
+    // (Static import cycle backend <-> web-session is safe: the function is
+    // only invoked at request time, never during module evaluation.)
+    try {
+      noteServerDateHeader(res.headers?.get("date"));
+    } catch {}
     if (isServerStartingStatus(res.status)) {
       noteWebServerFailure(
         new WebApiError(res.status, SERVER_UNREACHABLE_MESSAGE),
@@ -788,6 +796,73 @@ export class DemoBackend extends WebBackend {
   override async logout(): Promise<void> {
     // Stateless demo: nothing to invalidate.
   }
+}
+
+// ─── Platform detection ─────────────────────────────────────────────────────
+
+/** Host shape accepted by the platform helpers (real window/globalThis, or a fake in tests). */
+interface PlatformHost {
+  __TAURI__?: unknown;
+  __TAURI_INTERNALS__?: {
+    metadata?: { currentPlatform?: unknown };
+  };
+  navigator?: {
+    userAgent?: string;
+    maxTouchPoints?: number;
+  };
+}
+
+function platformNavigator(
+  host: unknown,
+): PlatformHost["navigator"] | undefined {
+  const w = host as PlatformHost | undefined;
+  return (
+    w?.navigator ?? (typeof navigator !== "undefined" ? navigator : undefined)
+  );
+}
+
+function isTauriHost(host: unknown): boolean {
+  const w = host as PlatformHost | undefined;
+  return !!w?.__TAURI__ || !!w?.__TAURI_INTERNALS__;
+}
+
+/**
+ * True on an iOS device (iPhone/iPad/iPod), in the Tauri app as well as in
+ * Safari — deliberately NOT gated on Tauri. For the app-only check use
+ * `isIOSApp` (the mirror of `isAndroidTauri` in notify-adapters.ts).
+ *
+ * Detection, in order:
+ * 1. Tauri platform metadata (`__TAURI_INTERNALS__.metadata.currentPlatform`,
+ *    e.g. "ios") when the runtime exposes it — this app has no synchronous
+ *    OS plugin (`@tauri-apps/plugin-os` is not a dependency), so this is a
+ *    best-effort string read, never a call into the plugin.
+ * 2. UA regex /iPad|iPhone|iPod/.
+ * 3. iPadOS 13+ "desktop UA": the UA says Macintosh, but the device reports
+ *    touch points (`navigator.maxTouchPoints > 1`).
+ *
+ * Caveat for step 3: it would also match a hypothetical touchscreen Mac.
+ * Apple sells none and macOS reports `maxTouchPoints` 0, so in practice this
+ * only fires for iPads requesting desktop sites — accepted on purpose.
+ */
+export function isIOSDevice(host: unknown = globalThis): boolean {
+  const w = host as PlatformHost | undefined;
+  const tauriPlatform = w?.__TAURI_INTERNALS__?.metadata?.currentPlatform;
+  if (typeof tauriPlatform === "string" && tauriPlatform) {
+    return /ios/i.test(tauriPlatform);
+  }
+  const nav = platformNavigator(host);
+  const ua = nav?.userAgent ?? "";
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  return /Macintosh/i.test(ua) && (nav?.maxTouchPoints ?? 0) > 1;
+}
+
+/**
+ * True for the iOS app (Tauri webview on iPhone/iPad), never for Safari —
+ * mirrors `isAndroidTauri` in notify-adapters.ts, which likewise requires
+ * the Tauri runtime so Chrome on Android does not count as the Android app.
+ */
+export function isIOSApp(host: unknown = globalThis): boolean {
+  return isTauriHost(host) && isIOSDevice(host);
 }
 
 /** Feature-detect the Tauri runtime (same check +layout.svelte already uses). */

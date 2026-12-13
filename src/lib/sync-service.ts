@@ -9,6 +9,16 @@
  * `plan.<itemId>`, `friends.state`, ...) with a logical revision and a
  * last-writer-wins timestamp. Deletions become tombstones. This survives
  * offline edits on two devices without a server clock.
+ *
+ * Quests/XP is the one exception to whole-blob LWW: alongside the legacy
+ * `quests.state` blob, each device syncs its own append-only ledger segment
+ * as `xp.ledger.<deviceId>` (see quests-store.ts). Segments merge by union,
+ * and the locally derived wallet always wins over the blob's `xp` field
+ * after a pull. Peers without ledger segments (old versions) still sync via
+ * the blob alone, and a ledger-aware device re-derives its wallet locally
+ * after applying such a blob. Segments are sent whole (no checkpoint
+ * collapse in v1), so a very long-lived device segment grows the sync
+ * document — see the collect site for the size risk.
  */
 import { get, writable } from "svelte/store";
 import {
@@ -20,10 +30,28 @@ import { getAiConfig, setAiConfig, type AiConfig } from "./ai.ts";
 import { userSettings, letterScan } from "./stores.ts";
 import { friends } from "./friends-store.ts";
 import { sanitizeState } from "./friends-state.ts";
-import { quests } from "./quests-store.ts";
+import {
+  deviceId as xpDeviceId,
+  mergeRemoteLedger,
+  quests,
+  rederiveQuestXp,
+  xpLedger,
+} from "./quests-store.ts";
 import { sanitizeQuestState } from "./quests.ts";
+import { segmentOf, type LedgerEntry } from "./xp-ledger.ts";
 import { casino, sanitizeCasinoState } from "./casino-store.ts";
 import { gradeRevealState, sanitizeGradeRevealState } from "./grade-reveal.ts";
+import {
+  getAllTodosIncludingTombstones,
+  getTodosSnapshot,
+  replaceTodosForSync,
+} from "./todos-store.ts";
+import {
+  applySyncEntriesToTodos,
+  partitionTodoSyncEntries,
+  pruneTombstones,
+  todosToSyncEntries,
+} from "./todos.ts";
 import {
   dbAddMessage,
   dbGetMessages,
@@ -46,6 +74,7 @@ import {
 } from "./sync-codec.ts";
 import { entriesEqual, mergeEntries } from "./sync-merge.ts";
 import {
+  mergeSyncCategories,
   SYNC_DB_KEY,
   SYNC_DESCRIPTION,
   SYNC_LOCATION,
@@ -82,20 +111,7 @@ const MAX_UI_CACHE_CHARS = 12_000;
 const MAX_SYNC_CHAT_CONVERSATIONS = 25;
 const MAX_SYNC_CHAT_MESSAGES = 40;
 const MAX_SYNC_CHAT_CHARS = 60_000;
-const DEFAULT_CATEGORIES: Record<SyncCategory, { enabled: boolean }> = {
-  settings: { enabled: true },
-  plan: { enabled: true },
-  friends: { enabled: true },
-  notes: { enabled: true },
-  quests: { enabled: true },
-  casino: { enabled: true },
-  cards: { enabled: true },
-  ai: { enabled: true },
-  letterScan: { enabled: true },
-  calendar: { enabled: true },
-  grades: { enabled: true },
-  chats: { enabled: true },
-};
+/** Category defaults live in sync-types.ts (`DEFAULT_SYNC_CATEGORIES`). */
 
 export const syncStatus = writable<{
   state: "idle" | "syncing" | "ok" | "error";
@@ -149,7 +165,7 @@ export function loadSyncSettings(): SyncSettings {
     deviceId: newDeviceId(),
     encrypted: false,
     remoteEncrypted: false,
-    categories: DEFAULT_CATEGORIES,
+    categories: mergeSyncCategories(undefined),
     lastSyncAt: null,
     lastError: null,
   };
@@ -160,11 +176,9 @@ export function loadSyncSettings(): SyncSettings {
         : null;
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<SyncSettings>;
-    const categories = { ...DEFAULT_CATEGORIES };
-    for (const key of Object.keys(categories) as SyncCategory[]) {
-      if (parsed.categories?.[key]?.enabled === false)
-        categories[key] = { enabled: false };
-    }
+    // Honour an explicit stored true/false per category (defaults only fill
+    // in categories that were never stored). See mergeSyncCategories.
+    const categories = mergeSyncCategories(parsed.categories);
     return {
       ...fallback,
       ...parsed,
@@ -371,6 +385,23 @@ async function collectLocal(
 
   add("friends.state", "friends", get(friends));
   add("quests.state", "quests", get(quests));
+  if (settings.categories.quests.enabled) {
+    // Own XP-ledger segment only (`xp.ledger.<ledgerDeviceId>`); other
+    // devices' segments travel back via the merged remote document, never
+    // re-emitted from here. `add()` gives the segment the same rev/hash
+    // bookkeeping and first-sync guard (updatedAt 0 for a brand-new entry
+    // on a never-synced device) as every other entry. No checkpoint
+    // collapse in v1: the whole segment is re-sent whenever it changed,
+    // and `add()` suppresses the rev bump while it is unchanged. Size risk
+    // accepted for now — at ~200 chars/entry, ~800 entries already costs
+    // ~130 chunks of the 200-chunk document budget in writeRemoteDoc, so
+    // a heavy student's ledger can eventually crowd out other categories;
+    // a migration-kind checkpoint entry is the planned escape hatch.
+    const xpSegment = segmentOf(get(xpLedger), xpDeviceId);
+    if (xpSegment.length > 0) {
+      add(`xp.ledger.${xpDeviceId}`, "quests", xpSegment);
+    }
+  }
   add("casino.state", "casino", get(casino));
   add("cards.state", "cards", get(gradeRevealState));
   add("letterScan.state", "letterScan", get(letterScan));
@@ -409,11 +440,31 @@ async function collectLocal(
   if (settings.categories.chats.enabled) {
     add("chats.state", "chats", await collectChats());
   }
+  if (settings.categories.todos.enabled) {
+    const allTodos = await getAllTodosIncludingTombstones();
+    const prunedTodos = pruneTombstones(allTodos, now);
+    if (prunedTodos.length !== allTodos.length) {
+      await replaceTodosForSync(prunedTodos);
+    }
+    for (const entry of todosToSyncEntries(prunedTodos, device)) {
+      // Mirror add(): a brand-new local entry on a device that has never
+      // synced must not beat an existing remote document.
+      if (firstSync && !nextMeta[entry.key]) entry.updatedAt = 0;
+      nextMeta[entry.key] = {
+        rev: entry.rev,
+        updatedAt: entry.updatedAt,
+        hash: entry.deleted ? "" : stableHash(entry.value),
+      };
+      entries.push(entry);
+    }
+  }
 
   return { entries, meta: nextMeta };
 }
 
-async function applyEntries(entries: SyncEntry[]): Promise<void> {
+async function applyEntries(
+  entries: SyncEntry[],
+): Promise<{ ledgerConflicts: number }> {
   const settingsPatch: Record<string, unknown> = {};
   let planSettings: unknown = null;
   let planChanged = false;
@@ -429,6 +480,29 @@ async function applyEntries(entries: SyncEntry[]): Promise<void> {
   let gradeCombos: GradeCombination[] | null = null;
   const planItems = await getAllAiScheduleItems();
   const planMap = new Map(planItems.map((i) => [i.id, i]));
+  // runSync already drops disabled categories before calling applyEntries.
+  const todoEntries = partitionTodoSyncEntries(entries);
+  // XP ledger segments (`xp.ledger.<deviceId>`, quests category): gather the
+  // raw entries now, merge them after the quests blob below. Deleted
+  // segments are ignored — segments are append-only and collect never
+  // emits a tombstone for one. Values are sanitized again inside
+  // mergeRemoteLedger, so a malformed segment value cannot poison the store.
+  const remoteLedgerEntries: LedgerEntry[] = [];
+  let hasLedgerSegments = false;
+  let ledgerConflicts = 0;
+  for (const entry of entries) {
+    if (
+      entry.category !== "quests" ||
+      !entry.key.startsWith("xp.ledger.") ||
+      entry.deleted
+    ) {
+      continue;
+    }
+    hasLedgerSegments = true;
+    if (Array.isArray(entry.value)) {
+      remoteLedgerEntries.push(...(entry.value as LedgerEntry[]));
+    }
+  }
 
   for (const entry of entries) {
     if (entry.deleted) {
@@ -491,6 +565,30 @@ async function applyEntries(entries: SyncEntry[]): Promise<void> {
   const safeFriends = sanitizeState(friendsState);
   if (safeFriends) friends.set(safeFriends);
   if (questState) quests.set(sanitizeQuestState(questState, new Date()));
+  if (hasLedgerSegments) {
+    // Blob first, ledger second: mergeRemoteLedger publishes the union and
+    // immediately re-derives state.xp, so the blob's (possibly stale) xp
+    // never survives a pull that carried segments. Same-id collisions are
+    // resolved deterministically inside mergeLedgers; surface their count
+    // through the normal sync-conflict reporting in runSync.
+    const merged = mergeRemoteLedger(remoteLedgerEntries);
+    if (merged.conflicts.length > 0) {
+      console.warn(
+        "[sync] xp-ledger: conflicten samengevoegd",
+        merged.conflicts.map((c) => c.id),
+      );
+      ledgerConflicts += merged.conflicts.length;
+    }
+    if (!merged.verified) {
+      console.warn(
+        "[sync] xp-ledger: keten niet bevestigd (entries zijn behouden)",
+      );
+    }
+  } else if (questState) {
+    // Peer sent no segments (old version): the blob applied above, but the
+    // wallet this device's own ledger already proves still wins locally.
+    rederiveQuestXp();
+  }
   if (casinoState) casino.set(sanitizeCasinoState(casinoState));
   const safeCards = sanitizeGradeRevealState(cardsState);
   if (safeCards) gradeRevealState.set(safeCards);
@@ -538,6 +636,12 @@ async function applyEntries(entries: SyncEntry[]): Promise<void> {
       }
     }
   }
+  if (todoEntries.length > 0) {
+    await replaceTodosForSync(
+      applySyncEntriesToTodos(getTodosSnapshot(), todoEntries),
+    );
+  }
+  return { ledgerConflicts };
 }
 
 function syncEventRange(date: string): { start: string; end: string } {
@@ -902,12 +1006,14 @@ export async function runSync(
       merged = result.merged;
       fromRemote = result.fromRemote;
       conflicts = result.conflicts;
-      if (fromRemote.length > 0)
-        await applyEntries(
+      if (fromRemote.length > 0) {
+        const applied = await applyEntries(
           fromRemote.filter(
             (entry) => settings.categories[entry.category]?.enabled !== false,
           ),
         );
+        conflicts += applied.ledgerConflicts;
+      }
     }
 
     const nextMeta: SyncMeta = { ...local.meta };
