@@ -632,7 +632,7 @@
   </h2>
 {/snippet}
 
-<div class="flex flex-col bg-surface-950 min-h-full">
+<div class="flex flex-col bg-surface-950 h-full min-h-0">
   <header
     class="sticky top-0 z-20 border-b border-surface-800/50 bg-surface-950/95 backdrop-blur"
   >

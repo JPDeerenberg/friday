@@ -2160,7 +2160,7 @@
 
   {#if !isDesktopLayout && mobilePanel === "list"}
     <!-- Mobile: section list (master) -->
-    <nav class="flex-1 overflow-y-auto p-3 space-y-1">
+    <nav class="flex-1 min-h-0 overflow-y-auto p-3 space-y-1">
       {#each navItems as item}
         <button
           onclick={() => selectSection(item.id)}
@@ -2197,7 +2197,7 @@
       <aside
         class="hidden md:flex flex-col w-56 shrink-0 border-r border-surface-800/50 bg-surface-900/40 h-full"
       >
-        <nav class="flex-1 py-4 px-2 space-y-1 overflow-y-auto no-scrollbar">
+        <nav class="flex-1 min-h-0 py-4 px-2 space-y-1 overflow-y-auto no-scrollbar">
           {#each navItems as item}
             <button
               onclick={() => selectSection(item.id)}
@@ -2219,7 +2219,7 @@
         </nav>
       </aside>
 
-      <main class="settings-scroll flex-1 overflow-y-auto">
+      <main class="settings-scroll flex-1 min-h-0 overflow-y-auto">
         <div class="max-w-3xl mx-auto w-full p-6 space-y-10 pb-20">
           <!-- Desktop: active section title -->
           <div class="hidden md:flex items-center justify-between">

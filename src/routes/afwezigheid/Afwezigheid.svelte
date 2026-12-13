@@ -206,7 +206,7 @@
   }
 </script>
 
-<div class="flex flex-col bg-surface-950 min-h-60">
+<div class="flex flex-col bg-surface-950 h-full min-h-0">
   <!-- Header -->
   <header
     class="sticky top-0 z-20 border-b border-surface-800/50 bg-surface-950/95 backdrop-blur px-4 py-4"
@@ -255,7 +255,7 @@
   </header>
 
   <main
-    class="flex-1 bg-[radial-gradient(circle_at_top_right,rgba(59,130,246,0.02),transparent_40%)] pb-20 overflow-y-auto"
+    class="flex-1 min-h-0 bg-[radial-gradient(circle_at_top_right,rgba(59,130,246,0.02),transparent_40%)] pb-20 overflow-y-auto"
   >
     <div class="max-w-5xl mx-auto p-5 space-y-8">
       <!-- Stats -->

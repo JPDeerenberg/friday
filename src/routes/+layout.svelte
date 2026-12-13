@@ -1542,7 +1542,7 @@
          which can stop this scroller shrinking to the shell height and ever
          scrolling (notably column layout on mobile / WKWebView quirks). -->
     <main
-      class="flex-1 min-h-0 min-w-0 overflow-y-auto {$isLoggedIn
+      class="flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-contain {$isLoggedIn
         ? 'pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0'
         : ''}"
     >

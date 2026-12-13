@@ -67,11 +67,12 @@ body {
   }
 }
 
-/* The layout's <main> is the real scroller; stop overscroll chaining to the
-   window/body rubber-band behind sheets and drawers. */
-main {
-  overscroll-behavior-y: contain;
-}
+/* NOTE: no global `main { overscroll-behavior-y: contain }` here — pages
+   nest their own <main class="flex-1 overflow-y-auto"> inside the layout
+   scroller, and contain on those inner mains blocks scroll chaining to the
+   outer scroller whenever the inner one cannot scroll (the Grades/Settings/
+   Spellen freeze). Only the layout's <main> gets overscroll-contain, via its
+   class in +layout.svelte. */
 
 /* Interactive elements only: kill the iOS long-press callout and the grey
    tap flash. Body text keeps its callout so messages stay selectable. */
