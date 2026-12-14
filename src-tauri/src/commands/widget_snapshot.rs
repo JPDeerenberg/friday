@@ -126,7 +126,10 @@ const WIDGET_APP_GROUP: &str = "group.com.joris.friday";
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 fn group_container_dir() -> Option<PathBuf> {
     use std::ffi::{c_char, c_void, CStr, CString};
-    #[link(name = "CoreFoundation")]
+    // No #[link(name = "CoreFoundation")]: CoreFoundation is a framework,
+    // not a -l library (ld fails with "library 'CoreFoundation' not found"
+    // on macOS). The symbols resolve through the CoreFoundation framework
+    // that std + Foundation already link on Apple platforms.
     extern "C" {
         fn CFStringCreateWithCString(
             alloc: *mut c_void,
