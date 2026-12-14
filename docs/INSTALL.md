@@ -150,6 +150,8 @@ Notes: an ad-hoc signature is not notarization — Gatekeeper warnings on other 
 
 The supported iPhone route today remains the PWA via Safari (see "Web and PWA" above). A native iOS build is a PLAN.md Phase 0 spike; **no IPA exists yet** and nothing below was produced on the spike machine. Full evidence is in [BASELINE.md](BASELINE.md); this section is the human-facing summary.
 
+> **Update 2026-12-14:** the spike completed — Xcode 16.4 is installed, `src-tauri/gen/apple` exists (committed), the app builds/runs in the iOS Simulator, and an unsigned IPA is produced by `scripts/build-ios-ipa.sh` (see "Release pipeline" below). The table below is the original 2026-12-13 read-only record; the Sideloadly checklist is the current install path.
+
 ### Verified in the spike (2026-12-13, read-only source inspection)
 
 | Question                             | Finding                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -182,7 +184,7 @@ Verify each of these against your own account/device at signing time; none were 
 
 ### Sideloadly checklist (human-only step)
 
-An agent cannot do these steps; a human with the iPhone performs them once an unsigned/debugging IPA exists (none exists yet). Check items off in order:
+An agent cannot do these steps; a human with the iPhone performs them once an unsigned/debugging IPA exists (`build/Friday-<version>.ipa` from `scripts/build-ios-ipa.sh`, or the `friday-ios-unsigned-ipa` workflow artifact). Check items off in order:
 
 1. Install [Sideloadly](https://sideloadly.io/) on the Mac and connect the iPhone by cable (same machine/account you will sign with).
 2. On the iPhone, enable **Developer Mode** (iOS asks for this before sideloaded developer apps run; it lives under _Settings → Privacy & Security → Developer Mode_ on current iOS versions — exact path **not verified** in the spike).
@@ -203,20 +205,20 @@ Maintainer section: how the Apple artifacts are produced and where they land. Th
 
 ```bash
 bash scripts/build-mac.sh                   # universal .app + .dmg, ad-hoc signed
-bash scripts/build-ios-ipa.sh               # Route A: unsigned archive -> build/Friday-<version>.ipa
+bash scripts/build-ios-ipa.sh               # Route A: unsigned IPA (tauri --no-sign) -> build/Friday-<version>.ipa
 bash scripts/build-ios-ipa.sh --debugging   # Route B: debugging export (Personal Team)
 bash scripts/build-ios-ipa.sh --help
 ```
 
 - `scripts/build-mac.sh` runs `pnpm tauri build --target universal-apple-darwin --bundles app,dmg`, takes the version from `package.json` (temporarily synced into `src-tauri/tauri.conf.json` for the bundler and restored on exit — that field stays stale in the repo, see AGENTS.md §8), ad-hoc signs the `.app` (`codesign -s -`), and prints the artifact paths. Needs Node 22+, pnpm 9+, and rustup with `aarch64-apple-darwin` and `x86_64-apple-darwin` installed.
-- `scripts/build-ios-ipa.sh` Route A archives `src-tauri/gen/apple/*.xcodeproj` with signing disabled (`xcodebuild archive … CODE_SIGNING_ALLOWED=NO`), then zips `Payload/<App>.app` to `build/Friday-<version>.ipa` for Sideloadly. Route B (`--debugging`) instead runs `pnpm tauri ios build --target aarch64 --export-method debugging`, which needs a free Personal Team selected in Xcode, and copies the exported IPA to the same path. Neither route has been run successfully yet (no full Xcode on the 2026-12-13 spike machine, see [BASELINE.md](BASELINE.md)) — there the script prints the missing prerequisites and exits nonzero without building anything.
+- `scripts/build-ios-ipa.sh` Route A runs `pnpm tauri ios build --target aarch64 --debug --no-sign` and publishes Tauri's IPA as `build/Friday-<version>.ipa` for Sideloadly. (A raw `xcodebuild archive` does **not** work on Tauri's generated project: its Rust build phase needs the `tauri ios build` parent process, and signing env vars are not forwarded by the Tauri CLI.) Route B (`--debugging`) instead runs `pnpm tauri ios build --target aarch64 --export-method debugging`, which needs a free Personal Team selected in Xcode, and copies the exported IPA to the same path. Route A is verified end-to-end (Xcode 16.4, 2026-12-13/14); on a machine without Xcode/`gen/apple` the script prints the missing prerequisites and exits nonzero without building anything. `pnpm tauri ios init` additionally needs `xcodegen`, `pod` (CocoaPods) and `idevice_id` on PATH (Homebrew on CI runners).
 - **`.cargo/config.toml` warning:** `src-tauri/.cargo/config.toml` contains machine-specific Linux NDK linker paths (`/home/joris/...`) for the Android targets. They are inert on macOS and in CI (they only apply to `*-linux-android` targets) — do not copy those paths into a Mac setup or "fix" them from a Mac build.
 - The existing Windows/Linux/Android release jobs and the Android 20 MiB APK gate (`APK_SIZE_BUDGET_MB`, `scripts/apk-size-report.sh`) are unchanged by the Apple tooling.
 
 ### CI (`.github/workflows/release.yml`)
 
-- **`build-macos`** (`macos-latest`): installs Node/pnpm/Rust (both `apple-darwin` targets), runs `scripts/build-mac.sh`, and attaches the universal `.dmg` to the draft GitHub release created by `create-release`. Ad-hoc signed, not notarized — first launch on another Mac needs the quarantine step described above.
-- **`build-ios`** (`macos-latest`): a prerequisite pre-check (full Xcode via `xcodebuild -version` plus `src-tauri/gen/apple` present) mirrors the script's gate. While `pnpm tauri ios init` has not been run (no `gen/apple` committed yet), the job warns and skips instead of failing every release; once the Apple project exists, a broken archive fails the job. On success the unsigned IPA is uploaded **as a workflow artifact only** (`friday-ios-unsigned-ipa`, with `if-no-files-found: error`) — deliberately not a release asset, because it is unsigned until Sideloadly re-signs it. Download it from the workflow run's Artifacts section, then follow the Sideloadly checklist above (roughly 7-day re-signing, at most ~3 sideloaded apps).
+- **`build-macos`** (`macos-15`, pinned instead of floating `macos-latest` so the Xcode 16.x line proven locally is what runs): installs Node/pnpm/Rust (both `apple-darwin` targets), runs `scripts/build-mac.sh`, and attaches the universal `.dmg` to the draft GitHub release created by `create-release`. Ad-hoc signed, not notarized — first launch on another Mac needs the quarantine step described above.
+- **`build-ios`** (`macos-15`): brew-installs `xcodegen cocoapods libimobiledevice`, runs `pnpm install`, generates the Xcode project only if missing (`pnpm tauri ios init --ci` when `src-tauri/gen/apple` is absent — it is committed since 2.26.0, so this is a safety net), then `scripts/build-ios-ipa.sh`. Failures fail the job loudly (no silent skip). On success the unsigned IPA is uploaded **as a workflow artifact only** (`friday-ios-unsigned-ipa`, with `if-no-files-found: error`) — deliberately not a release asset, because it is unsigned until Sideloadly re-signs it. Download it from the workflow run's Artifacts section, then follow the Sideloadly checklist above (roughly 7-day re-signing, at most ~3 sideloaded apps).
 
 ## Universal links (AASA)
 
