@@ -143,9 +143,28 @@ fn group_container_dir() -> Option<PathBuf> {
         fn sel_registerName(name: *const c_char) -> *mut c_void;
         fn objc_msgSend(receiver: *mut c_void, sel: *mut c_void, ...) -> *mut c_void;
     }
+    // Darwin variadic ABI pitfall: on ARM64 macOS/iOS, variadic arguments
+    // are passed on the stack, but `objc_msgSend` is a fixed-arity stub
+    // using the register ABI. Calling it through a variadic signature
+    // therefore delivers garbage receiver/SEL/argument pointers and
+    // crashes (SIGSEGV/PAC) inside the callee. Transmute the function
+    // pointer to per-arity fixed signatures instead (the objc2 approach)
+    // so the compiler emits plain register-ABI calls. Never call the
+    // variadic declaration directly on Apple ARM64.
+    type Send0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type Send1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     unsafe {
+        let send0: Send0 = std::mem::transmute(objc_msgSend as usize);
+        let send1: Send1 = std::mem::transmute(objc_msgSend as usize);
+        // Bind every CString up front so no `?` below can leak `cf_string`.
         let group = CString::new(WIDGET_APP_GROUP).ok()?;
+        let class_name = CString::new("NSFileManager").ok()?;
+        let default_manager_name = CString::new("defaultManager").ok()?;
+        let container_name =
+            CString::new("containerURLForSecurityApplicationGroupIdentifier:").ok()?;
+        let path_name = CString::new("path").ok()?;
+        let utf8_name = CString::new("UTF8String").ok()?;
         let cf_string = CFStringCreateWithCString(
             std::ptr::null_mut(),
             group.as_ptr(),
@@ -154,43 +173,44 @@ fn group_container_dir() -> Option<PathBuf> {
         if cf_string.is_null() {
             return None;
         }
-        let fm_class = objc_getClass(CString::new("NSFileManager").ok()?.as_ptr());
+        let fm_class = objc_getClass(class_name.as_ptr());
         if fm_class.is_null() {
             CFRelease(cf_string);
             return None;
         }
-        let file_manager = objc_msgSend(
-            fm_class,
-            sel_registerName(CString::new("defaultManager").ok()?.as_ptr()),
-        );
+        let default_manager_sel = sel_registerName(default_manager_name.as_ptr());
+        if default_manager_sel.is_null() {
+            CFRelease(cf_string);
+            return None;
+        }
+        let file_manager = send0(fm_class, default_manager_sel);
         if file_manager.is_null() {
             CFRelease(cf_string);
             return None;
         }
-        let container = objc_msgSend(
-            file_manager,
-            sel_registerName(
-                CString::new("containerURLForSecurityApplicationGroupIdentifier:")
-                    .ok()?
-                    .as_ptr(),
-            ),
-            cf_string,
-        );
+        let container_sel = sel_registerName(container_name.as_ptr());
+        if container_sel.is_null() {
+            CFRelease(cf_string);
+            return None;
+        }
+        let container = send1(file_manager, container_sel, cf_string);
         CFRelease(cf_string);
         if container.is_null() {
             return None;
         }
-        let path_obj = objc_msgSend(
-            container,
-            sel_registerName(CString::new("path").ok()?.as_ptr()),
-        );
+        let path_sel = sel_registerName(path_name.as_ptr());
+        if path_sel.is_null() {
+            return None;
+        }
+        let path_obj = send0(container, path_sel);
         if path_obj.is_null() {
             return None;
         }
-        let utf8 = objc_msgSend(
-            path_obj,
-            sel_registerName(CString::new("UTF8String").ok()?.as_ptr()),
-        ) as *const c_char;
+        let utf8_sel = sel_registerName(utf8_name.as_ptr());
+        if utf8_sel.is_null() {
+            return None;
+        }
+        let utf8 = send0(path_obj, utf8_sel) as *const c_char;
         if utf8.is_null() {
             return None;
         }
