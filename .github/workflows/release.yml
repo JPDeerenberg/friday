@@ -494,6 +494,13 @@ jobs:
       - name: Generate iOS project if missing
         run: if [ ! -d src-tauri/gen/apple ]; then pnpm tauri ios init --ci; fi
 
+      # project.yml is the source of truth (app + FridayWidget extension
+      # target); regenerate the committed .xcodeproj from it so changes to
+      # the widget target/entitlements actually reach the build.
+      - name: Regenerate Xcode project (xcodegen)
+        working-directory: src-tauri/gen/apple
+        run: xcodegen generate
+
       - name: Build unsigned IPA (Route A)
         run: bash scripts/build-ios-ipa.sh
 

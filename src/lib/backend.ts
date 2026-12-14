@@ -84,6 +84,24 @@ async function throwApiError(res: Response, fallback: string): Promise<never> {
   throw new WebApiError(res.status, message, errorRef(data), retryAfterMs(res));
 }
 
+/**
+ * Parse a successful response body as JSON, without ever leaking the raw
+ * `SyntaxError: JSON.parse: unexpected end of data` to the UI. 204 (and
+ * other empty successes, e.g. Magister DELETEs during sync cleanup) parse
+ * as `undefined`; an empty or malformed 200 body means the waking edge
+ * answered garbage, so it becomes a retryable 503 "server starting".
+ */
+export async function parseJsonResponse(res: Response): Promise<unknown> {
+  if (res.status === 204) return undefined;
+  const text = await res.text();
+  if (!text.trim()) throw new WebApiError(503, SERVER_STARTING_MESSAGE);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new WebApiError(503, SERVER_STARTING_MESSAGE);
+  }
+}
+
 /** Parse `Retry-After` (seconds or HTTP-date) into ms, if present. */
 function retryAfterMs(res: Response): number | undefined {
   const raw = res.headers.get("retry-after");
@@ -421,7 +439,7 @@ export class WebBackend implements Backend {
         }
         await throwApiError(res, `Inloggen mislukt (HTTP ${res.status})`);
       }
-      return (await res.json()) as PasswordLoginResult;
+      return (await parseJsonResponse(res)) as PasswordLoginResult;
     }
   }
 
@@ -628,7 +646,7 @@ export class WebBackend implements Backend {
     }
     if (!res.ok)
       await throwApiError(res, `Magister-verzoek mislukt (HTTP ${res.status})`);
-    return (await res.json()) as T;
+    return (await parseJsonResponse(res)) as T;
   }
 
   /**
@@ -673,7 +691,7 @@ export class WebBackend implements Backend {
     }
     if (!res.ok)
       await throwApiError(res, `Upload mislukt (HTTP ${res.status})`);
-    return (await res.json()) as T;
+    return (await parseJsonResponse(res)) as T;
   }
 
   async refresh(tokens: SessionTokens): Promise<SessionTokens> {
@@ -702,7 +720,7 @@ export class WebBackend implements Backend {
       throw new WebApiError(res.status, SERVER_STARTING_MESSAGE);
     if (!res.ok)
       await throwApiError(res, `Verversen mislukt (HTTP ${res.status})`);
-    const fresh = (await res.json()) as SessionTokens;
+    const fresh = (await parseJsonResponse(res)) as SessionTokens;
     // The server never learns personId on refresh; keep the browser's own.
     if (fresh.personId == null) fresh.personId = tokens.personId;
     return fresh;

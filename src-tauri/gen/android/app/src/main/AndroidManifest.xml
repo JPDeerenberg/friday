@@ -144,6 +144,16 @@
         <!-- Phase 8 home-screen widget: no periodic updates
              (updatePeriodMillis="0"); refreshed only from the existing
              SyncWorker path via WidgetUpdater. -->
+        <activity
+            android:name=".WidgetConfigActivity"
+            android:exported="true"
+            android:label="@string/widget_config_title"
+            android:theme="@style/Theme.friday">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
         <receiver
             android:name=".FridayWidgetProvider"
             android:exported="true"

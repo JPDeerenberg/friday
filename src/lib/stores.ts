@@ -153,6 +153,13 @@ export const DEFAULT_SETTINGS = {
   restoreHiddenGrades: true,
   // Spelletjes-pagina (Blackjack en speelbeurs).
   gamesEnabled: true,
+  // Widget sections shown in the snapshot (Android/iOS home-screen widgets).
+  // Grades stay off until explicitly enabled (and then only opened grades).
+  widgetLessons: true,
+  widgetHomework: true,
+  widgetTodos: true,
+  widgetXp: true,
+  widgetGrades: false,
   insufficientThreshold: 5.5,
   // SE (schoolexamen) herkenning: "auto" | "magister" | "off". Alleen deze
   // twee sleutels horen bij Task E — andere settings blijven onaangeroerd.
@@ -343,6 +350,13 @@ export function loadSettings() {
       merged.uiHaptics = (parsed as any).uiHaptics !== false;
       // Spelletjes staan standaard aan; alleen een expliciete false zet ze uit.
       merged.gamesEnabled = (parsed as any).gamesEnabled !== false;
+      // Widgets: sections default on; grades are opt-in only (fail-closed,
+      // matching the snapshot builder's hidden-grade gate).
+      merged.widgetLessons = (parsed as any).widgetLessons !== false;
+      merged.widgetHomework = (parsed as any).widgetHomework !== false;
+      merged.widgetTodos = (parsed as any).widgetTodos !== false;
+      merged.widgetXp = (parsed as any).widgetXp !== false;
+      merged.widgetGrades = (parsed as any).widgetGrades === true;
       // Desktop/web notifications. The interval choices match Settings;
       // anything else (old/corrupt storage) falls back to 15 minutes.
       merged.notifyEnabled = (parsed as any).notifyEnabled !== false;

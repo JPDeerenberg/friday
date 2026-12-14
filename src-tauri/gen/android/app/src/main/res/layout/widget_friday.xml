@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Phase 8 home-screen widget: RemoteViews only (no Glance, AGENTS.md §12).
-     Title + up to 6 pre-joined lines; all text is set from code. -->
+<!-- Medium (4x2 default) home-screen widget: title + up to 5 lines +
+     shortcut chips. RemoteViews only (no Glance, AGENTS.md §12). All text
+     is set from WidgetUpdater code; ids are shared with the small/large
+     layouts so the updater stays layout-agnostic. Long-press → "Widget
+     settings" (or the edit affordance) opens WidgetConfigActivity. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
@@ -27,8 +30,44 @@
         android:layout_marginTop="4dp"
         android:ellipsize="end"
         android:lineSpacingMultiplier="1.15"
-        android:maxLines="6"
+        android:maxLines="5"
         android:text="Open Friday voor je rooster"
         android:textColor="#DADADA"
         android:textSize="12sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/widget_btn_agenda"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/widget_chip"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:text="Agenda"
+            android:textColor="#C4B5FD"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/widget_btn_grades"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/widget_chip"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:text="Cijfers"
+            android:textColor="#C4B5FD"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
 </LinearLayout>

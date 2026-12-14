@@ -108,6 +108,93 @@ fn write_widget_snapshot_file(path: &Path, payload: &str) -> Result<(), String> 
     write_result
 }
 
+/// Shared App Group identifier for the iOS widget extension
+/// (`group.com.joris.friday` — see `gen/apple/project.yml` and both
+/// entitlements files). The extension reads `snapshot.json` from this
+/// group's container; the app writes it there in addition to its own
+/// `app_data_dir` copy.
+#[cfg(target_os = "ios")]
+const WIDGET_APP_GROUP: &str = "group.com.joris.friday";
+
+/// Resolve the App Group container directory via Foundation FFI
+/// (`NSFileManager.containerURL(forSecurityApplicationGroupIdentifier:)`).
+/// Returns `None` when the group is unavailable (entitlement missing under
+/// free-team signing, API failure) — callers treat that as best-effort.
+/// No objc2 dependency: raw runtime calls, null-checked at every step.
+#[cfg(target_os = "ios")]
+fn ios_group_container_dir() -> Option<PathBuf> {
+    use std::ffi::{c_char, c_void, CStr, CString};
+    #[link(name = "CoreFoundation")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *mut c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *mut c_void;
+        fn CFRelease(cf: *mut c_void);
+    }
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend(receiver: *mut c_void, sel: *mut c_void, ...) -> *mut c_void;
+    }
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    unsafe {
+        let group = CString::new(WIDGET_APP_GROUP).ok()?;
+        let cf_string = CFStringCreateWithCString(
+            std::ptr::null_mut(),
+            group.as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if cf_string.is_null() {
+            return None;
+        }
+        let fm_class = objc_getClass(CString::new("NSFileManager").ok()?.as_ptr());
+        if fm_class.is_null() {
+            CFRelease(cf_string);
+            return None;
+        }
+        let file_manager = objc_msgSend(
+            fm_class,
+            sel_registerName(CString::new("defaultManager").ok()?.as_ptr()),
+        );
+        if file_manager.is_null() {
+            CFRelease(cf_string);
+            return None;
+        }
+        let container = objc_msgSend(
+            file_manager,
+            sel_registerName(
+                CString::new("containerURLForSecurityApplicationGroupIdentifier:")
+                    .ok()?
+                    .as_ptr(),
+            ),
+            cf_string,
+        );
+        CFRelease(cf_string);
+        if container.is_null() {
+            return None;
+        }
+        let path_obj = objc_msgSend(
+            container,
+            sel_registerName(CString::new("path").ok()?.as_ptr()),
+        );
+        if path_obj.is_null() {
+            return None;
+        }
+        let utf8 = objc_msgSend(
+            path_obj,
+            sel_registerName(CString::new("UTF8String").ok()?.as_ptr()),
+        ) as *const c_char;
+        if utf8.is_null() {
+            return None;
+        }
+        Some(PathBuf::from(
+            CStr::from_ptr(utf8).to_string_lossy().into_owned(),
+        ))
+    }
+}
+
 /// Persist the serialized widget snapshot so the Android widget
 /// (`WidgetUpdater.kt`) can read it from `filesDir/snapshot.json`.
 /// `app` is injected by Tauri and never sent from JS.
@@ -116,7 +203,19 @@ pub fn write_widget_snapshot(app: AppHandle, payload: String) -> Result<(), Stri
     validate_widget_snapshot_payload(&payload)?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let path = widget_snapshot_path(&data_dir, cfg!(target_os = "android"));
-    write_widget_snapshot_file(&path, &payload)
+    write_widget_snapshot_file(&path, &payload)?;
+    #[cfg(target_os = "ios")]
+    {
+        // Best-effort second write into the shared App Group container for
+        // the WidgetKit extension. Missing group (free-team signing without
+        // the entitlement) leaves the widget on its placeholder; the app
+        // copy above already succeeded. Timeline refresh is the extension's
+        // own ~15-minute policy — no WidgetKit reload call from here.
+        if let Some(dir) = ios_group_container_dir() {
+            let _ = write_widget_snapshot_file(&dir.join(SNAPSHOT_FILENAME), &payload);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
