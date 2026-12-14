@@ -155,6 +155,40 @@
     { id: "todos", label: "Te doen (staat standaard uit)" },
   ];
 
+  // MCP (built-in loopback server; Rust `set_mcp_server` in mcp_server.rs).
+  let mcpStatus = $state<string | null>(null);
+  let mcpTokenVisible = $state(false);
+  let mcpCopied = $state(false);
+  function generateMcpToken(): string {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  function setMcpEnabled(v: boolean): void {
+    userSettings.update((s) => ({
+      ...s,
+      mcpEnabled: v,
+      mcpToken: v && !s.mcpToken ? generateMcpToken() : s.mcpToken,
+    }));
+    if (v) mcpTokenVisible = true;
+  }
+  async function refreshMcpStatus(): Promise<void> {
+    if (isWeb) {
+      mcpStatus =
+        "Alleen beschikbaar in de app (desktop/Android/iOS), niet in de webversie.";
+      return;
+    }
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const s = await invoke<{ running: boolean; address: string }>(
+        "get_mcp_server_status",
+      );
+      mcpStatus = s.running ? `Actief op ${s.address}` : "Uit";
+    } catch (e) {
+      mcpStatus = `Status ophalen mislukt: ${e}`;
+    }
+  }
+
   function patchSync(patch: Partial<SyncSettings>): void {
     syncSettings = { ...syncSettings, ...patch };
     saveSyncSettings(syncSettings);
@@ -3542,65 +3576,204 @@
                   </div>
                 {:else if section.isMcp}
                   <div class="space-y-4">
-                    <div
-                      class="glass p-6 rounded-m3-md border-primary-500/20 space-y-4"
-                    >
-                      <div>
-                        <p class="text-title-small text-gray-100">
-                          MCP-server voor AI-agents
-                        </p>
-                        <p class="text-body-medium text-gray-500 mt-1 leading-relaxed">
-                          Friday heeft een MCP-kern waarmee een AI-agent
-                          (bijv. Claude of een andere MCP-client) je Friday-data
-                          kan opvragen. De server is een aparte binary,
-                          <code>friday-mcp</code>, die standaard <b>uit</b>
-                          staat en alleen op desktop (Windows/macOS/Linux)
-                          draait.
-                        </p>
-                        <p class="text-body-medium text-gray-500 mt-3 leading-relaxed">
-                          <b class="text-gray-300">Status:</b> protocol, token-controle,
-                          scopes en het filter voor verborgen cijfers werken,
-                          maar tool-aanroepen zijn nog <b class="text-gray-300">niet aangesloten op de app</b>
-                          — een <code>tools/call</code> geeft nu “not wired” terug.
-                          Er is daarom nog geen schakelaar om MCP hier aan te
-                          zetten; dat volgt zodra de koppeling met de app er is.
+                    <div class="glass p-6 rounded-m3-md border-primary-500/20 space-y-5">
+                      <p class="text-body-medium text-gray-500 leading-relaxed">
+                        De MCP-server is <b class="text-gray-300">ingebouwd in Friday</b>:
+                        zet hem aan en Friday zelf beantwoordt MCP-aanroepen van
+                        je AI-agent op <code>http://127.0.0.1:4721/mcp</code>
+                        (alleen op dit apparaat, nooit via internet). Werkt in de
+                        desktop- en mobiele app; de webversie heeft geen lokale
+                        server en kan dit niet aanbieden.
+                      </p>
+
+                      <div class="flex items-center justify-between gap-4">
+                        <div>
+                          <p class="text-title-small text-gray-100">
+                            MCP-server inschakelen
+                          </p>
+                          <p class="text-label-medium text-gray-500 mt-1">
+                            {#if isWeb}
+                              Niet beschikbaar in de webversie — gebruik de
+                              desktop- of mobiele app.
+                            {:else}
+                              Start de ingebouwde server op 127.0.0.1:4721.
+                            {/if}
+                          </p>
+                        </div>
+                        <Switch
+                          checked={$userSettings.mcpEnabled === true}
+                          disabled={isWeb}
+                          onCheckedChange={setMcpEnabled}
+                          ariaLabel="MCP-server inschakelen"
+                        />
+                      </div>
+
+                      <div class="flex items-center justify-between gap-4">
+                        <div>
+                          <p class="text-title-small text-gray-100">
+                            Schrijftoegang voor tools
+                          </p>
+                          <p class="text-label-medium text-gray-500 mt-1">
+                            Sta tools toe die iets wijzigen (bijv. een
+                            afspraak maken of een bericht sturen). Standaard
+                            uit: alleen lezen.
+                          </p>
+                        </div>
+                        <Switch
+                          checked={$userSettings.mcpAllowWrite === true}
+                          disabled={isWeb}
+                          onCheckedChange={(v) =>
+                            userSettings.update((s) => ({
+                              ...s,
+                              mcpAllowWrite: v,
+                            }))}
+                          ariaLabel="Schrijftoegang voor MCP-tools"
+                        />
+                      </div>
+
+                      <div class="space-y-2">
+                        <p class="text-title-small text-gray-100">Token</p>
+                        <div class="flex flex-wrap items-center gap-2">
+                          <code class="min-w-0 flex-1 truncate rounded-m3-sm bg-surface-900 px-3 py-2.5 text-label-large text-gray-200">
+                            {#if $userSettings.mcpToken}
+                              {mcpTokenVisible
+                                ? $userSettings.mcpToken
+                                : "•".repeat(24)}
+                            {:else}
+                              (nog geen token)
+                            {/if}
+                          </code>
+                          {#if $userSettings.mcpToken}
+                            <Button
+                              variant="tonal"
+                              size="sm"
+                              onclick={() =>
+                                (mcpTokenVisible = !mcpTokenVisible)}
+                            >
+                              {mcpTokenVisible ? "Verberg" : "Toon"}
+                            </Button>
+                            <Button
+                              variant="tonal"
+                              size="sm"
+                              onclick={() => {
+                                userSettings.update((s) => ({
+                                  ...s,
+                                  mcpToken: generateMcpToken(),
+                                }));
+                                mcpTokenVisible = true;
+                              }}
+                            >
+                              Vernieuw
+                            </Button>
+                          {:else}
+                            <Button
+                              variant="tonal"
+                              size="sm"
+                              disabled={isWeb}
+                              onclick={() =>
+                                userSettings.update((s) => ({
+                                  ...s,
+                                  mcpToken: generateMcpToken(),
+                                }))}
+                            >
+                              Genereer token
+                            </Button>
+                          {/if}
+                        </div>
+                        <p class="text-label-medium text-gray-500">
+                          Dit token hoort alleen in je MCP-client op dit
+                          apparaat. Friday stuurt het nooit naar Magister of
+                          de web-api.
                         </p>
                       </div>
-                      {#if isWeb || isAndroidApp}
-                        <p class="text-body-medium text-gray-500 leading-relaxed">
-                          Op web en Android kun je dit niet aanzetten: de
-                          <code>friday-mcp</code> binary is desktop-only. Bouw
-                          hem op je computer met de commando's hieronder.
+
+                      <div class="space-y-2">
+                        <div class="flex items-center justify-between gap-3">
+                          <p class="text-title-small text-gray-100">Status</p>
+                          <Button
+                            variant="text"
+                            size="sm"
+                            onclick={refreshMcpStatus}
+                          >
+                            Vernieuw
+                          </Button>
+                        </div>
+                        <p class="text-body-medium text-gray-400 tabular-nums">
+                          {mcpStatus ??
+                            "Nog niet opgehaald — klik op Vernieuw."}
                         </p>
-                      {/if}
+                      </div>
                     </div>
+
                     <div class="glass p-6 rounded-m3-md border-white/5 space-y-4">
                       <div>
                         <p class="text-title-small text-gray-100">
-                          Zelf bouwen en testen
+                          Je MCP-client koppelen
                         </p>
                         <p class="text-body-medium text-gray-500 mt-1 leading-relaxed">
-                          Bouw de stdio-server vanuit de repo en koppel je
-                          MCP-client eraan met een eigen token
-                          (<code>params._auth_token</code>). Lezen kan altijd
-                          met de juiste scope; schrijven vraagt daarnaast de
-                          <code>allow_write</code>-vlag. Verborgen cijfers gaan
-                          nooit naar buiten.
+                          Voeg dit toe aan de configuratie van je MCP-client
+                          (bijv. Claude Desktop):
                         </p>
                       </div>
                       <pre
-                        class="overflow-x-auto rounded-m3-sm bg-surface-900 p-3 text-label-medium text-gray-300">cd src-tauri
-cargo build --release --features mcp --bin friday-mcp</pre>
-                      <p class="text-body-medium text-gray-500 leading-relaxed">
-                        Volledige uitleg (scopes, tools, audit-log en
-                        veiligheid):
+                        class="overflow-x-auto rounded-m3-sm bg-surface-900 p-3 text-label-medium text-gray-300">{JSON.stringify(
+                        {
+                          mcpServers: {
+                            friday: {
+                              url: "http://127.0.0.1:4721/mcp",
+                              headers: {
+                                Authorization: `Bearer ${$userSettings.mcpToken || "<token>"}`,
+                              },
+                            },
+                          },
+                        },
+                        null,
+                        2,
+                      )}</pre>
+                      <div class="flex items-center gap-2">
+                        <Button
+                          variant="tonal"
+                          size="sm"
+                          disabled={!$userSettings.mcpToken}
+                          onclick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(
+                                JSON.stringify(
+                                  {
+                                    mcpServers: {
+                                      friday: {
+                                        url: "http://127.0.0.1:4721/mcp",
+                                        headers: {
+                                          Authorization: `Bearer ${$userSettings.mcpToken}`,
+                                        },
+                                      },
+                                    },
+                                  },
+                                  null,
+                                  2,
+                                ),
+                              );
+                              mcpCopied = true;
+                              setTimeout(() => (mcpCopied = false), 2000);
+                            } catch {}
+                          }}
+                        >
+                          {mcpCopied ? "Gekopieerd" : "Kopieer configuratie"}
+                        </Button>
                         <a
                           href="https://github.com/JPDeerenberg/friday/blob/main/docs/MCP.md"
                           target="_blank"
                           rel="noreferrer"
-                          class="text-primary-300 underline decoration-primary-300/40 underline-offset-2 hover:text-primary-200"
-                          >docs/MCP.md</a
+                          class="text-label-large text-primary-300 underline decoration-primary-300/40 underline-offset-2 hover:text-primary-200"
+                          >Volledige MCP-documentatie</a
                         >
+                      </div>
+                      <p class="text-label-medium text-gray-500 leading-relaxed">
+                        Alleen-lezen tools werken altijd met een geldig token;
+                        wijzigende tools vereisen hierboven de
+                        schrijftoegang. Verborgen cijfers gaan nooit naar
+                        buiten: alleen cijfers die je zelf als kaart geopend
+                        hebt zijn zichtbaar voor de MCP-client.
                       </p>
                     </div>
                   </div>
