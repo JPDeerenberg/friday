@@ -88,7 +88,7 @@ These are documented so the status is honest and searchable; do not expect them 
 - **Winget (planned):** Friday is not in Winget yet. The GitHub installer is the supported Windows channel; it is unsigned, so SmartScreen shows a warning (see above).
 - **macOS (available, ad-hoc):** every Release ships a universal (Intel + Apple silicon) `.dmg`, ad-hoc signed and **not notarized**. macOS 15+ may block the first launch; use _System Settings → Privacy & Security → Open Anyway_ after a blocked attempt (the old Control-click bypass no longer works), or `xattr -dr com.apple.quarantine /Applications/Friday.app`. See [macOS](#macos--dmg-download-ad-hoc-not-notarized) below.
 - **Flathub (planned):** the Flathub app ID will be `nl.fridayapp.Friday` (the Android ID stays `com.joris.friday`). Flathub builds from source and needs `--share=network`, `--socket=wayland`, `--socket=fallback-x11`, `--device=dri` and `--talk-name=org.freedesktop.secrets` so the OS keyring works in the sandbox. Not submitted yet.
-- **iPhone/iPad (available, sideload):** an unsigned native IPA is built by the Release workflow and published as the `friday-ios-unsigned-ipa` Actions artifact; sign it with [Sideloadly](https://sideloadly.io/) on a Mac with a free Apple ID (~7-day expiry, max ~3 sideloaded apps). The PWA via Safari → _Share → Add to Home Screen_ remains the no-Mac alternative (iOS web push only works for installed PWAs on iOS 16.4+, with no background sync or widgets). See [iPhone/iPad native app](#iphoneipad-native-app--unsigned-ipa-via-sideloadly) below.
+- **iPhone/iPad (available, sideload):** an unsigned native IPA is built by the Release workflow and attached to each GitHub Release (also kept as the `friday-ios-unsigned-ipa` Actions artifact); sign it with [Sideloadly](https://sideloadly.io/) on a Mac with a free Apple ID (~7-day expiry, max ~3 sideloaded apps). The PWA via Safari → _Share → Add to Home Screen_ remains the no-Mac alternative (iOS web push only works for installed PWAs on iOS 16.4+, with no background sync or widgets). See [iPhone/iPad native app](#iphoneipad-native-app--unsigned-ipa-via-sideloadly) below.
 - **32-bit Android:** no `armeabi-v7a` APK. Only arm64 phones are supported.
 
 ## Self-hosting
@@ -136,7 +136,7 @@ Not verified beyond the CI build: tokens use the OS keychain/keyring on desktop 
 
 ## iPhone/iPad native app — unsigned IPA via Sideloadly
 
-There is a native iOS build, but it is **unsigned by design**: the Release workflow's `build-ios` job (verified 2026-12-13, run 49181272694, 9m42s) builds `Friday-<version>.ipa` with `pnpm tauri ios build --target aarch64 --debug --no-sign` and uploads it as the **`friday-ios-unsigned-ipa` workflow artifact** (Actions tab → the Release run → Artifacts; GitHub sign-in may be required to download artifacts). Tauri packs `Payload/Friday.app` into the IPA. You re-sign it on a Mac with Sideloadly and a free Apple ID (checklist below). The PWA via Safari remains the supported no-Mac alternative.
+There is a native iOS build, but it is **unsigned by design**: the Release workflow's `build-ios` job (verified 2026-12-13, run 49181272694, 9m42s) builds `Friday-<version>.ipa` with `pnpm tauri ios build --target aarch64 --debug --no-sign` and attaches it to the GitHub Release as `Friday-<version>.ipa` (also kept as the `friday-ios-unsigned-ipa` workflow artifact). Tauri packs `Payload/Friday.app` into the IPA. You re-sign it on a Mac with Sideloadly and a free Apple ID (checklist below). The PWA via Safari remains the supported no-Mac alternative.
 
 Known limitations of the sideloaded native app (from the Phase 0 source inspection; re-check on your device):
 
@@ -156,7 +156,7 @@ Verify each against your own account/device at signing time:
 
 ### Sideloadly checklist
 
-1. Download `Friday-<version>.ipa` from the Release workflow run's `friday-ios-unsigned-ipa` artifact (see above), and install [Sideloadly](https://sideloadly.io/) on the Mac. Connect the iPhone by cable (same machine/account you will sign with).
+1. Download `Friday-<version>.ipa` from the GitHub Release (see above), and install [Sideloadly](https://sideloadly.io/) on the Mac. Connect the iPhone by cable (same machine/account you will sign with).
 2. On the iPhone, enable **Developer Mode** (_Settings → Privacy & Security → Developer Mode_).
 3. In Sideloadly, select the IPA, sign in with your (free) Apple ID, and install. Watch for App ID quota errors — if signing fails on quota, free up an old App ID/app rather than retrying blindly.
 4. On the iPhone, trust the developer profile: _Settings → General → VPN & Device Management_ → trust your Apple ID profile.
@@ -187,7 +187,7 @@ bash scripts/build-ios-ipa.sh --help
 ### CI (`.github/workflows/release.yml`)
 
 - **`build-macos`** (`macos-15`): installs Node/pnpm/Rust (both `apple-darwin` targets), runs `scripts/build-mac.sh`, and attaches the universal `.dmg` to the draft GitHub release created by `create-release`. Ad-hoc signed, not notarized — first launch on another Mac needs the quarantine step described above. Verified green in run 49181272694 (18m22s).
-- **`build-ios`** (`macos-15`): installs Node/pnpm/Rust (both `apple-ios` targets) plus `xcodegen`, `cocoapods`, and `libimobiledevice` via Homebrew; generates the iOS project with `pnpm tauri ios init --ci` only if `src-tauri/gen/apple` is absent (it is committed, so the shipped project is used); then runs `scripts/build-ios-ipa.sh` (Route A). There is no skip gate — a broken build fails the job. On success the unsigned IPA is uploaded **as a workflow artifact only** (`friday-ios-unsigned-ipa`, with `if-no-files-found: error`) — deliberately not a release asset, because it is unsigned until Sideloadly re-signs it. Download it from the workflow run's Artifacts section, then follow the Sideloadly checklist above (roughly 7-day re-signing, at most ~3 sideloaded apps). Verified green in run 49181272694 (9m42s); the produced `Friday-2.26.0.ipa` was inspected locally (Payload structure, bundle `com.joris.friday`, version 2.26.0, no embedded provisioning profile).
+- **`build-ios`** (`macos-15`): installs Node/pnpm/Rust (both `apple-ios` targets) plus `xcodegen`, `cocoapods`, and `libimobiledevice` via Homebrew; generates the iOS project with `pnpm tauri ios init --ci` only if `src-tauri/gen/apple` is absent (it is committed, so the shipped project is used); then runs `scripts/build-ios-ipa.sh` (Route A). There is no skip gate — a broken build fails the job. On success the unsigned IPA is uploaded **both as a workflow artifact** (`friday-ios-unsigned-ipa`, with `if-no-files-found: error`) **and as a release asset** on the draft release, because it is unsigned until Sideloadly re-signs it — users grab it from the release page like every other platform asset. Then follow the Sideloadly checklist above (roughly 7-day re-signing, at most ~3 sideloaded apps). Verified green in run 49181272694 (9m42s); the produced `Friday-2.26.0.ipa` was inspected locally (Payload structure, bundle `com.joris.friday`, version 2.26.0, no embedded provisioning profile).
 
 ## Universal links (AASA)
 
