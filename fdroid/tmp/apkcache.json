@@ -2388,7 +2388,7 @@
     "added": 1796926996.414421
   },
   "friday_22600.apk": {
-    "hash": "07197bcb75f36633d980bb48cdcad34c038b20585e50b534c402fea4426e22c7",
+    "hash": "b3316cdbab4bbe592965cb4c0dfc1ba45ace7f257df93bf2d1ddcd493c3a13da",
     "hashType": "sha256",
     "uses-permission": [
       [
@@ -2456,8 +2456,8 @@
     ],
     "sig": "4ce727eccd89c0bef16a0dfad1f8fe33",
     "signer": "a78c487208a97ffb2dadf9a69bdec2a6c0050b2f99ef528ed43a01dd5c5687a3",
-    "size": 17911103,
+    "size": 17923671,
     "apkName": "friday_22600.apk",
-    "added": 1797206484.840682
+    "added": 1797206484.0
   }
 }
