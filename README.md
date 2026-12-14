@@ -32,14 +32,14 @@
 - **Overal.** Windows, Linux, macOS, Android, iPhone (via Sideloadly) en de webversie/PWA.
 
 <p align="center">
-  <img src="docs/img/demo-dashboard-mobile.png" alt="Friday-dashboard met rooster en cijfers" width="240" />
-  <img src="docs/img/demo-cijfers-mobile.png" alt="Cijfers als kaarten" width="240" />
-  <img src="docs/img/demo-pack-reveal-mobile.png" alt="Een pakketje cijfers openen" width="240" />
+  <img src="docs/img/friday-dashboard.png" alt="Friday-dashboard met rooster en cijfers" width="240" />
+  <img src="docs/img/friday-agenda.png" alt="Friday-agenda met lessen" width="240" />
+  <img src="docs/img/friday-cijfers.png" alt="Cijfers als kaarten" width="240" />
 </p>
 <p align="center">
-  <img src="docs/img/demo-vrienden-mobile.png" alt="Vrienden en gedeelde tussenuren" width="240" />
-  <img src="docs/img/demo-wrapped-mobile.png" alt="Friday Wrapped" width="240" />
-  <img src="docs/img/demo-plan-mobile.png" alt="Friday's Plan" width="240" />
+  <img src="docs/img/friday-berichten.png" alt="Berichten uit Magister" width="240" />
+  <img src="docs/img/friday-vrienden.png" alt="Vrienden: zien wanneer jullie samen vrij zijn" width="240" />
+  <img src="docs/img/friday-instellingen.png" alt="Instellingen" width="240" />
 </p>
 
 ## Installeren
@@ -124,14 +124,8 @@ An open-source Magister client for your timetable, grades, messages and homework
 - **Everywhere.** Windows, Linux, macOS, Android, iPhone (via Sideloadly) and the web version/PWA.
 
 <p align="center">
-  <img src="docs/img/demo-dashboard-mobile.png" alt="Friday-dashboard met rooster en cijfers" width="240" />
-  <img src="docs/img/demo-cijfers-mobile.png" alt="Cijfers als kaarten" width="240" />
-  <img src="docs/img/demo-pack-reveal-mobile.png" alt="Een pakketje cijfers openen" width="240" />
-</p>
-<p align="center">
-  <img src="docs/img/demo-vrienden-mobile.png" alt="Vrienden en gedeelde tussenuren" width="240" />
-  <img src="docs/img/demo-wrapped-mobile.png" alt="Friday Wrapped" width="240" />
-  <img src="docs/img/demo-plan-mobile.png" alt="Friday's Plan" width="240" />
+  <img src="docs/img/friday-taken.png" alt="Your own todo list" width="240" />
+  <img src="docs/img/friday-beurs.png" alt="The XP stock market game with charts" width="240" />
 </p>
 
 ### Install
