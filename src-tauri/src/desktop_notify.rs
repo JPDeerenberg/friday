@@ -41,9 +41,53 @@ pub fn get_started_hidden(state: State<'_, DesktopNotifyState>) -> bool {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
+    use tauri::{Emitter, Manager};
+
+    // JS timers can be throttled in a hidden webview. Rust emits a tick every
+    // minute; the TS engine applies the user's 15-minute (or other) throttle.
+    // Spawned FIRST and unconditionally: a tray failure (e.g. a desktop
+    // environment without StatusNotifier support) must not kill the app
+    // startup or starve the tick — the tray is best-effort below.
+    let ticker = app.handle().clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let _ = ticker.emit("notify-tick", "timer");
+        }
+    });
+
+    if let Err(e) = setup_tray(app) {
+        log::warn!("[Notify] tray setup failed, continuing without tray: {e}");
+    }
+
+    // Close-to-tray is off by default; the frontend sets it from userSettings.
+    let handle = app.handle().clone();
+    if let Some(window) = app.get_webview_window("main") {
+        window.on_window_event(move |event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = handle.state::<DesktopNotifyState>();
+                if state.close_to_tray.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                }
+            }
+        });
+    }
+
+    Ok(())
+}
+
+/// Tray icon + menu. Best-effort: callers log and continue on failure (some
+/// Linux desktop environments have no usable StatusNotifier host).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    use tauri::{Emitter, Manager};
+    use tauri::Emitter;
 
     let open = MenuItem::with_id(app, "open", "Openen", true, None::<&str>)?;
     let sync = MenuItem::with_id(app, "sync", "Nu synchroniseren", true, None::<&str>)?;
@@ -80,35 +124,6 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
         tray = tray.icon(icon.clone());
     }
     tray.build(app)?;
-
-    // Close-to-tray is off by default; the frontend sets it from userSettings.
-    let handle = app.handle().clone();
-    if let Some(window) = app.get_webview_window("main") {
-        window.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let state = handle.state::<DesktopNotifyState>();
-                if state.close_to_tray.load(Ordering::Relaxed) {
-                    api.prevent_close();
-                    if let Some(window) = handle.get_webview_window("main") {
-                        let _ = window.hide();
-                    }
-                }
-            }
-        });
-    }
-
-    // JS timers can be throttled in a hidden webview. Rust emits a tick every
-    // minute; the TS engine applies the user's 15-minute (or other) throttle.
-    let ticker = app.handle().clone();
-    tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
-            let _ = ticker.emit("notify-tick", "timer");
-        }
-    });
-
     Ok(())
 }
 

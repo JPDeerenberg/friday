@@ -117,9 +117,13 @@ Every Release ships `Friday_<version>_universal.dmg` (Intel + Apple silicon), bu
 2. If macOS blocks the launch, open _System Settings → Privacy & Security_ and choose **Open Anyway** (macOS 15+; the old Control-click → Open bypass no longer works). Terminal alternative: `xattr -dr com.apple.quarantine /Applications/Friday.app`.
 3. Log in and smoke-test dashboard → grades → calendar once.
 
+### macOS widget
+
+The DMG build embeds a desktop widget (`FridayMacWidget.appex` inside `Friday.app`) when the build machine has xcodegen + full Xcode; `scripts/build-mac.sh` skips it with a warning otherwise (CI always builds it, strictly). To add it on your Mac: install `Friday.app` in `/Applications`, then Notification Center (click the date/time at the top-right) → _Edit Widgets_ → **Friday**. **Caveat:** shipped DMGs are ad-hoc signed with no Apple team, so macOS may not register the widget, or may not let it read the shared App Group container (it then shows "Open Friday voor je rooster", or doesn't appear at all) — reliable widget registration needs a team-signed build. Windows/Linux have no equivalent widget (tray + notifications instead). Details and the full build flow: [WIDGETS.md](WIDGETS.md).
+
 ### Build it yourself on a Mac
 
-Prerequisites: Node 22+, pnpm 9+, stable Rust (`rustup default stable`) with `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Full Xcode is not required for the desktop target.
+Prerequisites: Node 22+, pnpm 9+, stable Rust (`rustup default stable`) with `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Full Xcode is not required for the desktop target (embedding the macOS widget additionally wants `brew install xcodegen` + full Xcode, and is skipped with a warning without them).
 
 ```bash
 pnpm install

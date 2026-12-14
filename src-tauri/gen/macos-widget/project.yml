@@ -1,0 +1,49 @@
+# Standalone XcodeGen project for the macOS desktop widget extension.
+#
+# scripts/build-mac.sh runs `xcodegen generate` here, builds the
+# FridayMacWidget app-extension with xcodebuild, copies the resulting
+# .appex into Friday.app/Contents/PlugIns/, and only then ad-hoc signs
+# (deep, then per-bundle entitlements) and rebuilds the DMG so the shipped
+# DMG contains the widget. Embedding is best-effort locally (a missing
+# xcodegen/xcodebuild or a build failure prints a loud warning and the
+# plain app+DMG still ship); the Release workflow's build-macos job sets
+# FRIDAY_REQUIRE_MAC_WIDGET=1 so CI compile-verifies this target.
+#
+# The extension reads the same snapshot.json from the shared App Group
+# container (group.com.joris.friday) as the iOS widget in
+# src-tauri/gen/apple/FridayWidget/. Keep the Swift snapshot model in
+# sync with that file.
+name: FridayMacWidget
+options:
+  bundleIdPrefix: com.joris.friday
+  deploymentTarget:
+    macOS: "15.0"
+configs:
+  Debug: debug
+  Release: release
+targets:
+  FridayMacWidget:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: FridayMacWidget
+    info:
+      path: FridayMacWidget/Info.plist
+    entitlements:
+      path: FridayMacWidget/FridayMacWidget.entitlements
+    settings:
+      base:
+        PRODUCT_NAME: FridayMacWidget
+        PRODUCT_BUNDLE_IDENTIFIER: com.joris.friday.macwidget
+        SWIFT_VERSION: "5.0"
+        # Universal to match the universal Tauri app the .appex is embedded
+        # into (scripts/build-mac.sh also passes these to xcodebuild).
+        ARCHS: [arm64, x86_64]
+        VALID_ARCHS: "arm64 x86_64"
+        ONLY_ACTIVE_ARCH: "NO"
+        GENERATE_INFOPLIST_FILE: "NO"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+    scheme:
+      environmentVariables:
+        RUST_BACKTRACE: full
+        RUST_LOG: info

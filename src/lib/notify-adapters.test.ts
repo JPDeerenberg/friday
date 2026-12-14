@@ -274,6 +274,47 @@ test("desktop: focus is the fallback when no action is delivered", async () => {
   assert.equal(targets.length, 1);
 });
 
+test("desktop: a rejected sendNotification is reported as an error, not success", async () => {
+  const plugin: DesktopPluginApi = {
+    async isPermissionGranted() {
+      return true;
+    },
+    async requestPermission() {
+      return "granted";
+    },
+    async sendNotification() {
+      throw new Error("notification daemon unreachable");
+    },
+  };
+  const adapter = createDesktopAdapter({ plugin });
+  const result = await adapter.show(EVENT);
+  assert.equal(result.shown, false);
+  assert.equal(result.reason, "error");
+  assert.match(result.error ?? "", /daemon unreachable/);
+});
+
+test("desktop: a rejected permission check is an error, not a silent refusal", async () => {
+  let sent = 0;
+  const plugin: DesktopPluginApi = {
+    async isPermissionGranted() {
+      throw new Error("notification.is_permission_granted not allowed");
+    },
+    async requestPermission() {
+      throw new Error("notification.request_permission not allowed");
+    },
+    sendNotification() {
+      sent++;
+    },
+  };
+  const adapter = createDesktopAdapter({ plugin });
+  assert.equal(await adapter.permission(), "unsupported");
+  const result = await adapter.show(EVENT);
+  assert.equal(result.shown, false);
+  assert.equal(result.reason, "error");
+  assert.match(result.error ?? "", /not allowed/);
+  assert.equal(sent, 0);
+});
+
 test("desktop: denied permission does not call sendNotification", async () => {
   let sent = 0;
   const plugin: DesktopPluginApi = {

@@ -757,11 +757,17 @@
         notifyTestResult = {
           ok: false,
           text:
-            result.reason === "permission"
-              ? "Meldingen zijn geblokkeerd. Zet ze aan met de knop hierboven."
-              : result.reason === "unsupported" && isIOSDevice
-                ? "Meldingen worden op iPhone en iPad nog niet ondersteund."
-                : `Melding niet verstuurd (${result.reason ?? "onbekend"}).`,
+            result.reason === "error"
+              ? `Melding niet verstuurd: ${result.error ?? "onbekende fout"}.`
+              : result.reason === "permission"
+                ? notifyPermission === "denied"
+                  ? "Meldingen zijn geblokkeerd. Zet ze aan met de knop hierboven."
+                  : "Meldingen staan nog niet aan. Zet ze aan met de knop hierboven en probeer opnieuw."
+                : result.reason === "unsupported" && isIOSDevice
+                  ? "Meldingen worden op iPhone en iPad nog niet ondersteund."
+                  : result.reason === "unsupported"
+                    ? "Deze omgeving ondersteunt geen meldingen (de meldingsplugin is niet beschikbaar)."
+                    : `Melding niet verstuurd (${result.reason ?? "onbekend"}).`,
         };
       } else {
         notifyTestResult = { ok: true, text: "Testmelding verstuurd." };

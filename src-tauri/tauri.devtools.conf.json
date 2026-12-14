@@ -5,17 +5,22 @@
       "capabilities": [
         {
           "identifier": "devtools-mcp",
-          "description": "Dev-only: grants the MCP automation bridge (agent tooling) access to the webview. Only usable together with `--features devtools`, which is the only build that links tauri-plugin-mcp-bridge; release builds never see this capability because the merged config is only passed by `pnpm dev:tools`.",
+          "description": "Dev-only: grants the MCP automation bridge (agent tooling) access to the webview. Only usable together with `--features devtools`, which is the only build that links tauri-plugin-mcp-bridge; release builds never see this capability because the merged config is only passed by `pnpm dev:tools`. NOTE: defining `capabilities` in config disables the capability files in src-tauri/capabilities/, so their permissions (default.json + desktop.json: log, notification, autostart, window allows) are restated here — keep the two in sync.",
           "windows": ["main", "magister-login"],
           "permissions": [
             "mcp-bridge:default",
             "core:default",
             "opener:default",
             "dialog:default",
+            "log:default",
             "deep-link:default",
             "core:window:allow-create",
             "core:window:allow-close",
-            "core:window:allow-show"
+            "core:window:allow-show",
+            "core:window:allow-set-focus",
+            "core:window:allow-unminimize",
+            "notification:default",
+            "autostart:default"
           ]
         }
       ]
