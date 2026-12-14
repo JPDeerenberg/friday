@@ -8,9 +8,10 @@ has actually opened.
 
 | Platform | Status |
 | --- | --- |
-| Android | Implemented in `src-tauri/gen/android/` (RemoteViews, see below). **Not compile-verified** — no Android SDK build was run for this change; verify with the usual `pnpm tauri android build` before shipping. |
-| iOS / macOS | **Not implemented.** There is no `src-tauri/gen/apple/` and no Xcode on the development machine (verified in Phase 0), so no WidgetKit extension exists yet. Plan below; do not hand-edit generated Xcode project files — create the extension target in Xcode when one is available. |
-| Snapshot writer (TS → `snapshot.json`) | **TODO.** `buildWidgetSnapshot` exists and is tested, but nothing writes the file yet (out of scope for the Phase 8 Android change). Until a writer lands, the Android widget shows its placeholder lines. |
+| Android | Implemented in `src-tauri/gen/android/` (RemoteViews, see below), including size-adaptive layouts (small/medium/large) and a per-widget configure screen (long-press → widget settings). Compile-verified by the Release workflow's Android job. |
+| iOS | WidgetKit extension (`FridayWidget`, systemSmall/Medium/Large) in `src-tauri/gen/apple/`, reading the same `snapshot.json` from the shared App Group container (`group.com.joris.friday`). Compile-verified by the Release workflow's iOS job (`--no-sign`); on-device behavior under free-team sideload signing (App Group provisioning) is **not yet verified** — see the iOS section. |
+| macOS | **No widget.** The desktop app has no WidgetKit extension target (Tauri desktop bundles are not Xcode projects); use the in-app dashboard/tray instead. |
+| Snapshot writer (TS → `snapshot.json`) | Implemented: the Dashboard calls `writeWidgetSnapshot` (`widget-snapshot-writer.ts`) whenever dashboard data loads; the Rust `write_widget_snapshot` command persists it (Android `filesDir`, iOS also the App Group container). Sections are gated by **Instellingen → Widgets**; grades additionally require the explicit opt-in there and only ever contain opened grades. |
 
 ## The snapshot contract
 
@@ -62,6 +63,17 @@ dependency, no new native/JS weight against the 20 MB APK budget.
 | `…/res/xml/widget_friday_info.xml` | Provider metadata: `updatePeriodMillis="0"`, 4×2 cells, resizable. |
 | `AndroidManifest.xml` | `.FridayWidgetProvider` receiver with the `APPWIDGET_UPDATE` filter. |
 
+Customization (per widget): long-press the placed widget → widget settings
+(or the launcher's edit affordance) opens `WidgetConfigActivity`
+(`android:configure`), where the user toggles lessen/huiswerk/taken/planblok/
+level+XP/cijfers (alleen geopende; default uit) and a light background, per
+widget id (`friday_widget_prefs`). `WidgetUpdater.refreshWidget` applies
+those choices plus a size bucket (small ≤2 lines, medium 5 lines + Agenda/
+Cijfers shortcut chips, large 9 lines + chips) derived from the widget's
+current `AppWidgetOptions`. The app-wide **Instellingen → Widgets** toggles
+gate what enters the snapshot in the first place (belt and braces: a section
+must be enabled in both places to show).
+
 Refresh model — **no new scheduler** (AGENTS.md §6): `updatePeriodMillis="0"`
 turns off the system's periodic widget updates entirely. The single trigger is
 one line in the existing sync path, `WidgetUpdater.refresh(applicationContext)`
@@ -76,52 +88,50 @@ extra (`target_page=calendar`, consumed once by
 `MainActivity.rememberNotificationTap`) via an immutable `PendingIntent` —
 the same pattern as `NotificationHelper`.
 
-Still to wire (next step, deliberately not in this change): the TS/Rust writer
-that calls `buildWidgetSnapshot(...)` + `serializeWidgetSnapshot(...)` and
-stores the result at `filesDir/snapshot.json` whenever the dashboard data
-changes. Until then `WidgetUpdater` paints placeholder lines
-("Open Friday voor je rooster") and does nothing else.
+The TS/Rust writer is wired: the Dashboard calls
+`writeWidgetSnapshot(...)` whenever dashboard data loads (gated by
+Instellingen → Widgets), the Rust `write_widget_snapshot` command stores
+`filesDir/snapshot.json` atomically, and the existing sync path repaints via
+`WidgetUpdater.refresh`. Before the first dashboard load (or with the file
+absent) the widget paints the placeholder line ("Open Friday voor je
+rooster").
 
-## iOS / macOS plan (needs Xcode + a signing decision)
+## iOS — WidgetKit extension (implemented, sideload signing caveat)
 
-Prerequisite: a Mac with Xcode. `src-tauri/gen/apple/` does not exist yet;
-`pnpm tauri ios init` (or opening the generated project) is where the widget
-extension target gets created **in Xcode** — never by hand-editing the
-generated `project.pbxproj`.
+Implemented as described in the original plan, with these concrete choices:
 
-Intended design, mirroring Android so only one snapshot format exists:
+1. **Extension target** `FridayWidget` in `src-tauri/gen/apple/project.yml`
+   (XcodeGen is the source of truth; CI runs `xcodegen generate` before the
+   iOS build) with a `StaticConfiguration` timeline provider in
+   `systemSmall` / `systemMedium` / `systemLarge`. It decodes the shared
+   `snapshot.json` (Codable mirror) and renders `Text` views only — no
+   network, tokens, or Magister calls from the extension, ever. Tap opens
+   the app via the `friday://` scheme.
+2. **App Group** `group.com.joris.friday` (entitlements on both targets).
+   The app writes the same snapshot into the group container from Rust
+   (`write_widget_snapshot` → Foundation FFI
+   `containerURL(forSecurityApplicationGroupIdentifier:)`), best-effort: if
+   the group is unavailable the write is skipped and the widget keeps its
+   placeholder.
+3. **Reloads:** timeline policy `.after(now + 15 min)` — WidgetKit budgets
+   reloads, and there is no reload API called from the app side (deliberately
+   no fragile WidgetCenter FFI). Expect up to ~15 minutes of staleness.
+4. **macOS:** no widget (see Status table).
 
-1. **WidgetKit extension target** (`FridayWidgets`) with a `StaticConfiguration`
-   timeline provider in the families `systemSmall` / `systemMedium`.
-2. **App Group** (e.g. `group.com.joris.friday`) shared between app and
-   extension. The app writes the same `snapshot.json` into the group
-   container; the extension's timeline provider only decodes it (Codable
-   mirror of the schema above) and renders `Text` views. No network, no
-   tokens, no Magister calls from the extension — ever.
-3. **Reloads** via `WidgetCenter.shared.reloadAllTimelines()` called from the
-   same single sync path that rewrites the snapshot (the iOS analogue of the
-   `SyncWorker` hook). No extension-side timers beyond WidgetKit's own
-   budget; entries carry the snapshot's `generatedAt` so stale data is obvious.
-4. Tap opens the app (default `Link`/`widgetURL` to the app), landing on the
-   calendar — matching Android's behaviour.
-
-### Sideloading / App-ID quota risk (decide before building)
+### Sideloading / App-ID quota risk (unchanged, still applies)
 
 - A widget extension is a **separate target with its own App ID**, and the
   App Group identifier consumes further provisioning quota.
-- Under a **free** Apple ID / sideloading (AltStore, SideStore, Xcode free
-  provisioning), App IDs are capped (weekly-reset quotas, installs expiring
-  after 7 days, and App Groups are restricted/unavailable in free
-  provisioning profiles). In practice the widget extension + App Group are
-  likely to either not register or eat the quota needed by the main app —
-  i.e. sideloaded iOS widgets are fragile by construction, and a broken
-  7-day expiry will silently blank the widget.
-- **Fallback (recommended until there is a paid account):** ship widgets on
-  **macOS and Android only**, and point iOS users at the web/PWA build
-  (fridayapp.nl), which needs no signing at all. Revisit iOS widgets only
-  with a **paid Apple Developer Program** membership, where App Groups and
-  long-lived provisioning are routine — at that point the plan above applies
-  unchanged, including the shared `snapshot.json`.
+- Under a **free** Apple ID / sideloading (Sideloadly, AltStore, SideStore,
+  Xcode free provisioning), App Groups may not provision at all: the
+  `--no-sign` CI build compiles, but a free-team-signed install can fail to
+  register the group (widget then shows its placeholder forever) or eat the
+  App-ID quota the main app needs. Installs also expire after ~7 days.
+- If the group/container does not resolve on your device, the widget cannot
+  read data — that is expected under free signing, not a bug to chase.
+  Long-lived, reliable App Groups want a **paid Apple Developer Program**
+  membership. Until then the PWA (fridayapp.nl → Add to Home Screen) remains
+  the zero-signing iPhone route.
 
 ## Verification checklist (when toolchains are available)
 

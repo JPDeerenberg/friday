@@ -12,7 +12,7 @@
   import Icon from "#lib/components/Icon.svelte";
   import BlackjackCard from "#lib/components/BlackjackCard.svelte";
   import { currentPage, userSettings } from "#lib/stores.ts";
-  import { quests } from "#lib/quests-store.ts";
+  import { awardXp, quests, spendXp } from "#lib/quests-store.ts";
   import {
     getMotionMode,
     prefersReducedMotion,
@@ -41,7 +41,7 @@
 
   const STOCKS_KEY = "friday_stocks_v1";
   const BEURS_DISCLAIMER =
-    "Speelgeld in XP, geen beleggingsadvies. Koersen (in euro's) worden 1-op-1 omgezet naar XP en komen automatisch binnen als slotkoers van de vorige beursdag; handelen kan alleen tegen zo'n opgehaalde koers — zelf een koers invoeren kan niet.";
+    "Je handelt met je echte Friday-XP — hetzelfde saldo als bij Blackjack en cijferkaarten. Koersen (in euro's) tellen 1-op-1 als XP per aandeel en komen automatisch binnen als slotkoers van de vorige beursdag; handelen kan alleen tegen zo'n opgehaalde koers — zelf een koers invoeren kan niet. Kopen rondt af naar hele XP omhoog, verkopen naar beneden.";
 
   function localTodayKey(date = new Date()): string {
     const year = date.getFullYear();
@@ -75,6 +75,8 @@
   interface StoredStocks {
     portfolio: PortfolioState;
     quotes: Record<string, StoredQuote[]>;
+    /** One-time migration marker: fake Beurs-cash converted to real XP. */
+    xpUnified?: boolean;
   }
 
   function sanitizePortfolio(value: unknown): PortfolioState {
@@ -156,10 +158,12 @@
       const parsed = JSON.parse(raw) as {
         portfolio?: unknown;
         quotes?: unknown;
+        xpUnified?: unknown;
       };
       return {
         portfolio: sanitizePortfolio(parsed.portfolio),
         quotes: sanitizeQuotes(parsed.quotes),
+        xpUnified: parsed.xpUnified === true,
       };
     } catch {
       return defaultStocks();
@@ -168,10 +172,39 @@
 
   let stocks = $state<StoredStocks>(loadStocks());
 
-  function updateStocks(next: StoredStocks): void {
-    stocks = next;
-    writeLocal(STOCKS_KEY, JSON.stringify(next));
+  // One-time XP unification: the Beurs used to keep a separate fake cash
+  // wallet. Trades now spend/award the REAL Friday XP (same ledger as
+  // Blackjack and grade cards), so convert the stored fake cash into real
+  // XP exactly once (kind "migration" counts as earned), then zero it.
+  // Fresh installs get the same 10.000 XP starting stake as before, as XP.
+  if (!stocks.xpUnified) {
+    try {
+      const grantXp = Math.floor(
+        stocks.portfolio.cashMicro / MICRO_PER_EURO,
+      );
+      if (grantXp > 0)
+        awardXp(grantXp, { kind: "migration", ref: "beurs-start" });
+    } catch {
+      // Ledger unavailable (tests/demo edge): still zero the fake wallet so
+      // the hero never double-counts cash + balance.
+    }
+    stocks = {
+      ...stocks,
+      xpUnified: true,
+      portfolio: { ...stocks.portfolio, cashMicro: 0 },
+    };
+    writeLocal(STOCKS_KEY, JSON.stringify(stocks));
   }
+
+  function updateStocks(next: StoredStocks): void {
+    // xpUnified is sticky: partial update objects must never resurrect the
+    // fake wallet or re-trigger the migration grant.
+    stocks = { ...next, xpUnified: true };
+    writeLocal(STOCKS_KEY, JSON.stringify(stocks));
+  }
+
+  /** Real Friday XP balance (micro-XP) — the Beurs wallet IS this balance. */
+  const xpBalanceMicro = $derived(($quests.xp ?? 0) * MICRO_PER_EURO);
 
   /**
    * Beurs amounts are XP, not euros: fetched EUR closes are taken 1-op-1 as
@@ -262,7 +295,7 @@
     "stale-quote": "Deze koers is te oud. Vernieuw eerst de koersen.",
     "invalid-amount": "Vul een geldig bedrag in.",
     "below-min-position": "Kopen kan vanaf 50 XP per keer.",
-    "insufficient-cash": "Niet genoeg speelgeld in kas.",
+    "insufficient-cash": "Niet genoeg XP. Verdien eerst meer XP met cijfers of Blackjack.",
     "too-many-positions":
       "Je hebt al 5 verschillende aandelen. Verkoop er eerst een.",
     "exceeds-position-limit":
@@ -310,28 +343,49 @@
     if (!quote) return;
     const amountMicro = parseEuroToMicro(stockAmount);
     if (!amountMicro) {
-      stockError = "Vul een bedrag in euro's in, bijvoorbeeld 100.";
+      stockError = "Vul een XP-bedrag in, bijvoorbeeld 100.";
       return;
     }
     const qtyMicro = qtyMicroForAmount(amountMicro, quote.priceMicro);
     const opts = { nowMs: Date.now() };
+    // stocks.ts validates against a cashMicro wallet; feed it the REAL XP
+    // balance (micro-XP) so limits/insufficient-funds use the same money as
+    // Blackjack and grades. The stored portfolio keeps cashMicro 0 — the
+    // ledger is the wallet now. Settlement in whole XP: buys round up,
+    // sells round down (see BEURS_DISCLAIMER).
+    const walletPortfolio: PortfolioState = {
+      ...stocks.portfolio,
+      cashMicro: xpBalanceMicro,
+    };
     if (kind === "buy") {
-      const result = buyStock(stocks.portfolio, quote, qtyMicro, opts);
+      const result = buyStock(walletPortfolio, quote, qtyMicro, opts);
       if (!result.ok) {
         stockError = stockReasonText[result.reason];
         return;
       }
-      // The quote came from the stored fetched series, so quotes are unchanged.
-      updateStocks({ portfolio: result.state, quotes: stocks.quotes });
+      const costXp = Math.ceil(result.costMicro / MICRO_PER_EURO);
+      if (!spendXp(costXp, { kind: "stock_buy", ref: "beurs" })) {
+        stockError = stockReasonText["insufficient-cash"];
+        return;
+      }
+      updateStocks({
+        portfolio: { ...result.state, cashMicro: 0 },
+        quotes: stocks.quotes,
+      });
       stockMessage = `Gekocht voor ${formatXp(result.costMicro)}: ${formatShares(result.qtyMicro)} aandelen ${result.ticker}.`;
     } else {
-      const result = sellStock(stocks.portfolio, quote, qtyMicro, opts);
+      const result = sellStock(walletPortfolio, quote, qtyMicro, opts);
       if (!result.ok) {
         stockError = stockReasonText[result.reason];
         return;
       }
-      // The quote came from the stored fetched series, so quotes are unchanged.
-      updateStocks({ portfolio: result.state, quotes: stocks.quotes });
+      const proceedsXp = Math.floor(result.proceedsMicro / MICRO_PER_EURO);
+      if (proceedsXp > 0)
+        awardXp(proceedsXp, { kind: "stock_sell", ref: "beurs" });
+      updateStocks({
+        portfolio: { ...result.state, cashMicro: 0 },
+        quotes: stocks.quotes,
+      });
       const pnl =
         result.pnlMicro > 0
           ? `winst ${formatXp(result.pnlMicro)}`
@@ -407,7 +461,7 @@
 
   const positions = $derived(positionSummaries(stocks.portfolio, latestPrices));
   const totalValueMicro = $derived(
-    stocks.portfolio.cashMicro +
+    xpBalanceMicro +
       positions.reduce((sum, pos) => sum + pos.valueMicro, 0),
   );
   const investedMicro = $derived(
@@ -426,7 +480,7 @@
   );
   const cashPct = $derived(
     totalValueMicro > 0
-      ? Math.round((stocks.portfolio.cashMicro / totalValueMicro) * 100)
+      ? Math.round((xpBalanceMicro / totalValueMicro) * 100)
       : 0,
   );
   const investedPct = $derived(
@@ -567,7 +621,7 @@
     const segs = [
       {
         label: "XP in kas",
-        micro: stocks.portfolio.cashMicro,
+        micro: xpBalanceMicro,
         color: ALLOC_COLORS[0],
       },
       ...positions.map((pos, i) => ({
@@ -618,7 +672,7 @@
 
   /** "Alles" = the whole selected position's value, or all cash when none is held. */
   const allesMicro = $derived(
-    selectedPosition ? selectedPosition.valueMicro : stocks.portfolio.cashMicro,
+    selectedPosition ? selectedPosition.valueMicro : xpBalanceMicro,
   );
   const quickAmountChips = $derived([
     { label: "10 XP", value: "10" },
@@ -857,7 +911,7 @@
               >
                 <p class="text-label-medium text-gray-400">XP in kas</p>
                 <p class="text-title-medium text-gray-100 tabular-nums">
-                  {formatXp(stocks.portfolio.cashMicro)}
+                  {formatXp(xpBalanceMicro)}
                 </p>
                 <p class="text-body-small text-gray-500 tabular-nums">
                   {cashPct}%

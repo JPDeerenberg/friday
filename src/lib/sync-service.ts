@@ -27,6 +27,10 @@ import {
   getCalendarEvents,
 } from "./api.ts";
 import { getAiConfig, setAiConfig, type AiConfig } from "./ai.ts";
+import {
+  isServerStartingError,
+  SERVER_STARTING_MESSAGE,
+} from "./backend.ts";
 import { userSettings, letterScan } from "./stores.ts";
 import { friends } from "./friends-store.ts";
 import { sanitizeState } from "./friends-state.ts";
@@ -1095,7 +1099,11 @@ export async function runSync(
       saveSyncSettings(settings);
       syncStatus.set({
         state: "error",
-        message: `Sync mislukt: ${err}`,
+        // Waking free-tier instance (incl. empty/garbled edge responses):
+        // show the friendly Dutch message, never a raw SyntaxError.
+        message: isServerStartingError(err)
+          ? SERVER_STARTING_MESSAGE
+          : `Sync mislukt: ${err}`,
         at: Date.now(),
         lastResult: null,
       });

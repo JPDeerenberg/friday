@@ -6,5 +6,9 @@
 	<array>
 		<string>applinks:fridayapp.nl</string>
 	</array>
+	<key>application-groups</key>
+	<array>
+		<string>group.com.joris.friday</string>
+	</array>
 </dict>
 </plist>

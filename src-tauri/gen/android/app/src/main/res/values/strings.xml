@@ -2,4 +2,14 @@
     <string name="app_name">Friday</string>
     <string name="main_activity_title">Friday</string>
     <string name="widget_description">Volgende les, toetsen en huiswerk</string>
+    <string name="widget_config_title">Friday-widget instellen</string>
+    <string name="widget_config_hint">Kies wat deze widget toont. Dit geldt alleen voor deze widget; meer widgets kun je elk anders instellen.</string>
+    <string name="widget_cfg_lessons">Lessen</string>
+    <string name="widget_cfg_homework">Huiswerk</string>
+    <string name="widget_cfg_todos">Taken</string>
+    <string name="widget_cfg_plan">Volgend planblok</string>
+    <string name="widget_cfg_xp">Level en XP in de kop</string>
+    <string name="widget_cfg_grades">Cijfers (alleen geopende)</string>
+    <string name="widget_cfg_light">Lichte achtergrond</string>
+    <string name="widget_cfg_done">Opslaan</string>
 </resources>

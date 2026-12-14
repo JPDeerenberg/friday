@@ -1533,6 +1533,52 @@
       isSync: true,
     },
     {
+      id: "mcp",
+      title: "MCP (AI-agents)",
+      description:
+        "Koppel een MCP-client aan Friday via de friday-mcp binary (desktop).",
+      isMcp: true,
+    },
+    {
+      id: "widgets",
+      title: "Widgets",
+      description:
+        "Kies wat er op je beginscherm-widgets staat (Android en iPhone). Op Android kun je dit per widget verder aanpassen bij het plaatsen.",
+      settings: [
+        {
+          id: "widgetLessons",
+          label: "Lessen",
+          description: "Eerstvolgende lessen met tijd en lokaal.",
+          type: "toggle",
+        },
+        {
+          id: "widgetHomework",
+          label: "Huiswerk",
+          description: "Openstaand huiswerk dat binnenkort af moet.",
+          type: "toggle",
+        },
+        {
+          id: "widgetTodos",
+          label: "Taken",
+          description: "Je openstaande taken (Te doen) met deadline.",
+          type: "toggle",
+        },
+        {
+          id: "widgetXp",
+          label: "Level en XP",
+          description: "Je huidige level en XP-saldo in de widgetkop.",
+          type: "toggle",
+        },
+        {
+          id: "widgetGrades",
+          label: "Cijfers (alleen geopende)",
+          description:
+            "Toon alleen cijfers die je al geopend hebt als kaart. Verborgen cijfers komen nooit in de widget. Standaard uit.",
+          type: "toggle",
+        },
+      ],
+    },
+    {
       id: "algemeen",
       title: "Algemeen",
       settings: [
@@ -3487,6 +3533,70 @@
                         )}
                       </p>
                     {/if}
+                  </div>
+                {:else if section.isMcp}
+                  <div class="space-y-4">
+                    <div
+                      class="glass p-6 rounded-m3-md border-primary-500/20 space-y-4"
+                    >
+                      <div>
+                        <p class="text-title-small text-gray-100">
+                          MCP-server voor AI-agents
+                        </p>
+                        <p class="text-body-medium text-gray-500 mt-1 leading-relaxed">
+                          Friday heeft een MCP-kern waarmee een AI-agent
+                          (bijv. Claude of een andere MCP-client) je Friday-data
+                          kan opvragen. De server is een aparte binary,
+                          <code>friday-mcp</code>, die standaard <b>uit</b>
+                          staat en alleen op desktop (Windows/macOS/Linux)
+                          draait.
+                        </p>
+                        <p class="text-body-medium text-gray-500 mt-3 leading-relaxed">
+                          <b class="text-gray-300">Status:</b> protocol, token-controle,
+                          scopes en het filter voor verborgen cijfers werken,
+                          maar tool-aanroepen zijn nog <b class="text-gray-300">niet aangesloten op de app</b>
+                          — een <code>tools/call</code> geeft nu “not wired” terug.
+                          Er is daarom nog geen schakelaar om MCP hier aan te
+                          zetten; dat volgt zodra de koppeling met de app er is.
+                        </p>
+                      </div>
+                      {#if isWeb || isAndroidApp}
+                        <p class="text-body-medium text-gray-500 leading-relaxed">
+                          Op web en Android kun je dit niet aanzetten: de
+                          <code>friday-mcp</code> binary is desktop-only. Bouw
+                          hem op je computer met de commando's hieronder.
+                        </p>
+                      {/if}
+                    </div>
+                    <div class="glass p-6 rounded-m3-md border-white/5 space-y-4">
+                      <div>
+                        <p class="text-title-small text-gray-100">
+                          Zelf bouwen en testen
+                        </p>
+                        <p class="text-body-medium text-gray-500 mt-1 leading-relaxed">
+                          Bouw de stdio-server vanuit de repo en koppel je
+                          MCP-client eraan met een eigen token
+                          (<code>params._auth_token</code>). Lezen kan altijd
+                          met de juiste scope; schrijven vraagt daarnaast de
+                          <code>allow_write</code>-vlag. Verborgen cijfers gaan
+                          nooit naar buiten.
+                        </p>
+                      </div>
+                      <pre
+                        class="overflow-x-auto rounded-m3-sm bg-surface-900 p-3 text-label-medium text-gray-300">cd src-tauri
+cargo build --release --features mcp --bin friday-mcp</pre>
+                      <p class="text-body-medium text-gray-500 leading-relaxed">
+                        Volledige uitleg (scopes, tools, audit-log en
+                        veiligheid):
+                        <a
+                          href="https://github.com/JPDeerenberg/friday/blob/main/docs/MCP.md"
+                          target="_blank"
+                          rel="noreferrer"
+                          class="text-primary-300 underline decoration-primary-300/40 underline-offset-2 hover:text-primary-200"
+                          >docs/MCP.md</a
+                        >
+                      </p>
+                    </div>
                   </div>
                 {:else}
                   <div class="space-y-2">

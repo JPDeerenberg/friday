@@ -1,14 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Phase 8 widget metadata. updatePeriodMillis="0" is deliberate (AGENTS.md §6):
+  Home-screen widget metadata. updatePeriodMillis="0" is deliberate (AGENTS.md §6):
   the OS must NOT periodically wake the widget. Refreshes are driven solely by
   the existing SyncWorker path (WidgetUpdater.refresh).
+  minWidth/minHeight match the 4x2 target cells (250x110dp): smaller values
+  make some launchers refuse to offer the widget in the picker at all.
+  android:configure opens WidgetConfigActivity directly after placement (and
+  via the widget's edit affordance), where the user picks sections/theme for
+  that specific widget instance.
 -->
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:configure="com.joris.friday.WidgetConfigActivity"
     android:description="@string/widget_description"
     android:initialLayout="@layout/widget_friday"
+    android:maxResizeHeight="400dp"
+    android:maxResizeWidth="500dp"
     android:minHeight="110dp"
-    android:minWidth="180dp"
+    android:minWidth="250dp"
+    android:previewLayout="@layout/widget_friday"
     android:resizeMode="horizontal|vertical"
     android:targetCellHeight="2"
     android:targetCellWidth="4"

@@ -48,6 +48,7 @@
     xpLedger,
   } from "#lib/quests-store.ts";
   import { levelInfo } from "#lib/cards.ts";
+  import { loadTodos, todos } from "#lib/todos-store.ts";
   import {
     collectWidgetSnapshotInput,
     writeWidgetSnapshot,
@@ -369,18 +370,41 @@
       weekStats = data.weekStats;
       lastDashboardSuccessAt = Date.now();
       try {
-        void writeWidgetSnapshot(
-          collectWidgetSnapshotInput({
-            lessons: data.heroEvents,
-            homeworkDue: data.tomorrowAssignments,
-            grades: data.latestGrades,
-            openedGradeIds: get(gradeRevealState).opened,
-            quests: get(quests),
-            level: levelInfo(
-              earnedXp(get(quests), entriesForSeason(get(xpLedger), get(quests).season)),
-            ).level,
-          }),
-        );
+        // Widget sections are gated by Instellingen → Widgets. Grades stay
+        // off unless explicitly enabled (and then only opened grade ids —
+        // the builder + collector both fail closed on unrevealed grades).
+        const ws = get(userSettings);
+        void (async () => {
+          if (ws.widgetTodos !== false) {
+            try {
+              await loadTodos();
+            } catch {}
+          }
+          void writeWidgetSnapshot(
+            collectWidgetSnapshotInput({
+              lessons:
+                ws.widgetLessons === false ? undefined : data.heroEvents,
+              homeworkDue:
+                ws.widgetHomework === false
+                  ? undefined
+                  : data.tomorrowAssignments,
+              todos: ws.widgetTodos === false ? undefined : get(todos),
+              grades: data.latestGrades,
+              openedGradeIds: get(gradeRevealState).opened,
+              showGradesInWidgets: ws.widgetGrades === true,
+              quests: ws.widgetXp === false ? null : get(quests),
+              level:
+                ws.widgetXp === false
+                  ? null
+                  : levelInfo(
+                      earnedXp(
+                        get(quests),
+                        entriesForSeason(get(xpLedger), get(quests).season),
+                      ),
+                    ).level,
+            }),
+          );
+        })();
       } catch {
         // Widget-snapshot is best-effort; never break the dashboard load.
       }

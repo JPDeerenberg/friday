@@ -70,6 +70,7 @@ targets:
         EXCLUDED_ARCHS[sdk=iphoneos*]: x86_64
       groups: [app]
     dependencies:
+      - target: FridayWidget
       - framework: libapp.a
         embed: false
       - sdk: CoreGraphics.framework
@@ -87,3 +88,39 @@ targets:
         outputFiles:
           - $(SRCROOT)/Externals/x86_64/${CONFIGURATION}/libapp.a
           - $(SRCROOT)/Externals/arm64/${CONFIGURATION}/libapp.a
+  # Home-screen widget extension (WidgetKit). Reads snapshot.json from the
+  # shared App Group container (group.com.joris.friday), written by the app
+  # via the Rust write_widget_snapshot command. NOTE: regenerating this
+  # project requires `xcodegen generate` in src-tauri/gen/apple — CI runs it
+  # before the iOS build so this file stays the source of truth.
+  FridayWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: FridayWidget
+    info:
+      path: FridayWidget/Info.plist
+      properties:
+        CFBundleShortVersionString: 2.26.0
+        CFBundleVersion: "2.26.0"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FridayWidgetBundle
+    entitlements:
+      path: FridayWidget/FridayWidget.entitlements
+      properties:
+        application-groups:
+          - group.com.joris.friday
+    settings:
+      base:
+        PRODUCT_NAME: FridayWidget
+        PRODUCT_BUNDLE_IDENTIFIER: com.joris.friday.widget
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_BITCODE: false
+        ARCHS: [arm64]
+        VALID_ARCHS: arm64
+    scheme:
+      environmentVariables:
+        RUST_BACKTRACE: full
+        RUST_LOG: info
