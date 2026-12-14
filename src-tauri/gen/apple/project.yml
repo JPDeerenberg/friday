@@ -51,8 +51,8 @@ targets:
           - UIInterfaceOrientationPortrait
         UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationPortrait
-        CFBundleShortVersionString: 2.26.0
-        CFBundleVersion: "2.26.0"
+        CFBundleShortVersionString: 2.26.1
+        CFBundleVersion: "2.26.1"
     entitlements:
       path: friday_iOS/friday_iOS.entitlements
     scheme:
@@ -101,8 +101,8 @@ targets:
     info:
       path: FridayWidget/Info.plist
       properties:
-        CFBundleShortVersionString: 2.26.0
-        CFBundleVersion: "2.26.0"
+        CFBundleShortVersionString: 2.26.1
+        CFBundleVersion: "2.26.1"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FridayWidgetBundle
