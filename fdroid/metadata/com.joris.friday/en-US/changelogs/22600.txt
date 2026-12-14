@@ -1,0 +1,18 @@
+De grote update: een eerlijk XP-systeem, nieuwe pagina's en Friday op Mac en iPhone.
+
+### Nieuw
+
+- **Te doen-pagina.** Maak je eigen taaklijst met deadlines, herhalingen en subtaken. Synchroniseren met je andere apparaten staat standaard uit; je zet het zelf aan in Instellingen → Synchronisatie.
+- **Spelletjes en de Beurs.** Speel Rekensprint en Memory voor XP, naast Blackjack. In de Beurs beleg je speel-XP in echte aandelenkoersen (geen echt geld) — met een dagelijkse limiet zodat spelletjes nooit je cijfers-XP verdringen.
+- **Friday's Plan kan nu ook zonder AI.** Sleep blokken zelf in je week, of laat Friday automatisch studietijd inplannen voor je toetsen. In Instellingen kies je hoeveel Friday zelf mag doen: niks, voorstellen, of automatisch. Blokken die Friday zelf maakt, kun je gewoon aanpassen of weghalen.
+- **Meer manieren om een cijfer te openen.** Schudden, een kluiscode draaien, een gokkast, een ei kraken of slingeren — kies je eigen stijl in Instellingen → Cijfers, of laat Friday per cijfer wisselen. Je zeldzaamheid en XP blijven altijd hetzelfde.
+- **Voorspel je cijfer (staat standaard uit).** Raad eerst je cijfer en verdien een kleine bonus als je er dichtbij zit. In Cijfers kun je met "Onthul alles" alle verborgen cijfers in één keer openen.
+- **XP is nu eerlijk bijgehouden.** Friday bewaart een XP-boekhouding: je niveau gaat nooit meer omlaag als je XP verliest met Blackjack of op de Beurs. De datum op je apparaat kan niet meer vals spelen met dagelijkse missies, en in Instellingen zie je waarom je XP ooit is veranderd als er iets raar lijkt.
+- **Friday op Mac en iPhone.** Er is nu een macOS-app en een iPhone-build (via Sideloadly zelf ondertekenen, zie de installatiepagina). In de releasebouwsels op GitHub staan ze onder het concept-release-automaatje.
+- **Bestanden delen op iPhone werkt weer.** Exporteren en bijlagen downloaden openen nu het echte iPhone-deelmenu in plaats van stilletjes in de app te verdwijnen.
+
+### Opgelost
+
+- **iPhone-weergave netjes gemaakt.** Knoppen en vensters staan niet meer onder de home-indicator of de navigatiebalk, de weektitel in Friday's Plan is weer leesbaar en de app blijft in staande stand.
+- **Cijfertelling op het dashboard klopt weer** met het aantal verborgen cijfers in Cijfers.
+- Diverse kleine verbeteringen aan meldingen-instellingen op iPhone en het openen van Magister in de browser.
