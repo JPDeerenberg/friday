@@ -160,6 +160,12 @@ export const DEFAULT_SETTINGS = {
   widgetTodos: true,
   widgetXp: true,
   widgetGrades: false,
+  // Built-in MCP server (Instellingen → MCP). The token is Friday-local
+  // config and never goes to Magister or the web-api. Off until enabled;
+  // the server only binds 127.0.0.1 and is unavailable in the web build.
+  mcpEnabled: false,
+  mcpToken: "",
+  mcpAllowWrite: false,
   insufficientThreshold: 5.5,
   // SE (schoolexamen) herkenning: "auto" | "magister" | "off". Alleen deze
   // twee sleutels horen bij Task E — andere settings blijven onaangeroerd.
@@ -357,6 +363,12 @@ export function loadSettings() {
       merged.widgetTodos = (parsed as any).widgetTodos !== false;
       merged.widgetXp = (parsed as any).widgetXp !== false;
       merged.widgetGrades = (parsed as any).widgetGrades === true;
+      merged.mcpEnabled = (parsed as any).mcpEnabled === true;
+      merged.mcpAllowWrite = (parsed as any).mcpAllowWrite === true;
+      merged.mcpToken =
+        typeof (parsed as any).mcpToken === "string"
+          ? (parsed as any).mcpToken
+          : "";
       // Desktop/web notifications. The interval choices match Settings;
       // anything else (old/corrupt storage) falls back to 15 minutes.
       merged.notifyEnabled = (parsed as any).notifyEnabled !== false;

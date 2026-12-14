@@ -1,10 +1,12 @@
-# Friday MCP (Phase 7.1 core)
+# Friday MCP (Phase 7.1 core + built-in HTTP server)
 
-Status: **protocol/auth/filter core + stdio launcher binary, default OFF,
-tool dispatch not wired, nothing wired into the running app.** This document
-describes what exists in `src-tauri/src/mcp/` and `src-tauri/src/bin/friday-mcp.rs`
-(behind the `mcp` Cargo feature) and what is explicitly a next step. Nothing
-here changes the default build, `client.rs`, or the stateless `web-api`.
+Status: **built-in loopback HTTP server in the app (`127.0.0.1:4721`, enable
+via Settings → MCP) with real `tools/call` dispatch for all 39 tools; the
+protocol/auth/filter core in `src-tauri/src/mcp/` is now always compiled
+(inert until started) and the stdio launcher binary remains for development
+behind the `mcp` Cargo feature (its dispatch is still `-32003` — it has no app
+to run against).** Desktop/Android/iOS native builds only; never the web
+build. Nothing here touches `client.rs` or the stateless `web-api`.
 
 ## Architecture
 
@@ -19,7 +21,8 @@ MCP client ── JSON-RPC lines ──▶ friday-mcp binary (stdio launcher)
                                 └─ filter.rs  hidden-grade egress filter
                                       │
                                       ▼
-                              tool dispatch ──▶ NOT WIRED (next step)
+                              tool dispatch ──▶ mcp_server.rs (built-in HTTP)
+                                              └─▶ NOT WIRED on stdio (-32003)
 ```
 
 - `McpServer::handle_line` is pure and testable: one JSON-RPC line in, one
@@ -41,7 +44,7 @@ MCP client ── JSON-RPC lines ──▶ friday-mcp binary (stdio launcher)
 | `initialize`            | Auth required; echoes the client's `protocolVersion` (default `2025-03-26`), returns `friday-mcp` serverInfo |
 | `ping`                  | Auth required; returns `{}`                                                                                  |
 | `tools/list`            | Auth required; lists only tools the token may call (scope + write flag)                                      |
-| `tools/call`            | Authorizes + audits, then errors `-32003` "not wired" — no dispatch yet                                      |
+| `tools/call`            | Authorizes + audits, then dispatches in the built-in HTTP server (stdio core still `-32003`); tool execution errors return MCP `isError: true` content |
 | notifications (no `id`) | No response, no dispatch                                                                                     |
 | anything else           | `-32601` method not found (after auth)                                                                       |
 
@@ -50,10 +53,10 @@ method not found, `-32602` invalid params (unknown tool), `-32001`
 unauthorized, `-32002` forbidden (scope or write denied), `-32003` tool
 dispatch not wired in this build.
 
-`tools/list` entries carry `name`, an (currently empty) `description`, an
-empty-object `inputSchema`, read/destructive hints, and the extensions
-`x-friday-pack` / `x-friday-scopes`. Descriptions and real schemas are a
-next step (parse `shared/ai-spec/tools.json` like `ai/spec.rs` does).
+`tools/list` entries (built-in HTTP server) carry `name`, `description` and a
+real `inputSchema` from `shared/ai-spec/tools.json` (via `ai::spec`), plus
+read/destructive hints and the extensions `x-friday-pack` / `x-friday-scopes`.
+The stdio core still emits empty descriptions/schemas.
 
 ## Token and scopes
 
@@ -122,14 +125,25 @@ it. JSON-shaped payloads use `filter_hidden_grades_json`
 authorizations and denied requests. By construction it cannot hold
 arguments, content, or tokens — there are no such fields.
 
-## Loopback / HTTP (next step, not implemented)
+## Loopback / HTTP (built-in server, `src-tauri/src/mcp_server.rs`)
 
-There is **no HTTP transport and no listener** in this build. Prepared for
-it: `LOOPBACK_BIND = "127.0.0.1"` (bind only there, never `0.0.0.0`),
-`is_loopback_host` / `validate_host_header` (Host-header check for
-DNS-rebinding defence) and `is_loopback_addr` for peer checks. The stdio
-loop is the only transport present, wired to stdin/stdout by the
-`friday-mcp` launcher; no socket transport exists yet.
+Hand-rolled HTTP/1.1 over a tokio `TcpListener` bound to `127.0.0.1:4721`
+only (no new dependencies; one request per connection). Routes: `GET /health`
+→ `200 {"status":"ok"}` unauthenticated; `POST /mcp` → JSON-RPC (bodies over
+1 MiB → `413`); everything else `404`. Auth is `Authorization: Bearer <token>`;
+a missing/wrong token gets HTTP `401` with a JSON-RPC `-32001` body, and a
+non-loopback `Host` header (DNS-rebinding defence) gets `403`/`-32002`.
+Lifecycle commands: `set_mcp_server(enabled, token, allow_write, personId,
+openedGradeIds)`, `get_mcp_server_status()` → `{running, address}`,
+`update_mcp_config(...)` (hot-update without rebinding). An enabled server
+grants all scopes to the configured token; writes additionally need the
+Settings toggle. Dispatch reuses the Magister command paths/DTOs, the AI
+executor for `list_files`/`read_attachment_text`/`download_file`/
+`calculate_grade_scenario`, the managed AI-notes/AI-schedule states, and
+`filter_hidden_grades` with the opened-grade set from config (fail-closed:
+empty set drops all grade values). Plan tools use default plan settings —
+frontend plan settings are not part of the MCP contract. The stdio loop
+below remains the development transport.
 
 ## “App must be running” data
 
@@ -142,28 +156,27 @@ authorization, filtering and audit only. Desktop Rust-owned data (e.g. AI
 notes in `ai_notes.json`) is the exception a future dispatcher may read
 directly.
 
-## Enabling (for development/tests)
+## Enabling
 
-The feature is off by default; default builds are byte-for-byte the same
-code paths as before (the module is `#[cfg(feature = "mcp")]`-gated in
-`lib.rs`).
+In the app: **Settings → MCP** (native builds only) — generates/stores the
+token locally, toggles `allow_write`, and starts/stops the server; the
+opened-grade set from grade-reveal is passed through for the grade filter.
+For development/tests:
 
 ```bash
 cd src-tauri
-cargo check --lib                  # default: unchanged
-cargo check --lib --features mcp   # compile the MCP core
-cargo test --lib --features mcp mcp # unit tests: auth, scopes, filter, RPC
+cargo check --lib                  # default build incl. built-in server
+cargo check --lib --features mcp   # + stdio core feature (binary below)
+cargo test --lib mcp               # unit tests: core + HTTP server (default build)
 ```
 
-A runnable stdio server exists (next section); dispatch to the existing
-commands is the next step after that.
+The stdio launcher binary is described in the last section.
 
 ## Security limits (honest list)
 
-- No dispatch: even an authorized `tools/call` cannot read or change data
-  in this build (`-32003`).
-- No network transport: nothing listens on a socket (stdio launcher only);
-  stdio token-in-params is a bootstrap mechanism with logging caveats above.
+- Built-in HTTP dispatch is live, but the stdio binary still cannot dispatch
+  (`-32003`); stdio token-in-params is a bootstrap mechanism with logging
+  caveats above. Plan tools ignore the frontend plan settings (defaults).
 - Token storage/provisioning is unspecified here (future wiring must keep
   it out of the repo/log files, OS keyring like other secrets).
 - `info`→`agenda` scope mapping and empty `tools/list` descriptions/schemas

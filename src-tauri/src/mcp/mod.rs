@@ -1,13 +1,14 @@
-//! Friday MCP core (Phase 7.1) — protocol, auth, scopes, filtering.
+//! Friday MCP core — protocol, auth, scopes, filtering.
 //!
-//! Default OFF: compiled only behind `feature = "mcp"` (see `lib.rs`), with
-//! no dependencies beyond serde + std. This module implements the JSON-RPC
-//! surface, bearer/scope authorization, the hidden-grade egress filter and
-//! the audit ring buffer. Tool *dispatch* is NOT wired yet (`tools/call`
-//! authorizes, audits, then answers "not wired"); the only transport is
-//! stdio via the feature-gated `friday-mcp` launcher binary
-//! (`src/bin/friday-mcp.rs`, behind `required-features = ["mcp"]`), a pure
-//! shim over this core — see docs/MCP.md.
+//! Always compiled (no dependencies beyond serde + std) and inert until the
+//! built-in loopback HTTP server (`crate::mcp_server`) is started from the
+//! app. This module implements the pure JSON-RPC surface, bearer/scope
+//! authorization, the hidden-grade egress filter and the audit ring buffer.
+//! Tool *dispatch* lives in `crate::mcp_server` (it needs the running app's
+//! Magister client); this core's `tools/call` still authorizes, audits, then
+//! answers "not wired" (-32003), which is what the feature-gated stdio
+//! launcher binary (`src/bin/friday-mcp.rs`, behind
+//! `required-features = ["mcp"]`) serves — see docs/MCP.md.
 //!
 //! Token presentation on stdio: MCP stdio has no headers, so for this core
 //! step the client presents the token as `params._auth_token` (or

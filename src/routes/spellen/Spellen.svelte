@@ -13,6 +13,7 @@
   import BlackjackCard from "#lib/components/BlackjackCard.svelte";
   import { currentPage, userSettings } from "#lib/stores.ts";
   import { awardXp, quests, spendXp } from "#lib/quests-store.ts";
+  import { isDemoMode } from "#lib/demo-mode.ts";
   import {
     getMotionMode,
     prefersReducedMotion,
@@ -177,13 +178,23 @@
   // Blackjack and grade cards), so convert the stored fake cash into real
   // XP exactly once (kind "migration" counts as earned), then zero it.
   // Fresh installs get the same 10.000 XP starting stake as before, as XP.
+  //
+  // The grant MUST be idempotent: a fixed entry id makes appendEntry dedupe
+  // it globally (ledger sync merges by id), so a second device, a storage
+  // clear, or a re-login can never mint it again. (With a random id per
+  // call — the first version of this migration — every device granted its
+  // own fake-cash remainder and sync merged them all: phantom XP.)
   if (!stocks.xpUnified) {
     try {
       const grantXp = Math.floor(
         stocks.portfolio.cashMicro / MICRO_PER_EURO,
       );
-      if (grantXp > 0)
-        awardXp(grantXp, { kind: "migration", ref: "beurs-start" });
+      if (grantXp > 0 && !isDemoMode())
+        awardXp(grantXp, {
+          kind: "migration",
+          ref: "beurs-start",
+          id: "migration:beurs-xp-unification",
+        });
     } catch {
       // Ledger unavailable (tests/demo edge): still zero the fake wallet so
       // the hero never double-counts cash + balance.

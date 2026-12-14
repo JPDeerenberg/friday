@@ -6,8 +6,8 @@ mod auth;
 mod client;
 mod commands;
 mod desktop_notify;
-#[cfg(feature = "mcp")]
 pub mod mcp;
+mod mcp_server;
 mod models;
 mod secure_store;
 mod share_file;
@@ -296,6 +296,10 @@ pub fn run() {
             commands::diagnostics::clear_debug_logs,
             // Widget snapshot (Android widget reads filesDir/snapshot.json)
             commands::widget_snapshot::write_widget_snapshot,
+            // Built-in MCP server (loopback HTTP; inert until enabled in-app)
+            mcp_server::set_mcp_server,
+            mcp_server::get_mcp_server_status,
+            mcp_server::update_mcp_config,
         ])
         .plugin(tauri_plugin_dialog::init())
         .run(tauri::generate_context!())

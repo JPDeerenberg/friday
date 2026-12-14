@@ -97,6 +97,7 @@
   } from "#lib/demo-mode.ts";
   import DemoBanner from "#lib/components/DemoBanner.svelte";
   import { parsePlanDeepLink } from "#lib/plan-automation.ts";
+  import { gradeRevealState } from "#lib/grade-reveal.ts";
 
   let { children } = $props();
 
@@ -285,6 +286,38 @@
         await (enabled ? autostart.enable() : autostart.disable());
       })
       .catch((e) => console.warn("[Notify] autostart setting failed", e));
+  });
+
+  // Built-in MCP server (Instellingen → MCP): keep the Rust loopback server
+  // in sync with the settings + grade-reveal opened set (the fail-closed
+  // filter for grade tools reads it). Native app only — never web/demo.
+  // Re-invoking with the same config is a no-op on the Rust side.
+  $effect(() => {
+    if (!isTauri || demo) return;
+    const enabled = $userSettings.mcpEnabled === true;
+    const token =
+      typeof $userSettings.mcpToken === "string" ? $userSettings.mcpToken : "";
+    const allowWrite = $userSettings.mcpAllowWrite === true;
+    const pid = $personId ?? 0;
+    const opened = $gradeRevealState?.opened ?? [];
+    if (!enabled) {
+      invoke("set_mcp_server", {
+        enabled: false,
+        token: "",
+        allowWrite: false,
+        personId: pid,
+        openedGradeIds: opened,
+      }).catch(() => {});
+      return;
+    }
+    if (!token) return; // Settings generates a token when enabling.
+    invoke("set_mcp_server", {
+      enabled: true,
+      token,
+      allowWrite,
+      personId: pid,
+      openedGradeIds: opened,
+    }).catch((e) => console.warn("[MCP] server config failed", e));
   });
 
   // Start polling right after login (web login does not go through handleLogin).
