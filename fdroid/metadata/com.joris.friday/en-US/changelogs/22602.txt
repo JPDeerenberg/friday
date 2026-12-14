@@ -1,0 +1,2 @@
+- **Ingebouwde MCP-server.** Zet ‘m aan via Instellingen → MCP en je AI-agent kan Friday benaderen op dit apparaat (127.0.0.1:4721) — agenda, cijfers, berichten, huiswerk, planning en notities, alleen lezen tenzij je ook schrijftoegang aanzet. Werkt in de desktop- en mobiele app, niet in de webversie.
+- **Beurs-XP hersteld.** De eenmalige omzetting van het oude nep-saldo naar echte XP kon per apparaat opnieuw uitkeren; dat is nu vergrendeld (één keer, ook na uitloggen of op een ander apparaat). Je bestaande saldo blijft staan.
