@@ -341,6 +341,13 @@ export class NotifyEngine {
       return skipped("permission");
     }
     if (permission !== "granted") {
+      // Warn-level on purpose: a non-granted desktop permission makes every
+      // tick a silent no-op (no polling, no baseline), which is exactly how
+      // "notifications don't work" used to stay invisible in the logs.
+      log(
+        `meldingen overgeslagen: geen toestemming (${permission})`,
+        permission,
+      );
       return skipped("permission", { permission });
     }
 
@@ -399,6 +406,36 @@ export class NotifyEngine {
     }
 
     const diff = diffNotify(previous, sections, now);
+
+    const events = diff.events.filter((event) => eventEnabled(event, settings));
+    let shown = 0;
+    let showFailures = 0;
+    for (const event of events) {
+      try {
+        const result = await deps.adapter.show(event);
+        if (result.shown) shown++;
+        else {
+          showFailures++;
+          log(
+            `adapter did not show ${event.type}: ${result.reason ?? "unknown"}` +
+              (result.error ? ` (${result.error})` : ""),
+            result.error ?? result.reason,
+          );
+        }
+      } catch (e) {
+        showFailures++;
+        log(`could not show ${event.type}`, e);
+      }
+    }
+    if (showFailures > 0) {
+      log(
+        `${showFailures}/${events.length} meldingen niet getoond`,
+        showFailures,
+      );
+    }
+
+    // Persist the baseline only after delivery was attempted, so a failed
+    // show (or a crash mid-loop) does not silently swallow the events.
     try {
       if (deps.saveState) await deps.saveState(personId, diff.state);
       else await saveNotifyState(personId, diff.state);
@@ -406,27 +443,12 @@ export class NotifyEngine {
       log("seen-state write failed", e);
       return {
         status: "error",
-        events: diff.events,
-        shown: 0,
+        events,
+        shown,
         failedSections,
         baseline: !previous,
         error: String(e),
       };
-    }
-
-    const events = diff.events.filter((event) => eventEnabled(event, settings));
-    let shown = 0;
-    for (const event of events) {
-      try {
-        const result = await deps.adapter.show(event);
-        if (result.shown) shown++;
-        else
-          log(
-            `adapter did not show ${event.type}: ${result.reason ?? "unknown"}`,
-          );
-      } catch (e) {
-        log(`could not show ${event.type}`, e);
-      }
     }
 
     return {

@@ -427,8 +427,37 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install
 
+      # xcodegen generates the standalone macOS widget project
+      # (src-tauri/gen/macos-widget/project.yml); build-mac.sh then builds
+      # and embeds the FridayMacWidget extension.
+      - name: Install macOS widget build tools (Homebrew)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install xcodegen
+
+      # FRIDAY_REQUIRE_MAC_WIDGET=1 turns build-mac.sh's best-effort widget
+      # embedding into a hard failure here, so this job compile-verifies
+      # the Swift extension + entitlements signing + DMG rebuild.
       - name: Build macOS app and DMG (universal, ad-hoc signed)
+        env:
+          FRIDAY_REQUIRE_MAC_WIDGET: "1"
         run: bash scripts/build-mac.sh
+
+      # Fail loudly if the shipped DMG does not contain the embedded widget
+      # (scripts/build-mac.sh only warns on a DMG-rebuild failure locally).
+      - name: Verify widget embedded in DMG
+        run: |
+          set -euo pipefail
+          dmg=$(find src-tauri/target/universal-apple-darwin/release/bundle/dmg -maxdepth 1 -name '*.dmg' -type f | sort | awk 'NR == 1')
+          test -n "$dmg"
+          mountpoint=$(mktemp -d)
+          cleanup() { hdiutil detach "$mountpoint" >/dev/null 2>&1 || true; rm -rf "$mountpoint"; }
+          trap cleanup EXIT
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$dmg"
+          app=$(find "$mountpoint" -maxdepth 1 -name '*.app' -type d | sort | awk 'NR == 1')
+          test -n "$app"
+          test -d "$app/Contents/PlugIns/FridayMacWidget.appex"
+          echo "Verified: FridayMacWidget.appex embedded in $dmg"
 
       - name: Upload macOS DMG to Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -499,7 +528,13 @@ jobs:
       # the widget target/entitlements actually reach the build.
       - name: Regenerate Xcode project (xcodegen)
         working-directory: src-tauri/gen/apple
-        run: xcodegen generate
+        # Externals/ (libapp.a output) and assets/ are build-time dirs:
+        # xcodegen fails validation if either is missing (run 49272270561).
+        # .gitkeep files are committed for both, and this mkdir keeps the
+        # step working even if they are ever removed.
+        run: |
+          mkdir -p Externals assets
+          xcodegen generate
 
       - name: Build unsigned IPA (Route A)
         run: bash scripts/build-ios-ipa.sh

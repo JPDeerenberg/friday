@@ -185,7 +185,7 @@ object WidgetUpdater {
         if (!prefs.xp) return "Friday"
         val level = root?.optInt("level", -1) ?: -1
         if (level < 0) return "Friday"
-        val xp = root.optInt("xp", 0)
+        val xp = root?.optInt("xp", 0) ?: 0
         return if (xp > 0) "Friday · Level $level · $xp XP" else "Friday · Level $level"
     }
 
@@ -198,8 +198,9 @@ object WidgetUpdater {
             var shown = 0
             var i = 0
             while (lessons != null && i < lessons.length() && shown < 2) {
-                val lesson = lessons.optJSONObject(i) ?: run { i++; continue }
+                val lesson = lessons.optJSONObject(i)
                 i++
+                if (lesson == null) continue
                 val subject = lesson.optString("subject")
                 val time = timeOf(lesson.optString("start"))
                 val room = lesson.optString("room")
@@ -241,8 +242,9 @@ object WidgetUpdater {
             var shown = 0
             var i = 0
             while (grades != null && i < grades.length() && shown < 2) {
-                val grade = grades.optJSONObject(i) ?: run { i++; continue }
+                val grade = grades.optJSONObject(i)
                 i++
+                if (grade == null) continue
                 val subject = grade.optString("subject")
                 val value = grade.optString("value")
                 if (subject.isNotBlank() && value.isNotBlank()) {
@@ -269,8 +271,9 @@ object WidgetUpdater {
         var shown = 0
         var i = 0
         while (i < array.length() && shown < max) {
-            val item = array.optJSONObject(i) ?: run { i++; continue }
+            val item = array.optJSONObject(i)
             i++
+            if (item == null) continue
             val title = item.optString("title")
             if (title.isNotBlank()) {
                 emit(title)

@@ -13,7 +13,9 @@
 //!   `app_data_dir` (where `tokens.json` lives).
 //! So on Android we write `app_data_dir()/files/snapshot.json` — the very
 //! file `WidgetUpdater.kt` opens. Everywhere else there is no Kotlin
-//! reader, so the snapshot lands at `app_data_dir()/snapshot.json`.
+//! reader, so the snapshot lands at `app_data_dir()/snapshot.json`; on iOS
+//! and macOS it is additionally written into the shared App Group container
+//! (`group.com.joris.friday`) for the WidgetKit extensions, best-effort.
 //!
 //! The write is atomic (unique temp file in the same directory + rename,
 //! mirroring `SyncStateManager.writeJsonAtomically` in Kotlin) so the
@@ -108,12 +110,12 @@ fn write_widget_snapshot_file(path: &Path, payload: &str) -> Result<(), String> 
     write_result
 }
 
-/// Shared App Group identifier for the iOS widget extension
-/// (`group.com.joris.friday` — see `gen/apple/project.yml` and both
-/// entitlements files). The extension reads `snapshot.json` from this
-/// group's container; the app writes it there in addition to its own
-/// `app_data_dir` copy.
-#[cfg(target_os = "ios")]
+/// Shared App Group identifier for the iOS and macOS widget extensions
+/// (`group.com.joris.friday` — see `gen/apple/project.yml`,
+/// `gen/macos-widget/project.yml`, and the entitlements files). The
+/// extensions read `snapshot.json` from this group's container; the app
+/// writes it there in addition to its own `app_data_dir` copy.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 const WIDGET_APP_GROUP: &str = "group.com.joris.friday";
 
 /// Resolve the App Group container directory via Foundation FFI
@@ -121,8 +123,8 @@ const WIDGET_APP_GROUP: &str = "group.com.joris.friday";
 /// Returns `None` when the group is unavailable (entitlement missing under
 /// free-team signing, API failure) — callers treat that as best-effort.
 /// No objc2 dependency: raw runtime calls, null-checked at every step.
-#[cfg(target_os = "ios")]
-fn ios_group_container_dir() -> Option<PathBuf> {
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn group_container_dir() -> Option<PathBuf> {
     use std::ffi::{c_char, c_void, CStr, CString};
     #[link(name = "CoreFoundation")]
     extern "C" {
@@ -204,14 +206,16 @@ pub fn write_widget_snapshot(app: AppHandle, payload: String) -> Result<(), Stri
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let path = widget_snapshot_path(&data_dir, cfg!(target_os = "android"));
     write_widget_snapshot_file(&path, &payload)?;
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     {
         // Best-effort second write into the shared App Group container for
-        // the WidgetKit extension. Missing group (free-team signing without
-        // the entitlement) leaves the widget on its placeholder; the app
-        // copy above already succeeded. Timeline refresh is the extension's
-        // own ~15-minute policy — no WidgetKit reload call from here.
-        if let Some(dir) = ios_group_container_dir() {
+        // the WidgetKit extension (iOS home screen, macOS Notification
+        // Center). Missing group (free-team signing without the
+        // entitlement, or an ad-hoc-signed macOS build whose group is not
+        // provisioned) leaves the widget on its placeholder; the app copy
+        // above already succeeded. Timeline refresh is the extension's own
+        // ~15-minute policy — no WidgetKit reload call from here.
+        if let Some(dir) = group_container_dir() {
             let _ = write_widget_snapshot_file(&dir.join(SNAPSHOT_FILENAME), &payload);
         }
     }

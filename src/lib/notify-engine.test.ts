@@ -79,6 +79,7 @@ interface Harness {
   sleeps: number[];
   getState: () => NotifyBaseline | null;
   setSettings: (next: NotifyEngineSettings) => void;
+  setSaveFails: (fails: boolean) => void;
   sections: NotifySections;
 }
 
@@ -90,9 +91,12 @@ function harness(
     isAndroid?: () => boolean;
     permission?: "granted" | "denied" | "default";
     now?: () => number;
+    log?: (message: string, error?: unknown) => void;
+    saveFails?: boolean;
   } = {},
 ): Harness {
   let stored: NotifyBaseline | null = null;
+  let saveFails = opts.saveFails ?? false;
   let current = initialSettings;
   const calls: NotifySectionName[] = [];
   const sleeps: number[] = [];
@@ -138,9 +142,10 @@ function harness(
         sleeps.push(ms);
       },
       random: () => 0.5,
-      log: () => {},
+      log: opts.log ?? (() => {}),
       loadState: async () => stored,
       saveState: async (_pid, state) => {
+        if (saveFails) throw new Error("indexeddb kapot");
         stored = state;
       },
     },
@@ -155,6 +160,9 @@ function harness(
     getState: () => stored,
     setSettings: (next) => {
       current = next;
+    },
+    setSaveFails: (fails) => {
+      saveFails = fails;
     },
   };
 }
@@ -261,6 +269,40 @@ test("permission denied skips polling", async () => {
   const result = await h.engine.tick();
   assert.equal(result.reason, "permission");
   assert.equal(h.calls.length, 0);
+});
+
+test("permission skip is logged (no silent no-op)", async () => {
+  const logs: string[] = [];
+  const h = harness(settings(), {
+    permission: "default",
+    log: (message, error) => logs.push(`${message} :: ${String(error)}`),
+  });
+  const result = await h.engine.tick();
+  assert.equal(result.reason, "permission");
+  assert.equal(result.permission, "default");
+  assert.ok(
+    logs.some((l) => l.includes("geen toestemming (default)")),
+    `expected permission-skip log, got: ${JSON.stringify(logs)}`,
+  );
+});
+
+test("events are shown before the baseline is persisted", async () => {
+  const h = harness();
+  h.sections.messages = [message(1)];
+  const first = await h.engine.tick(true);
+  assert.equal(first.status, "ok");
+  assert.equal(h.getState()?.messages?.length, 1);
+
+  // Now the save fails: the new item must still be shown first, and the
+  // tick reports the save error with the real shown count.
+  h.setSaveFails(true);
+  h.sections.messages = [message(1), message(2, "Nieuw")];
+  const second = await h.engine.tick(true);
+  assert.equal(second.status, "error");
+  assert.equal(second.shown, 1);
+  assert.equal(h.adapter.shown.length, 1);
+  assert.equal(h.adapter.shown[0].title, "Nieuw bericht");
+  assert.equal(h.getState()?.messages?.length, 1);
 });
 
 test("concurrent ticks share one poll (single-flight)", async () => {
