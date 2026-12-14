@@ -202,11 +202,15 @@ rebuild_dmg_with_widget() {
   staging=$(mktemp -d) || return 1
   cp -R "$app_path_arg" "$staging/" || { rm -rf "$staging"; return 1; }
   ln -s /Applications "$staging/Applications" || { rm -rf "$staging"; return 1; }
+  # hdiutil appends .dmg when the output name lacks it ("x.new" ->
+  # "x.new.dmg"), so name the temp file with the suffix up front — a bare
+  # "$dmg.new" mv silently misses the file hdiutil actually created.
+  local tmp_dmg="${dmg_path_arg}.new.dmg"
   echo "Rebuilding DMG so it contains the embedded widget..."
-  if hdiutil create -volname "$volume_name" -srcfolder "$staging" -ov -format UDZO "$dmg_path_arg.new"; then
-    mv "$dmg_path_arg.new" "$dmg_path_arg" || { rm -rf "$staging"; rm -f "$dmg_path_arg.new"; return 1; }
+  if hdiutil create -volname "$volume_name" -srcfolder "$staging" -ov -format UDZO "$tmp_dmg"; then
+    mv "$tmp_dmg" "$dmg_path_arg" || { rm -rf "$staging"; rm -f "$tmp_dmg"; return 1; }
   else
-    rm -f "$dmg_path_arg.new"
+    rm -f "$tmp_dmg"
     rm -rf "$staging"
     return 1
   fi
@@ -289,6 +293,10 @@ codesign --verify --deep --strict "$app_path"
 # additionally verifies the DMG contents explicitly).
 if [ "$widget_embedded" = 1 ]; then
   if ! rebuild_dmg_with_widget "$app_path" "$dmg_path"; then
+    if [ "${FRIDAY_REQUIRE_MAC_WIDGET:-}" = "1" ]; then
+      echo "error: FRIDAY_REQUIRE_MAC_WIDGET=1 but rebuilding the DMG with the embedded widget failed" >&2
+      exit 1
+    fi
     echo "warning: macOS widget: DMG rebuild failed — keeping Tauri's original DMG (without the embedded widget)" >&2
   fi
 fi
