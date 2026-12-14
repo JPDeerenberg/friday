@@ -467,9 +467,9 @@ jobs:
           tag_name: v${{ needs.create-release.outputs.app_version }}
           files: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
 
-  # Phase 9: unsigned iOS IPA (Route A in docs/INSTALL.md), uploaded as a
-  # workflow artifact only — Sideloadly re-signs it on a Mac with a free
-  # Apple ID, so it is deliberately not a release asset. The job fails
+  # Phase 9: unsigned iOS IPA (Route A in docs/INSTALL.md), uploaded both
+  # as a workflow artifact and as a release asset — Sideloadly re-signs it
+  # on a Mac with a free Apple ID, so it ships unsigned by design. The job fails
   # loudly on any real failure; there is no prerequisite skip gate and
   # no continue-on-error masking a build failure. If
   # src-tauri/gen/apple is absent from the checkout (it is not required
@@ -482,6 +482,8 @@ jobs:
   # upload if no IPA was produced.
   build-ios:
     needs: create-release
+    permissions:
+      contents: write
     runs-on: macos-15
     name: Build (iOS unsigned IPA)
     env:
@@ -545,3 +547,15 @@ jobs:
           name: friday-ios-unsigned-ipa
           path: build/Friday-*.ipa
           if-no-files-found: error
+
+      # Also attach the unsigned IPA to the (draft) GitHub release so
+      # Sideloadly users can grab it from the release page like every other
+      # platform asset, instead of digging through Actions artifacts.
+      # Still unsigned by design — Sideloadly re-signs it on the user's Mac.
+      - name: Upload unsigned IPA to Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: v${{ needs.create-release.outputs.app_version }}
+          files: build/Friday-*.ipa
