@@ -1,0 +1,9 @@
+Correcties en verbeteringen na 2.26.0:
+
+- **Scrollen hersteld** op Cijfers, Instellingen en Spellen.
+- **Cijfers openen** terug naar de oude, rustige pakjes-reveal.
+- **Beurs met je echte XP:** hetzelfde saldo als bij Blackjack en cijferkaarten, met grafieken en verdeling. Eigen koersen invoeren kan niet meer; Rekensprint en Memory zijn verwijderd.
+- **Meldingen op desktop werken nu echt** (Windows, Linux en macOS), inclusief cijfermeldingen. Testen kan via Instellingen → Meldingen.
+- **Widgets:** Android-widgets zijn instelbaar per widget (lang indrukken → instellingen), er is een iPhone-widget via Sideloadly en een macOS-widget in de DMG.
+- **Sync op de webversie hersteld** — een lege reactie van de server gaf eerder een foutmelding.
+- Nieuwe secties in Instellingen: **Widgets** en **MCP (AI-agents)**.
