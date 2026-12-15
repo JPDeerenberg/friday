@@ -1,0 +1,63 @@
+{
+  "name": "11-assignments-new",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 1,
+    "assignments": [
+      {
+        "Id": 1,
+        "Titel": "opdracht 1",
+        "InleverenVoor": "2026-12-10T23:59:00Z"
+      }
+    ],
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "assignments": [
+      {
+        "Id": 1,
+        "Titel": "opdracht 1",
+        "InleverenVoor": "2026-12-10T23:59:00Z"
+      },
+      {
+        "Id": 2,
+        "Titel": "Werkstuk",
+        "InleverenVoor": "2026-12-20T23:59:00Z"
+      }
+    ]
+  },
+  "options": {},
+  "expected": {
+    "events": [
+      {
+        "type": "deadline",
+        "page": "assignments",
+        "id": "2",
+        "title": "Deadline over 14 dag(en)",
+        "body": "Nieuwe opdracht: Werkstuk",
+        "relevance": 20
+      }
+    ],
+    "state": {
+      "version": 1,
+      "assignments": [
+        {
+          "Id": 1,
+          "Titel": "opdracht 1",
+          "InleverenVoor": "2026-12-10T23:59:00Z"
+        },
+        {
+          "Id": 2,
+          "Titel": "Werkstuk",
+          "InleverenVoor": "2026-12-20T23:59:00Z"
+        }
+      ],
+      "calendarSyncedAt": 1796554800000,
+      "notifiedDeadlines": {
+        "2": 1796558400000
+      },
+      "lastSync": 1796558400000
+    }
+  }
+}

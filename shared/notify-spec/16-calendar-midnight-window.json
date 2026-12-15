@@ -1,0 +1,138 @@
+{
+  "name": "16-calendar-midnight-window",
+  "nowMs": 1796511900000,
+  "previous": {
+    "version": 1,
+    "calendar": [
+      {
+        "Id": 1,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "vandaag",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      }
+    ],
+    "calendarSyncedAt": 1796511300000,
+    "lastSync": 1796511300000
+  },
+  "current": {
+    "calendar": [
+      {
+        "Id": 1,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "vandaag",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 2,
+        "Start": "2026-12-07T09:00:00Z",
+        "Einde": "2026-12-07T10:00:00Z",
+        "Omschrijving": "morgen nieuw",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 3,
+        "Start": "2026-12-06T11:00:00Z",
+        "Einde": "2026-12-06T11:00:00Z",
+        "Omschrijving": "vandaag nieuw",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      }
+    ]
+  },
+  "options": {},
+  "expected": {
+    "events": [
+      {
+        "type": "calendar",
+        "page": "calendar",
+        "id": "3",
+        "title": "Agenda gewijzigd",
+        "body": "Nieuw: vandaag nieuw",
+        "changes": [
+          {
+            "id": 3,
+            "title": "vandaag nieuw",
+            "start": "2026-12-06T11:00:00Z",
+            "end": "2026-12-06T11:00:00Z",
+            "kinds": [
+              "new"
+            ]
+          }
+        ],
+        "relevance": 5
+      }
+    ],
+    "state": {
+      "version": 1,
+      "calendar": [
+        {
+          "Id": 1,
+          "Start": "2026-12-06T09:00:00Z",
+          "Einde": "2026-12-06T10:00:00Z",
+          "Omschrijving": "vandaag",
+          "Status": 0,
+          "Lokatie": "A1",
+          "Docenten": [
+            {
+              "Naam": "Jansen"
+            }
+          ]
+        },
+        {
+          "Id": 2,
+          "Start": "2026-12-07T09:00:00Z",
+          "Einde": "2026-12-07T10:00:00Z",
+          "Omschrijving": "morgen nieuw",
+          "Status": 0,
+          "Lokatie": "A1",
+          "Docenten": [
+            {
+              "Naam": "Jansen"
+            }
+          ]
+        },
+        {
+          "Id": 3,
+          "Start": "2026-12-06T11:00:00Z",
+          "Einde": "2026-12-06T11:00:00Z",
+          "Omschrijving": "vandaag nieuw",
+          "Status": 0,
+          "Lokatie": "A1",
+          "Docenten": [
+            {
+              "Naam": "Jansen"
+            }
+          ]
+        }
+      ],
+      "calendarSyncedAt": 1796511900000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796511900000
+    }
+  }
+}

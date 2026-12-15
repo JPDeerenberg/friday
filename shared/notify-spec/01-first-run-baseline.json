@@ -1,0 +1,119 @@
+{
+  "name": "01-first-run-baseline",
+  "nowMs": 1796558400000,
+  "previous": null,
+  "current": {
+    "messages": [
+      {
+        "id": 1,
+        "onderwerp": "onderwerp 1",
+        "van": {
+          "voornaam": "Test",
+          "achternaam": "Sender"
+        },
+        "verzondenOp": "2026-12-06T10:00:00Z"
+      },
+      {
+        "id": 2,
+        "onderwerp": "onderwerp 2",
+        "van": {
+          "voornaam": "Test",
+          "achternaam": "Sender"
+        },
+        "verzondenOp": "2026-12-06T10:00:00Z"
+      }
+    ],
+    "grades": [
+      {
+        "CijferId": 10,
+        "CijferStr": "7,5",
+        "CijferKolom": {
+          "KolomOmschrijving": "toets 10"
+        },
+        "Vak": {
+          "Omschrijving": "Wiskunde",
+          "Afkorting": "WI"
+        }
+      }
+    ],
+    "assignments": [
+      {
+        "Id": 20,
+        "Titel": "opdracht 20",
+        "InleverenVoor": "2026-12-10T23:59:00Z"
+      }
+    ],
+    "calendar": [
+      {
+        "Id": 30,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "les 30",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      }
+    ]
+  },
+  "options": {},
+  "expected": {
+    "events": [],
+    "state": {
+      "version": 1,
+      "messages": [
+        {
+          "id": 1,
+          "onderwerp": "onderwerp 1",
+          "van": {
+            "voornaam": "Test",
+            "achternaam": "Sender"
+          },
+          "verzondenOp": "2026-12-06T10:00:00Z"
+        },
+        {
+          "id": 2,
+          "onderwerp": "onderwerp 2",
+          "van": {
+            "voornaam": "Test",
+            "achternaam": "Sender"
+          },
+          "verzondenOp": "2026-12-06T10:00:00Z"
+        }
+      ],
+      "grades": [
+        {
+          "CijferId": 10
+        }
+      ],
+      "assignments": [
+        {
+          "Id": 20,
+          "Titel": "opdracht 20",
+          "InleverenVoor": "2026-12-10T23:59:00Z"
+        }
+      ],
+      "calendar": [
+        {
+          "Id": 30,
+          "Start": "2026-12-06T09:00:00Z",
+          "Einde": "2026-12-06T10:00:00Z",
+          "Omschrijving": "les 30",
+          "Status": 0,
+          "Lokatie": "A1",
+          "Docenten": [
+            {
+              "Naam": "Jansen"
+            }
+          ]
+        }
+      ],
+      "calendarSyncedAt": 1796558400000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "name": "20-partial-first-run",
+  "nowMs": 1796558400000,
+  "previous": null,
+  "current": {
+    "messages": null,
+    "grades": [
+      {
+        "CijferId": 1,
+        "CijferStr": "7,5",
+        "CijferKolom": {
+          "KolomOmschrijving": "toets 1"
+        },
+        "Vak": {
+          "Omschrijving": "Wiskunde",
+          "Afkorting": "WI"
+        }
+      }
+    ],
+    "assignments": null,
+    "calendar": null
+  },
+  "options": {},
+  "expected": {
+    "events": [],
+    "state": {
+      "version": 1,
+      "grades": [
+        {
+          "CijferId": 1
+        }
+      ],
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

@@ -44,16 +44,28 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
     use tauri::{Emitter, Manager};
 
     // JS timers can be throttled in a hidden webview. Rust emits a tick every
-    // minute; the TS engine applies the user's 15-minute (or other) throttle.
+    // minute as the FALLBACK driver; when the standalone friday-notifier
+    // service has a fresh heartbeat (<3 min) it owns polling/seen-state and
+    // the TS engine must stand down (single-writer rule), so we skip emitting.
     // Spawned FIRST and unconditionally: a tray failure (e.g. a desktop
     // environment without StatusNotifier support) must not kill the app
     // startup or starve the tick — the tray is best-effort below.
     let ticker = app.handle().clone();
+    let notifier_data_dir = app.handle().path().app_data_dir().ok();
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
+            if let Some(dir) = notifier_data_dir.as_deref() {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if notifier_heartbeat_fresh(dir, now_ms) {
+                    continue;
+                }
+            }
             let _ = ticker.emit("notify-tick", "timer");
         }
     });
@@ -79,6 +91,68 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
     }
 
     Ok(())
+}
+
+/// Read `notifier_heartbeat.json` as a generic JSON object (missing/corrupt ->
+/// None, never panics). Shared by status command and fallback ticker.
+pub(crate) fn read_heartbeat_object(data_dir: &std::path::Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(data_dir.join("notifier_heartbeat.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value.is_object().then_some(value)
+}
+
+/// Fresh heartbeat (<3 min old, small future-skew tolerance) means the
+/// standalone service is active and owns notifications.
+pub(crate) fn notifier_heartbeat_fresh(data_dir: &std::path::Path, now_ms: i64) -> bool {
+    let Some(value) = read_heartbeat_object(data_dir) else {
+        return false;
+    };
+    let Some(last_check) = value.get("lastCheck").and_then(|v| v.as_i64()) else {
+        return false;
+    };
+    let age = now_ms.saturating_sub(last_check);
+    (-60_000..180_000).contains(&age)
+}
+
+/// Detect the per-user autostart entry without admin rights (mirrors
+/// `crates/friday-notifier/src/autostart.rs`).
+pub(crate) fn desktop_notifier_installed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "FridayNotifier",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir()
+            .map(|h| {
+                h.join("Library/LaunchAgents/com.joris.friday.notifier.plist")
+                    .exists()
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let base = match std::env::var("XDG_CONFIG_HOME") {
+            Ok(v) if !v.trim().is_empty() => std::path::PathBuf::from(v),
+            _ => match dirs::config_dir() {
+                Some(p) => p,
+                None => return false,
+            },
+        };
+        base.join("autostart/friday-notifier.desktop").exists()
+    }
 }
 
 /// Tray icon + menu. Best-effort: callers log and continue on failure (some

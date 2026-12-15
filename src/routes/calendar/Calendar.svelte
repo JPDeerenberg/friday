@@ -10,6 +10,7 @@
     deleteCalendarEvent,
   } from "#lib/api.ts";
   import { formatTime } from "#lib/format.ts";
+  import { localDateKey } from "#lib/local-date.ts";
   let downloadingFile = $state<string | null>(null);
 
   import HtmlRenderer from "#lib/components/HtmlRenderer.svelte";
@@ -1091,7 +1092,7 @@
           <input
             type="date"
             class="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-            value={selectedDate.toISOString().split("T")[0]}
+            value={localDateKey(selectedDate)}
             onchange={(e) => {
               if (e.currentTarget.value) {
                 const picked = new Date(e.currentTarget.value);

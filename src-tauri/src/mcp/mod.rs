@@ -26,8 +26,10 @@ pub use tools::{authorize_tool, tool_def, ToolDeny, TOOL_DEFS};
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
 /// The only address MCP may ever bind (future HTTP transport): loopback.
 pub const LOOPBACK_BIND: &str = "127.0.0.1";
@@ -109,8 +111,186 @@ pub fn validate_host_header(host_header: Option<&str>) -> bool {
     is_loopback_host(host) || host == "::1"
 }
 
+/// True for loopback + RFC1918/ULA/link-local private addresses (IPv4 and
+/// IPv6, including IPv4-mapped IPv6). Public addresses are rejected even if a
+/// router forwards the port to 4721.
+pub fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_loopback_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+/// Peer allow-list for incoming MCP connections.
+pub fn is_private_peer(addr: &SocketAddr) -> bool {
+    is_private_or_loopback_ip(addr.ip())
+}
+
 pub fn is_loopback_addr(addr: &SocketAddr) -> bool {
     addr.ip().is_loopback() || matches!(addr.ip(), IpAddr::V4(v4) if v4.octets()[0] == 127)
+}
+
+/// Loopback-only peer check used when LAN access is off.
+pub fn is_loopback_peer(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || matches!(v6.to_ipv4_mapped(), Some(v4) if v4.is_loopback())
+        }
+    }
+}
+
+fn parse_host_header(host_header: Option<&str>) -> Option<String> {
+    let raw = host_header?.trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        let tail = &rest[end + 1..];
+        if !tail.is_empty() {
+            let port = tail.strip_prefix(':')?;
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+        }
+        if host.is_empty() {
+            return None;
+        }
+        return Some(host.to_string());
+    }
+    match raw.split_once(':') {
+        Some((host, port)) => {
+            if host.is_empty()
+                || host.contains(':')
+                || port.is_empty()
+                || !port.chars().all(|c| c.is_ascii_digit())
+            {
+                return None;
+            }
+            Some(host.to_string())
+        }
+        None => Some(raw.to_string()),
+    }
+}
+
+/// Validate the `Host` header against the DNS-rebinding allow-list:
+/// - LAN off: loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) only.
+/// - LAN on: `localhost`, IP literals in loopback/private ranges, or `*.local`.
+pub fn host_allowed(host_header: Option<&str>, lan_access: bool) -> bool {
+    if !lan_access {
+        return validate_host_header(host_header);
+    }
+    let Some(host) = parse_host_header(host_header) else {
+        return false;
+    };
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Some(prefix) = trimmed.to_ascii_lowercase().strip_suffix(".local") {
+        if !prefix.is_empty()
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        {
+            return true;
+        }
+    }
+    trimmed
+        .parse::<IpAddr>()
+        .map(is_private_or_loopback_ip)
+        .unwrap_or(false)
+}
+
+pub const AUTH_FAIL_LIMIT_PER_MIN: usize = 10;
+pub const AUTH_BLOCK_SECS: u64 = 60;
+
+#[derive(Debug, Default)]
+struct ThrottleEntry {
+    failures: Vec<Instant>,
+    blocked_until: Option<Instant>,
+}
+
+/// Per-IP failed-auth throttling: 10 failures within a minute block the IP
+/// for 60 seconds. Pure time injection keeps unit tests deterministic.
+#[derive(Debug, Default)]
+pub struct AuthThrottle {
+    entries: HashMap<IpAddr, ThrottleEntry>,
+}
+
+impl AuthThrottle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune(entry: &mut ThrottleEntry, now: Instant) {
+        entry
+            .failures
+            .retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(AUTH_BLOCK_SECS));
+    }
+
+    /// True while the IP is blocked; expired blocks and old failures reset.
+    pub fn is_blocked_at(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let Some(entry) = self.entries.get_mut(&ip) else {
+            return false;
+        };
+        if let Some(until) = entry.blocked_until {
+            if now < until {
+                return true;
+            }
+            entry.blocked_until = None;
+            entry.failures.clear();
+            return false;
+        }
+        Self::prune(entry, now);
+        false
+    }
+
+    /// Record one failed auth. Returns true when this failure triggers a block.
+    pub fn record_failure(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let entry = self.entries.entry(ip).or_default();
+        if let Some(until) = entry.blocked_until {
+            if now < until {
+                return true;
+            }
+            entry.blocked_until = None;
+            entry.failures.clear();
+        }
+        Self::prune(entry, now);
+        entry.failures.push(now);
+        if entry.failures.len() >= AUTH_FAIL_LIMIT_PER_MIN {
+            entry.failures.clear();
+            entry.blocked_until = Some(now + Duration::from_secs(AUTH_BLOCK_SECS));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn record_success(&mut self, ip: IpAddr) {
+        self.entries.remove(&ip);
+    }
+
+    /// Seconds until the block expires, if currently blocked.
+    pub fn retry_after_secs(&mut self, ip: IpAddr, now: Instant) -> Option<u64> {
+        let entry = self.entries.get(&ip)?;
+        let until = entry.blocked_until?;
+        if now < until {
+            Some((until - now).as_secs().max(1))
+        } else {
+            None
+        }
+    }
 }
 
 pub fn loopback_socket_addr(port: u16) -> SocketAddr {
@@ -555,5 +735,105 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(serde_json::from_str::<Value>(lines[0]).unwrap()["id"], 1);
         assert_eq!(serde_json::from_str::<Value>(lines[1]).unwrap()["id"], 2);
+    }
+
+    #[test]
+    fn private_peer_ranges_and_public_rejected() {
+        for allowed in [
+            "127.0.0.1:1000",
+            "[::1]:1000",
+            "10.0.0.5:4721",
+            "172.16.0.1:4721",
+            "172.31.255.254:1",
+            "192.168.1.50:4721",
+            "169.254.1.2:4721",
+            "[fc00::1]:4721",
+            "[fd12:3456::1]:4721",
+            "[fe80::1]:4721",
+            "[::ffff:192.168.1.50]:4721",
+        ] {
+            assert!(
+                is_private_peer(&allowed.parse().unwrap()),
+                "should allow {allowed}"
+            );
+        }
+        for rejected in [
+            "8.8.8.8:80",
+            "172.32.0.1:4721",
+            "192.169.0.1:4721",
+            "[2001:4860:4860::8888]:443",
+            "0.0.0.0:4721",
+        ] {
+            assert!(
+                !is_private_peer(&rejected.parse().unwrap()),
+                "should reject {rejected}"
+            );
+        }
+        assert!(is_loopback_peer(&"127.144.0.1:5".parse().unwrap()));
+        assert!(!is_loopback_peer(&"192.168.1.2:5".parse().unwrap()));
+    }
+
+    #[test]
+    fn host_header_allow_list() {
+        // LAN off: loopback only.
+        assert!(host_allowed(Some("127.0.0.1:4721"), false));
+        assert!(host_allowed(Some("localhost:4721"), false));
+        assert!(host_allowed(Some("[::1]:4721"), false));
+        assert!(!host_allowed(Some("192.168.1.50:4721"), false));
+        assert!(!host_allowed(Some("evil.example"), false));
+        assert!(!host_allowed(None, false));
+
+        // LAN on: localhost / private or loopback IP literals / *.local.
+        assert!(host_allowed(Some("localhost"), true));
+        assert!(host_allowed(Some("192.168.1.50:4721"), true));
+        assert!(host_allowed(Some("10.0.0.2:4721"), true));
+        assert!(host_allowed(Some("172.20.1.1"), true));
+        assert!(host_allowed(Some("127.0.0.1:4721"), true));
+        assert!(host_allowed(Some("[fc00::1]:4721"), true));
+        assert!(host_allowed(Some("friday.local"), true));
+        assert!(host_allowed(Some("my-laptop.lan.local:4721"), true));
+        assert!(!host_allowed(Some("evil.example"), true));
+        assert!(!host_allowed(Some("evil.example:4721"), true));
+        assert!(!host_allowed(Some("8.8.8.8:4721"), true));
+        assert!(!host_allowed(Some("192.168.1.50.evil.example"), true));
+        assert!(!host_allowed(Some(".local"), true));
+        assert!(!host_allowed(Some("local"), true));
+        assert!(!host_allowed(None, true));
+    }
+
+    #[test]
+    fn failed_auth_throttle_blocks_for_60s() {
+        let ip: IpAddr = "192.168.1.9".parse().unwrap();
+        let other: IpAddr = "192.168.1.10".parse().unwrap();
+        let mut t = AuthThrottle::new();
+        let t0 = Instant::now();
+        for i in 0..9 {
+            assert!(
+                !t.record_failure(ip, t0 + Duration::from_secs(i)),
+                "failure {i}"
+            );
+            assert!(!t.is_blocked_at(ip, t0 + Duration::from_secs(i)));
+        }
+        // 10th failure inside the minute triggers a 60s block.
+        assert!(t.record_failure(ip, t0 + Duration::from_secs(9)));
+        assert!(t.is_blocked_at(ip, t0 + Duration::from_secs(10)));
+        assert!(t.is_blocked_at(ip, t0 + Duration::from_secs(68)));
+        assert!(!t.is_blocked_at(other, t0 + Duration::from_secs(10)));
+        // Block expires 60s after the 10th failure; counter is reset.
+        assert!(!t.is_blocked_at(ip, t0 + Duration::from_secs(69)));
+        assert!(!t.record_failure(ip, t0 + Duration::from_secs(70)));
+        // Old failures older than a minute no longer accumulate.
+        let t1 = t0 + Duration::from_secs(200);
+        assert!(!t.record_failure(other, t1));
+        for i in 1..=9 {
+            assert!(
+                !t.record_failure(other, t1 + Duration::from_secs(60) + Duration::from_secs(i)),
+                "new failure {i}"
+            );
+        }
+        assert!(t.record_failure(other, t1 + Duration::from_secs(70)));
+        assert!(t.is_blocked_at(other, t1 + Duration::from_secs(71)));
+        t.record_success(other);
+        assert!(!t.is_blocked_at(other, t1 + Duration::from_secs(71)));
     }
 }

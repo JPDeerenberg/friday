@@ -136,31 +136,28 @@ export function getSubjectIcon(subject: string): string {
   );
 }
 
-export function sectionIcon(id: string): string {
-  const paths: Record<string, string> = {
-    ai: '<path d="M12 2v4M12 18v4M2 12h4M18 12h4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/><circle cx="12" cy="12" r="4"/>',
-    agenda:
-      '<rect width="18" height="18" x="3" y="4" rx="2"/><line x1="16" x2="16" y1="2" y2="6"/><line x1="8" x2="8" y1="2" y2="6"/><line x1="3" x2="21" y1="10" y2="10"/>',
-    cijfers:
-      '<path d="M7.105 13.123l2.895-2.123 2.895 2.123 5.105-4.123"/><path d="M3 21h18"/><path d="M3 3v18h18"/>',
-    thema:
-      '<circle cx="13.5" cy="6.5" r=".5"/><circle cx="17.5" cy="10.5" r=".5"/><circle cx="8.5" cy="7.5" r=".5"/><circle cx="6.5" cy="12.5" r=".5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>',
-    data: '<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M12 10v6M9 13l3 3 3-3"/>',
-    exporteren:
-      '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
-    downloads:
-      '<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>',
-    meldingen:
-      '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
-    widgets:
-      '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
-    mcp: '<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>',
-    debug:
-      '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
-    about:
-      '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
-  };
-  return `<svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths[id] ?? paths.about}</svg>`;
+function isDevMode(): boolean {
+  try {
+    return Boolean(import.meta.env.DEV);
+  } catch {
+    // Plain Node/TS test runners have no Vite `import.meta.env`.
+    return true;
+  }
+}
+
+/**
+ * Icon name for a Settings section, rendered through `<Icon name={…} />`.
+ * Deliberately has no fallback: every Settings section id is mapped to a
+ * distinct icon and unknown ids log an error in dev.
+ */
+export function sectionIcon(id: string): IconName | undefined {
+  if (Object.prototype.hasOwnProperty.call(SECTION_ICONS, id)) {
+    return SECTION_ICONS[id as SectionIconId];
+  }
+  if (isDevMode()) {
+    console.error(`[icons] Onbekende settings-sectie: "${id}"`);
+  }
+  return undefined;
 }
 
 export function navIcon(svg: string, active: boolean): string {
@@ -184,7 +181,9 @@ import {
   Bell,
   BookOpen,
   Brain,
-  CalendarCheck,
+  Bug,
+  Calendar,
+  CalendarClock,
   ChartColumn,
   ChartLine,
   Check,
@@ -194,24 +193,31 @@ import {
   Clapperboard,
   ClipboardList,
   Clock,
+  CloudSync,
   Coins,
   Compass,
   Crown,
+  Database,
   Dna,
   Dumbbell,
   FaceSlightlySmiling,
   Film,
   Flame,
   FlaskConical,
+  FolderDown,
   Gamepad2,
   Gem,
   Gift,
   Globe,
+  GraduationCap,
   Handshake,
+  Info,
   Landmark,
   Languages,
   Laptop,
   Layers,
+  LayoutDashboard,
+  LayoutGrid,
   Library,
   Lightbulb,
   ListChecks,
@@ -224,6 +230,7 @@ import {
   Package,
   Palette,
   PartyPopper,
+  PlugZap,
   Plus,
   Pointer,
   Puzzle,
@@ -260,7 +267,9 @@ export const ICONS = {
   book: BookOpen,
   books: Library,
   brain: Brain,
-  calendar: CalendarCheck,
+  bug: Bug,
+  calendar: Calendar,
+  "calendar-clock": CalendarClock,
   cards: Layers,
   "chart-column": ChartColumn,
   "chart-up": ChartLine,
@@ -270,22 +279,30 @@ export const ICONS = {
   clapperboard: Clapperboard,
   clipboard: ClipboardList,
   clock: Clock,
+  "cloud-sync": CloudSync,
   coin: Coins,
   compass: Compass,
   crown: Crown,
+  database: Database,
   dna: Dna,
   dumbbell: Dumbbell,
   film: Film,
   flame: Flame,
   flask: FlaskConical,
+  "flask-conical": FlaskConical,
+  "folder-down": FolderDown,
   gamepad: Gamepad2,
   gem: Gem,
   gift: Gift,
   globe: Globe,
+  "graduation-cap": GraduationCap,
   handshake: Handshake,
+  info: Info,
   landmark: Landmark,
   languages: Languages,
   laptop: Laptop,
+  "layout-dashboard": LayoutDashboard,
+  "layout-grid": LayoutGrid,
   lightbulb: Lightbulb,
   "list-check": ListChecks,
   loader: LoaderCircle,
@@ -298,6 +315,7 @@ export const ICONS = {
   package: Package,
   palette: Palette,
   party: PartyPopper,
+  "plug-zap": PlugZap,
   plus: Plus,
   pointer: Pointer,
   puzzle: Puzzle,
@@ -306,6 +324,7 @@ export const ICONS = {
   ruler: Ruler,
   scissors: Scissors,
   sliders: SlidersHorizontal,
+  "sliders-horizontal": SlidersHorizontal,
   smartphone: Smartphone,
   smile: FaceSlightlySmiling,
   sparkles: Sparkles,
@@ -327,3 +346,27 @@ export const ICONS = {
 } as const;
 
 export type IconName = keyof typeof ICONS;
+
+// Settings section ids → unique semantic icons. `dashboard` and `debug` are
+// reserved ids (new dashboard section / legacy advanced panel); keep this in
+// sync with Settings.svelte's `sections` + `navItems` (covered by icons.test.ts).
+export const SECTION_ICONS = {
+  ai: "sparkles",
+  aiSchedule: "calendar-clock",
+  sync: "cloud-sync",
+  mcp: "plug-zap",
+  widgets: "layout-grid",
+  dashboard: "layout-dashboard",
+  algemeen: "sliders-horizontal",
+  agenda: "calendar",
+  cijfers: "graduation-cap",
+  thema: "palette",
+  meldingen: "bell",
+  data: "database",
+  downloads: "folder-down",
+  debug: "bug",
+  about: "info",
+  demo: "flask-conical",
+} as const satisfies Record<string, IconName>;
+
+export type SectionIconId = keyof typeof SECTION_ICONS;

@@ -23,6 +23,7 @@ pub enum Scope {
     Todos,
     Notities,
     Xp,
+    Info,
 }
 
 impl Scope {
@@ -35,6 +36,7 @@ impl Scope {
         Scope::Todos,
         Scope::Notities,
         Scope::Xp,
+        Scope::Info,
     ];
 
     pub const fn as_str(&self) -> &'static str {
@@ -47,11 +49,12 @@ impl Scope {
             Scope::Todos => "todos",
             Scope::Notities => "notities",
             Scope::Xp => "xp",
+            Scope::Info => "info",
         }
     }
 
     /// Parse a scope name (case-insensitive). English tool-pack names are
-    /// accepted as aliases: calendar, homework, grades, messages, notes.
+    /// accepted as aliases: calendar, homework, grades, messages, notes, info.
     pub fn parse(value: &str) -> Option<Scope> {
         match value.trim().to_ascii_lowercase().as_str() {
             "agenda" | "calendar" => Some(Scope::Agenda),
@@ -62,6 +65,7 @@ impl Scope {
             "todos" => Some(Scope::Todos),
             "notities" | "notes" => Some(Scope::Notities),
             "xp" => Some(Scope::Xp),
+            "info" => Some(Scope::Info),
             _ => None,
         }
     }
@@ -324,8 +328,9 @@ mod tests {
         assert_eq!(Scope::parse("grades"), Some(Scope::Cijfers));
         assert_eq!(Scope::parse("notes"), Some(Scope::Notities));
         assert_eq!(Scope::parse("xp"), Some(Scope::Xp));
+        assert_eq!(Scope::parse("info"), Some(Scope::Info));
         assert_eq!(Scope::parse("profiel"), None);
-        assert_eq!(Scope::ALL.len(), 8);
+        assert_eq!(Scope::ALL.len(), 9);
     }
 
     #[test]

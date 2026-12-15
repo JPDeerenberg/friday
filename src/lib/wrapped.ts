@@ -8,6 +8,8 @@
  * caller; cards that are still face-down are never counted or revealed.
  */
 import type { Grade } from "./types.ts";
+import { diffDays } from "./ai-time.ts";
+import { localDateKey } from "./local-date.ts";
 import { numericGrade, subjectTotals } from "./quick-grades.ts";
 import {
   RARITY_META,
@@ -93,9 +95,7 @@ export function buildWrapped(input: WrappedInput): WrappedSlide[] {
   const slides: WrappedSlide[] = [];
   const daysIn = Math.max(
     0,
-    Math.floor(
-      (input.now.getTime() - seasonStart(input.season).getTime()) / 86400000,
-    ),
+    diffDays(localDateKey(seasonStart(input.season)), localDateKey(input.now)),
   );
   slides.push({ kind: "intro", season: input.season, daysIn });
 

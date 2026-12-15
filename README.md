@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="Licentie: MIT" /></a>
-  <img src="https://img.shields.io/badge/versie-2.26.2-blue" alt="Versie 2.26.2" />
+  <img src="https://img.shields.io/badge/versie-2.27.0-blue" alt="Versie 2.27.0" />
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Android%20%7C%20iOS%20%7C%20Web-6f42c1" alt="Windows, Linux, macOS, Android, iOS en web" />
 </p>
 
@@ -24,11 +24,13 @@
 - **Wrapped, XP en missies.** Je schooljaar als verhaal: bekijk je Wrapped, verdien XP met missies en geopende kaarten en klim in seizoensniveau.
 - **Vrienden delen en vergelijken.** Deel je rooster met een link of QR-code. Een vriend opent hem, jij ziet jullie roosters naast elkaar. Alleen-lezen, zonder Friday-server.
 - **Cijfercalculator.** Bereken je gemiddelde, simuleer een volgend cijfer of kijk welk cijfer je nog nodig hebt.
-- **AI-assistent en Friday's Plan.** Stel vragen over je schoolwerk en laat Friday een studieplanning maken. Optioneel, met je eigen API-sleutel; een bericht versturen of een agenda-afspraak maken vraagt eerst om bevestiging.
+- **AI-assistent en Friday's Plan.** Stel vragen over je schoolwerk en laat Friday een studieplanning maken. Optioneel, met je eigen API-sleutel; een bericht versturen of een agenda-afspraak aanpassen/verwijderen vraagt eerst om bevestiging. Met MCP (optioneel, ook via je lokale netwerk) kan je eigen AI-agent Friday doorzoeken en bedienen.
+- **Dashboard naar je zin.** Kies in Instellingen → Dashboard welke blokken je ziet en in welke volgorde; verborgen blokken halen geen data op.
+- **Snelle updates.** Friday laat weten wanneer er een nieuwe versie is (met release-opmerkingen) en werkt de webversie direct bij.
 - **Offline verder.** Recente agenda, cijfers, berichten en opdrachten blijven beschikbaar uit de cache, ook als het even niet lukt om Magister te bereiken.
 - **Alles van Magister.** Agenda, cijfers, berichten, opdrachten, afwezigheid, activiteiten, bronnen, leermiddelen en studiewijzers in één Nederlandse app.
 - **Android-extra's.** Achtergrondsynchronisatie met meldingen voor nieuwe cijfers en huiswerk, plus automatische Niet storen tijdens lessen.
-- **Meldingen op desktop en web.** Op Windows en Linux krijg je systeemmeldingen voor nieuwe cijfers, berichten, deadlines en agendawijzigingen, met een systeemvakpictogram en optioneel starten bij inloggen. In de browser werken meldingen zolang Friday open is.
+- **Meldingen op desktop en web.** Op Windows en Linux krijg je systeemmeldingen voor nieuwe cijfers, berichten, deadlines en agendawijzigingen, met een systeemvakpictogram, optioneel starten bij inloggen en een optionele achtergrondservice die ook meldt als het venster dicht is. In de browser werken meldingen zolang Friday open is.
 - **Overal.** Windows, Linux, macOS, Android, iPhone (via Sideloadly) en de webversie/PWA.
 
 <p align="center">
@@ -68,7 +70,8 @@ Meer uitleg per platform, inclusief de F-Droid-QR en de SmartScreen-melding op W
 - **Linux:** de tray heeft `libayatana-appindicator3` nodig (Debian/Ubuntu: `sudo apt install libayatana-appindicator3-1`). Op Wayland werkt de tray via StatusNotifier; op oudere desktops kan het pictogram ontbreken terwijl meldingen wel werken.
 - **Flatpak:** geef de app toegang tot `org.freedesktop.Notifications` en `org.kde.StatusNotifierWatcher` (bijvoorbeeld met `--talk-name=` voor beide). Zonder die toegang blijven tray en meldingen stil.
 - **Sluiten naar systeemvak** en **starten bij inloggen** staan standaard uit. Bij automatisch starten opent Friday verborgen in het systeemvak; via het tray-menu open je het venster of start je direct een controle.
-- De gezien-status van de laatste controle (de laatst geziene items) staat lokaal in IndexedDB (`friday-notify`) en wordt bij uitloggen gewist. Er gaat niets naar een server.
+- **Achtergrondservice (desktop):** in Instellingen → Meldingen kun je de kleine `friday-notifier`-service installeren (zonder beheerdersrechten, start mee met je account). Die stuurt meldingen ook wanneer het venster dicht is; zodra hij draait, neemt hij de gezien-status over zodat je nooit dubbele meldingen krijgt. Zie [docs/NOTIFIER.md](docs/NOTIFIER.md).
+- De gezien-status van de laatste controle (de laatst geziene items) staat lokaal in IndexedDB (`friday-notify`) of in `notify_state.json` van de service en wordt bij uitloggen gewist. Er gaat niets naar een server. Meldingen tonen nooit verborgen cijferwaarden.
 
 > **Demo:** [fridayapp.nl/?demo=1](https://fridayapp.nl/?demo=1) opent Friday met fictieve data — geen account nodig. Er wordt niets opgeslagen.
 
@@ -81,6 +84,8 @@ Op desktop en Android praat Friday rechtstreeks met Magister; je wachtwoord gaat
 - [Installatie per platform](docs/INSTALL.md)
 - [Zelf hosten en lokaal ontwikkelen](docs/SELF-HOSTING.md)
 - [Architectuur en inlogflow](docs/ARCHITECTURE.md)
+- [MCP-server voor AI-agents](docs/MCP.md)
+- [Achtergrondmeldingen op desktop](docs/NOTIFIER.md)
 - [Privacy per platform](docs/PRIVACY.md)
 - [Beveiliging en kwetsbaarheden melden](SECURITY.md)
 - [Bijdragen](CONTRIBUTING.md)
@@ -116,11 +121,13 @@ An open-source Magister client for your timetable, grades, messages and homework
 - **Wrapped, XP and missions.** Your school year as a story: open Wrapped, earn XP with missions and opened cards, and climb the season level.
 - **Share and compare with friends.** Share your timetable with a link or QR code. A friend opens it and you see both timetables side by side. Read-only, with no Friday server.
 - **Grade calculator.** Calculate your average, simulate a next grade, or see what grade you still need.
-- **AI assistant and Friday's Plan.** Ask questions about your schoolwork and let Friday build a study plan. Optional, with your own API key; sending a message or creating a calendar item asks for confirmation first.
+- **AI assistant and Friday's Plan.** Ask questions about your schoolwork and let Friday build a study plan. Optional, with your own API key; sending a message or changing/deleting a calendar item asks for confirmation first. With MCP (optional, including local-network access) your own AI agent can search and operate Friday.
+- **Dashboard your way.** Choose which blocks appear and in what order in Settings → Dashboard; hidden blocks fetch no data.
+- **Update popup.** Friday tells you when a new version is available (with release notes) and updates the web version in place.
 - **Works offline.** Recent timetable, grades, messages and assignments stay available from the cache when Magister cannot be reached.
 - **All of Magister.** Timetable, grades, messages, assignments, absences, activities, sources, learning materials and study guides in one Dutch app.
 - **Android extras.** Background sync with notifications for new grades and homework, plus automatic Do Not Disturb during lessons.
-- **Desktop and web notifications.** Windows and Linux get system notifications for new grades, messages, deadlines and timetable changes, plus a tray icon and optional start-at-login. In the browser notifications work while Friday is open.
+- **Desktop and web notifications.** Windows and Linux get system notifications for new grades, messages, deadlines and timetable changes, plus a tray icon, optional start-at-login and an optional background service that keeps notifying when the window is closed. In the browser notifications work while Friday is open.
 - **Everywhere.** Windows, Linux, macOS, Android, iPhone (via Sideloadly) and the web version/PWA.
 
 <p align="center">
@@ -160,6 +167,8 @@ On desktop and Android, Friday talks to Magister directly; your password goes to
 - [Install per platform](docs/INSTALL.md)
 - [Self-hosting and local development](docs/SELF-HOSTING.md)
 - [Architecture and login flow](docs/ARCHITECTURE.md)
+- [MCP server for AI agents](docs/MCP.md)
+- [Desktop background notifications](docs/NOTIFIER.md)
 - [Privacy per platform](docs/PRIVACY.md)
 - [Security and reporting vulnerabilities](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)

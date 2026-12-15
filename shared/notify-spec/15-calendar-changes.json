@@ -1,0 +1,371 @@
+{
+  "name": "15-calendar-changes",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 1,
+    "calendar": [
+      {
+        "Id": 1,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "les 1",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 2,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "verplaatst",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 3,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "lokaal",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 4,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "docent",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 5,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "vervalt",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 6,
+        "Start": "2026-12-07T09:00:00Z",
+        "Einde": "2026-12-07T10:00:00Z",
+        "Omschrijving": "verwijderd",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 8,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "al vervallen",
+        "Status": 4,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      }
+    ],
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "calendar": [
+      {
+        "Id": 1,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "les 1",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 2,
+        "Start": "2026-12-06T10:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "verplaatst",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 3,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "lokaal",
+        "Status": 0,
+        "Lokatie": "B2",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 4,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "docent",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "De Vries"
+          }
+        ]
+      },
+      {
+        "Id": 5,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "vervalt",
+        "Status": 4,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 7,
+        "Start": "2026-12-06T14:00:00Z",
+        "Einde": "2026-12-06T14:00:00Z",
+        "Omschrijving": "nieuw",
+        "Status": 0,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      },
+      {
+        "Id": 8,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "al vervallen",
+        "Status": 4,
+        "Lokatie": "A1",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ]
+      }
+    ]
+  },
+  "options": {},
+  "expected": {
+    "events": [
+      {
+        "type": "calendar",
+        "page": "calendar",
+        "id": "2",
+        "title": "6 agendawijzigingen",
+        "body": "verplaatst is verplaatst en 5 andere(n)",
+        "changes": [
+          {
+            "id": 2,
+            "title": "verplaatst",
+            "start": "2026-12-06T10:00:00Z",
+            "end": "2026-12-06T10:00:00Z",
+            "kinds": [
+              "moved"
+            ],
+            "oldStart": "2026-12-06T09:00:00Z",
+            "oldEnd": "2026-12-06T10:00:00Z"
+          },
+          {
+            "id": 3,
+            "title": "lokaal",
+            "start": "2026-12-06T09:00:00Z",
+            "end": "2026-12-06T10:00:00Z",
+            "kinds": [
+              "room"
+            ],
+            "oldRoom": "A1",
+            "newRoom": "B2"
+          },
+          {
+            "id": 4,
+            "title": "docent",
+            "start": "2026-12-06T09:00:00Z",
+            "end": "2026-12-06T10:00:00Z",
+            "kinds": [
+              "teacher"
+            ],
+            "oldTeacher": "Jansen",
+            "newTeacher": "De Vries"
+          },
+          {
+            "id": 5,
+            "title": "vervalt",
+            "start": "2026-12-06T09:00:00Z",
+            "end": "2026-12-06T10:00:00Z",
+            "kinds": [
+              "cancelled"
+            ]
+          },
+          {
+            "id": 7,
+            "title": "nieuw",
+            "start": "2026-12-06T14:00:00Z",
+            "end": "2026-12-06T14:00:00Z",
+            "kinds": [
+              "new"
+            ]
+          },
+          {
+            "id": 6,
+            "title": "verwijderd",
+            "start": "2026-12-07T09:00:00Z",
+            "end": "2026-12-07T10:00:00Z",
+            "kinds": [
+              "removed"
+            ]
+          }
+        ],
+        "relevance": 20
+      }
+    ],
+    "state": {
+      "version": 1,
+      "calendar": [
+        {
+          "Id": 1,
+          "Start": "2026-12-06T09:00:00Z",
+          "Einde": "2026-12-06T10:00:00Z",
+          "Omschrijving": "les 1",
+          "Status": 0,
+          "Lokatie": "A1",
+          "Docenten": [
+            {
+              "Naam": "Jansen"
+            }
+          ]
+        },
+        {
+          "Id": 2,
+          "Start": "2026-12-06T10:00:00Z",
+          "Einde": "2026-12-06T10:00:00Z",
+          "Omschrijving": "verplaatst",
+          "Status": 0,
+          "Lokatie": "A1",
+          "Docenten": [
+            {
+              "Naam": "Jansen"
+            }
+          ]
+        },
+        {
+          "Id": 3,
+          "Start": "2026-12-06T09:00:00Z",
+          "Einde": "2026-12-06T10:00:00Z",
+          "Omschrijving": "lokaal",
+          "Status": 0,
+          "Lokatie": "B2",
+          "Docenten": [
+            {
+              "Naam": "Jansen"
+            }
+          ]
+        },
+        {
+          "Id": 4,
+          "Start": "2026-12-06T09:00:00Z",
+          "Einde": "2026-12-06T10:00:00Z",
+          "Omschrijving": "docent",
+          "Status": 0,
+          "Lokatie": "A1",
+          "Docenten": [
+            {
+              "Naam": "De Vries"
+            }
+          ]
+        },
+        {
+          "Id": 5,
+          "Start": "2026-12-06T09:00:00Z",
+          "Einde": "2026-12-06T10:00:00Z",
+          "Omschrijving": "vervalt",
+          "Status": 4,
+          "Lokatie": "A1",
+          "Docenten": [
+            {
+              "Naam": "Jansen"
+            }
+          ]
+        },
+        {
+          "Id": 7,
+          "Start": "2026-12-06T14:00:00Z",
+          "Einde": "2026-12-06T14:00:00Z",
+          "Omschrijving": "nieuw",
+          "Status": 0,
+          "Lokatie": "A1",
+          "Docenten": [
+            {
+              "Naam": "Jansen"
+            }
+          ]
+        },
+        {
+          "Id": 8,
+          "Start": "2026-12-06T09:00:00Z",
+          "Einde": "2026-12-06T10:00:00Z",
+          "Omschrijving": "al vervallen",
+          "Status": 4,
+          "Lokatie": "A1",
+          "Docenten": [
+            {
+              "Naam": "Jansen"
+            }
+          ]
+        }
+      ],
+      "calendarSyncedAt": 1796558400000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

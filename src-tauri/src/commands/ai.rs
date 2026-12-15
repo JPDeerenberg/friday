@@ -1,6 +1,7 @@
 use crate::ai::providers::{self, AiConfig, AiMessage, AiProviderType, StreamEvent};
 use crate::ai::tools::{
-    self, execute_pending_action, execute_tool, PendingAction, PendingActionStore,
+    self, execute_pending_action, execute_tool_with_opened_grades, PendingAction,
+    PendingActionStore,
 };
 use crate::client::SharedClient;
 use crate::models::ai_schedule::{
@@ -809,6 +810,10 @@ fn is_write_tool_name(name: &str) -> bool {
     name == "send_message"
         || name == "mark_messages_read"
         || name == "create_calendar_event"
+        || name == "update_calendar_event"
+        || name == "delete_calendar_event"
+        || name == "delete_calendar_events"
+        || name == "undo_last_calendar_change"
         || crate::ai::tools::NOTES_WRITE_TOOLS.contains(&name)
         || PLAN_WRITE_TOOLS.contains(&name)
         || name == "run_update_ai_schedule"
@@ -892,6 +897,7 @@ pub async fn ai_chat_with_tools(
     page_context: Option<String>,
     person_id: i64,
     plan_settings: Option<Value>,
+    opened_grade_ids: Option<Vec<i64>>,
 ) -> Result<AiChatWithToolsResult, String> {
     let mut config = state.config.lock().map_err(|e| e.to_string())?.clone();
     let profile =
@@ -902,6 +908,9 @@ pub async fn ai_chat_with_tools(
         .as_ref()
         .map(parse_plan_settings)
         .unwrap_or_default();
+    // Fail-closed hidden-grade egress for every grade-returning AI tool.
+    let opened_grade_set: std::collections::HashSet<i64> =
+        opened_grade_ids.unwrap_or_default().into_iter().collect();
 
     let mut messages: Vec<providers::AiMessage> = serde_json::from_str(&messages_json)
         .map_err(|e| format!("Ongeldig berichtformaat: {}", e))?;
@@ -1216,6 +1225,10 @@ pub async fn ai_chat_with_tools(
                         | "undo_last_ai_plan_change"
                         | "set_homework_duration"
                         | "run_update_ai_schedule"
+                        | "get_day_overview"
+                        | "get_week_overview"
+                        | "find_upcoming_tests"
+                        | "get_unfinished_homework"
                 );
                 let exec = async {
                     if is_notes_tool(&tool_call.name) {
@@ -1239,13 +1252,39 @@ pub async fn ai_chat_with_tools(
                         )
                         .await
                     } else {
+                        let mut tool_args = tool_call.arguments.clone();
+                        if tool_call.name == "search_everything" {
+                            // Desktop notes live in the managed notes state; inject
+                            // them so search_everything covers the AI-Geheugen too.
+                            let snapshot =
+                                crate::commands::ai_notes::ai_read_notes(&notes_state).await;
+                            if let Some(obj) = tool_args.as_object_mut() {
+                                if let Some(content) =
+                                    snapshot.get("content").and_then(|v| v.as_str())
+                                {
+                                    obj.insert(
+                                        "_notes_content".to_string(),
+                                        Value::String(content.to_string()),
+                                    );
+                                }
+                                if let Some(updated) =
+                                    snapshot.get("updated_at").and_then(|v| v.as_str())
+                                {
+                                    obj.insert(
+                                        "_notes_updated_at".to_string(),
+                                        Value::String(updated.to_string()),
+                                    );
+                                }
+                            }
+                        }
                         let mut c = client.lock().await;
-                        execute_tool(
+                        execute_tool_with_opened_grades(
                             &mut c,
                             &tool_call.name,
-                            &tool_call.arguments,
+                            &tool_args,
                             person_id,
                             &state.pending_actions,
+                            &opened_grade_set,
                         )
                         .await
                     }
@@ -1267,7 +1306,10 @@ pub async fn ai_chat_with_tools(
                     },
                     Ok(tr) => tr,
                 };
-                if tool_result.success && is_write_tool_name(&tool_call.name) {
+                if tool_result.success
+                    && is_write_tool_name(&tool_call.name)
+                    && tool_result.data.get("status").and_then(|v| v.as_str()) != Some("preview")
+                {
                     successful_writes += 1;
                 }
                 if !tool_result.success {
@@ -1723,6 +1765,35 @@ async fn handle_schedule_tool(
     app: &AppHandle,
 ) -> tools::ToolResult {
     match tool_name {
+        "get_day_overview"
+        | "get_week_overview"
+        | "find_upcoming_tests"
+        | "get_unfinished_homework" => {
+            let items = schedule_state.items.read().await.clone();
+            let mut c = client.lock().await;
+            if c.token_set.is_none() {
+                return tools::ToolResult {
+                    tool: tool_name.to_string(),
+                    success: false,
+                    data: Value::Null,
+                    error: Some("Niet geauthentiseerd bij Magister.".to_string()),
+                };
+            }
+            let mut result = tools::execute_overview_tool(
+                &mut c,
+                tool_name,
+                args,
+                person_id,
+                &items,
+                plan_settings,
+                None,
+            )
+            .await;
+            if result.success {
+                result.data = crate::ai::time::attach_meta(result.data);
+            }
+            return result;
+        }
         "get_ai_schedule" => {
             // Omitted sides fall back to the 3-week default window (Phase 2);
             // spans over 62 days are clamped, like get_calendar_events.

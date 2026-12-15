@@ -916,7 +916,9 @@
       const done =
         action.action_type === "send_message"
           ? "Bericht verzonden."
-          : "Actie bevestigd en uitgevoerd.";
+          : action.action_type.includes("calendar")
+            ? "Agendawijziging bevestigd en uitgevoerd."
+            : "Actie bevestigd en uitgevoerd.";
       messages = [...messages, { role: "assistant", content: done }];
     } catch (e) {
       messages = [...messages, { role: "assistant", content: String(e) }];
@@ -937,9 +939,23 @@
       ...messages,
       {
         role: "assistant",
-        content: "Actie geannuleerd — er is niets verzonden.",
+        content:
+          action.action_type === "send_message"
+            ? "Actie geannuleerd — er is niets verzonden."
+            : "Actie geannuleerd — er is niets gewijzigd.",
       },
     ];
+  }
+
+  function hasChange(action: PendingActionInfo, key: string): boolean {
+    return action.changes !== undefined && key in action.changes;
+  }
+
+  function changeValue(action: PendingActionInfo, key: string): string {
+    const v = action.changes?.[key];
+    if (v === undefined || v === null || v === "") return "—";
+    if (typeof v === "boolean") return v ? "ja" : "nee";
+    return String(v);
   }
 
   function formatRecipients(
@@ -959,6 +975,14 @@
         return "berichten als gelezen markeren";
       case "create_calendar_event":
         return "een agenda-afspraak aanmaken";
+      case "update_calendar_event":
+        return "een agenda-afspraak wijzigen";
+      case "delete_calendar_event":
+        return "een agenda-afspraak verwijderen";
+      case "delete_calendar_events":
+        return "meerdere agenda-afspraken verwijderen";
+      case "undo_last_calendar_change":
+        return "de laatste agendawijziging ongedaan maken";
       default:
         return "een actie uitvoeren";
     }
@@ -1393,6 +1417,90 @@
                         <p class="break-words">
                           <span class="font-bold text-white">Einde:</span>
                           {action.einde ?? "—"}
+                        </p>
+                      </div>
+                    {:else if action.action_type === "update_calendar_event"}
+                      <div class="space-y-1 text-[13px]">
+                        <p class="break-words">
+                          <span class="font-bold text-white">Afspraak:</span>
+                          #{action.id ?? "?"} — {action.omschrijving ?? "—"}
+                        </p>
+                        {#if hasChange(action, "start")}
+                          <p class="break-words">
+                            <span class="font-bold text-white">Start:</span>
+                            {changeValue(action, "start")}
+                          </p>
+                        {/if}
+                        {#if hasChange(action, "einde")}
+                          <p class="break-words">
+                            <span class="font-bold text-white">Einde:</span>
+                            {changeValue(action, "einde")}
+                          </p>
+                        {/if}
+                        {#if hasChange(action, "omschrijving")}
+                          <p class="break-words">
+                            <span class="font-bold text-white">Titel:</span>
+                            {changeValue(action, "omschrijving")}
+                          </p>
+                        {/if}
+                        {#if hasChange(action, "lokatie")}
+                          <p class="break-words">
+                            <span class="font-bold text-white">Locatie:</span>
+                            {changeValue(action, "lokatie")}
+                          </p>
+                        {/if}
+                        {#if hasChange(action, "inhoud")}
+                          <p class="break-words">
+                            <span class="font-bold text-white">Inhoud:</span>
+                            {changeValue(action, "inhoud")}
+                          </p>
+                        {/if}
+                        {#if hasChange(action, "duurt_hele_dag")}
+                          <p class="break-words">
+                            <span class="font-bold text-white">Hele dag:</span>
+                            {changeValue(action, "duurt_hele_dag")}
+                          </p>
+                        {/if}
+                      </div>
+                    {:else if action.action_type === "delete_calendar_event"}
+                      <div class="space-y-1 text-[13px]">
+                        <p class="break-words">
+                          <span class="font-bold text-white">Afspraak:</span>
+                          #{action.snapshot?.id ?? action.id ?? "?"} —
+                          {action.snapshot?.omschrijving ?? "—"}
+                        </p>
+                        <p class="break-words">
+                          <span class="font-bold text-white">Start:</span>
+                          {action.snapshot?.start ?? "—"}
+                        </p>
+                        <p class="break-words">
+                          <span class="font-bold text-white">Einde:</span>
+                          {action.snapshot?.einde ?? "—"}
+                        </p>
+                      </div>
+                    {:else if action.action_type === "delete_calendar_events"}
+                      <div class="space-y-1 text-[13px]">
+                        <p class="font-bold text-white">
+                          Te verwijderen afspraken ({(action.events ?? [])
+                            .length}):
+                        </p>
+                        {#each action.events ?? [] as ev}
+                          <p class="break-words">
+                            #{ev.id ?? "?"} — {ev.omschrijving ?? "—"} ({ev.start ??
+                              "?"}{#if ev.einde}
+                              – {ev.einde}{/if})
+                          </p>
+                        {/each}
+                      </div>
+                    {:else if action.action_type === "undo_last_calendar_change"}
+                      <div class="space-y-1 text-[13px]">
+                        <p class="break-words">
+                          <span class="font-bold text-white">
+                            Ongedaan maken:
+                          </span>
+                          {action.undo_action === "delete"
+                            ? `verwijderde afspraak${action.omschrijving ? ` '${action.omschrijving}'` : ""} opnieuw aanmaken`
+                            : "laatste wijziging terugzetten"}
                         </p>
                       </div>
                     {/if}

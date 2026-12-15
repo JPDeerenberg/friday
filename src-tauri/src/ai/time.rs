@@ -7,10 +7,22 @@
 //! UTC (or an arbitrary device zone) and therefore wrong around midnight Dutch
 //! time. Mirrors `src/lib/ai-time.ts`: same functions, same Dutch strings.
 
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday,
+};
 
 /// Shown to the model so it knows which zone the NOW block uses.
 pub const AMSTERDAM_TZ_NAME: &str = "Europe/Amsterdam";
+
+/// DST failure while mapping a naive Amsterdam wall-clock to an offset.
+/// Mirrors TS `AmsterdamTimeError` kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalTimeError {
+    /// Spring-forward gap: the wall time does not exist.
+    Gap,
+    /// Fall-back overlap: the wall time occurs twice.
+    Ambiguous,
+}
 
 /// Monday-first Dutch weekday names (index with `weekday.number_from_monday() - 1`).
 const WEEKDAYS_NL: [&str; 7] = [
@@ -130,6 +142,215 @@ pub fn now_amsterdam_at(utc: DateTime<Utc>) -> AmsterdamNow {
 /// Shorthand for the user-facing "today".
 pub fn today_amsterdam() -> String {
     now_amsterdam().date
+}
+
+/// Europe/Amsterdam offset for a naive wall-clock time, DST-aware using the
+/// modern EU last-Sunday rule. Returns `Gap` for the spring-forward hour and
+/// `Ambiguous` for the repeated fall-back hour.
+pub fn amsterdam_offset_at_local(naive: NaiveDateTime) -> Result<FixedOffset, LocalTimeError> {
+    let mut found: Option<FixedOffset> = None;
+    for east in [3600i32, 7200i32] {
+        let Some(offset) = FixedOffset::east_opt(east) else {
+            continue;
+        };
+        let Some(utc_naive) = naive.checked_sub_signed(Duration::seconds(east as i64)) else {
+            continue;
+        };
+        let utc = DateTime::<Utc>::from_naive_utc_and_offset(utc_naive, Utc);
+        if amsterdam_offset(utc) == offset {
+            if found.is_some() {
+                return Err(LocalTimeError::Ambiguous);
+            }
+            found = Some(offset);
+        }
+    }
+    found.ok_or(LocalTimeError::Gap)
+}
+
+fn format_naive_with_offset(naive: NaiveDateTime, offset: FixedOffset) -> String {
+    format!(
+        "{}T{}{}",
+        naive.format("%Y-%m-%d"),
+        naive.format("%H:%M:%S"),
+        offset
+    )
+}
+
+fn dst_cet() -> FixedOffset {
+    FixedOffset::east_opt(3600).expect("ai::time: valid CET offset")
+}
+
+fn dst_cest() -> FixedOffset {
+    FixedOffset::east_opt(7200).expect("ai::time: valid CEST offset")
+}
+
+/// Convert a naive Amsterdam wall-clock time to ISO-8601 with offset.
+/// DST gap/overlap yields a Dutch error with a concrete valid suggestion.
+pub fn naive_to_amsterdam_iso(naive: NaiveDateTime) -> Result<String, String> {
+    match amsterdam_offset_at_local(naive) {
+        Ok(offset) => Ok(format_naive_with_offset(naive, offset)),
+        Err(LocalTimeError::Gap) => {
+            let suggested = naive + Duration::hours(1);
+            Err(format!(
+                "Tijd {} bestaat niet in Europe/Amsterdam (de klok springt vooruit). Gebruik bijvoorbeeld {}.",
+                naive.format("%Y-%m-%dT%H:%M:%S"),
+                format_naive_with_offset(suggested, dst_cest())
+            ))
+        }
+        Err(LocalTimeError::Ambiguous) => Err(format!(
+            "Tijd {} komt twee keer voor in Europe/Amsterdam (de klok gaat achteruit). Gebruik bijvoorbeeld {} (vroeg) of {} (laat).",
+            naive.format("%Y-%m-%dT%H:%M:%S"),
+            format_naive_with_offset(naive, dst_cest()),
+            format_naive_with_offset(naive, dst_cet())
+        )),
+    }
+}
+
+/// Remove a fractional-seconds component (`2026-12-15T08:30:00.0000000Z` →
+/// `2026-12-15T08:30:00Z`). Output precision is whole seconds.
+fn strip_fraction(s: &str) -> String {
+    if let Some(dot) = s.find('.') {
+        let after = &s[dot + 1..];
+        let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 {
+            let mut out = String::with_capacity(s.len());
+            out.push_str(&s[..dot]);
+            out.push_str(&after[digits..]);
+            return out;
+        }
+    }
+    s.to_string()
+}
+
+/// Parse a naive date/time string (no zone). Accepts `yyyy-MM-ddTHH:mm[:ss]`,
+/// a space separator, and date-only (midnight). Seconds precision is kept.
+pub fn parse_naive_datetime(s: &str) -> Option<NaiveDateTime> {
+    let base = strip_fraction(s.trim());
+    NaiveDateTime::parse_from_str(&base, "%Y-%m-%dT%H:%M:%S")
+        .ok()
+        .or_else(|| NaiveDateTime::parse_from_str(&base, "%Y-%m-%d %H:%M:%S").ok())
+        .or_else(|| NaiveDateTime::parse_from_str(&base, "%Y-%m-%dT%H:%M").ok())
+        .or_else(|| NaiveDateTime::parse_from_str(&base, "%Y-%m-%d %H:%M").ok())
+        .or_else(|| {
+            NaiveDate::parse_from_str(&base, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+        })
+}
+
+fn parse_rfc3339_with_fraction(s: &str) -> Option<DateTime<FixedOffset>> {
+    let base = strip_fraction(s.trim());
+    let normalized = if base.ends_with('z') {
+        format!("{}+00:00", &base[..base.len() - 1])
+    } else {
+        base
+    };
+    DateTime::parse_from_rfc3339(&normalized)
+        .ok()
+        .or_else(|| DateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S%:z").ok())
+        .or_else(|| DateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%:z").ok())
+}
+
+fn invalid_time_error(input: &str) -> String {
+    format!(
+        "Ongeldige datum/tijd '{}' (verwacht ISO 8601, bv. 2026-12-15T08:30:00, 2026-12-15T08:30:00+01:00 of 2026-12-15T08:30:00Z).",
+        input
+    )
+}
+
+/// Normalize a user/model timestamp to ISO-8601 in Europe/Amsterdam.
+/// Naive input is Amsterdam wall-clock; `Z`/`±hh:mm` is a real instant and is
+/// converted. DST gap/overlap gives a clear Dutch error with a suggestion.
+pub fn to_amsterdam_iso(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_time_error(input));
+    }
+    if let Some(dt) = parse_rfc3339_with_fraction(trimmed) {
+        let utc = dt.with_timezone(&Utc);
+        return Ok(now_amsterdam_at(utc).iso);
+    }
+    let naive = parse_naive_datetime(trimmed).ok_or_else(|| invalid_time_error(input))?;
+    naive_to_amsterdam_iso(naive)
+}
+
+/// Normalize input to Amsterdam wall-clock without offset (`yyyy-MM-ddTHH:mm:ss`).
+/// Used for persisted plan fields (sync keeps wall-clock strings).
+pub fn to_amsterdam_wall(input: &str) -> Result<String, String> {
+    let iso = to_amsterdam_iso(input)?;
+    Ok(iso.chars().take(19).collect())
+}
+
+/// Resolve a naive local time for output (deterministic on DST edge cases):
+/// gap → shifted forward one hour (+02:00), overlap → earlier occurrence (+02:00).
+fn resolve_output_local(naive: NaiveDateTime) -> (NaiveDateTime, FixedOffset) {
+    match amsterdam_offset_at_local(naive) {
+        Ok(offset) => (naive, offset),
+        Err(LocalTimeError::Gap) => (naive + Duration::hours(1), dst_cest()),
+        Err(LocalTimeError::Ambiguous) => (naive, dst_cest()),
+    }
+}
+
+/// Interpret a Magister `Start`/`Einde` string and emit Amsterdam ISO with
+/// offset. Matches the app convention: naive strings are Amsterdam wall-clock;
+/// `Z`/`±hh:mm` strings are genuine UTC instants (including `.0000000Z`).
+pub fn magister_time_to_amsterdam_iso(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(dt) = parse_rfc3339_with_fraction(trimmed) {
+        let utc = dt.with_timezone(&Utc);
+        return Some(now_amsterdam_at(utc).iso);
+    }
+    let naive = parse_naive_datetime(trimmed)?;
+    let (naive, offset) = resolve_output_local(naive);
+    Some(format_naive_with_offset(naive, offset))
+}
+
+/// Current Amsterdam wall-clock time (no offset), for plan timestamps.
+pub fn now_amsterdam_wall_iso() -> String {
+    now_amsterdam().iso.chars().take(19).collect()
+}
+
+/// Current Amsterdam naive wall-clock time.
+pub fn now_amsterdam_naive() -> NaiveDateTime {
+    let utc = Utc::now();
+    utc.with_timezone(&amsterdam_offset(utc)).naive_local()
+}
+
+/// `{ "tz": "Europe/Amsterdam", "now": "..." }` for tool responses.
+pub fn meta_now_value() -> serde_json::Value {
+    let now = now_amsterdam();
+    serde_json::json!({ "tz": now.tz, "now": now.iso })
+}
+
+/// Attach `meta.tz` + `meta.now` to a tool payload. Objects keep their
+/// existing meta fields; arrays become `{items, count, meta}`; scalars become
+/// `{result, meta}`.
+pub fn attach_meta(data: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let now = now_amsterdam();
+    let meta_now = serde_json::json!({ "tz": now.tz, "now": now.iso });
+    match data {
+        Value::Object(mut map) => {
+            match map.get_mut("meta") {
+                Some(Value::Object(meta)) => {
+                    meta.insert("tz".to_string(), Value::String(now.tz.to_string()));
+                    meta.insert("now".to_string(), Value::String(now.iso));
+                }
+                _ => {
+                    map.insert("meta".to_string(), meta_now);
+                }
+            }
+            Value::Object(map)
+        }
+        Value::Array(items) => {
+            let count = items.len();
+            serde_json::json!({ "items": items, "count": count, "meta": meta_now })
+        }
+        other => serde_json::json!({ "result": other, "meta": meta_now }),
+    }
 }
 
 fn parse_date(date_str: &str) -> NaiveDate {
@@ -414,5 +635,105 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("NU: vrijdag 2 oktober 2026"));
+    }
+
+    fn naive(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, mo, d)
+            .unwrap()
+            .and_hms_opt(h, mi, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn offset_at_local_winter_summer_and_dst_edges() {
+        assert_eq!(
+            amsterdam_offset_at_local(naive(2026, 12, 15, 8, 30)),
+            Ok(FixedOffset::east_opt(3600).unwrap())
+        );
+        assert_eq!(
+            amsterdam_offset_at_local(naive(2026, 6, 15, 8, 30)),
+            Ok(FixedOffset::east_opt(7200).unwrap())
+        );
+        assert_eq!(
+            amsterdam_offset_at_local(naive(2026, 3, 29, 2, 30)),
+            Err(LocalTimeError::Gap)
+        );
+        assert_eq!(
+            amsterdam_offset_at_local(naive(2026, 10, 25, 2, 30)),
+            Err(LocalTimeError::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn to_amsterdam_iso_converts_naive_z_and_offset() {
+        // Independent of TZ env: all conversions use the Amsterdam rule.
+        assert_eq!(
+            to_amsterdam_iso("2026-12-15T08:30:00").unwrap(),
+            "2026-12-15T08:30:00+01:00"
+        );
+        assert_eq!(
+            to_amsterdam_iso("2026-06-15T08:30:00").unwrap(),
+            "2026-06-15T08:30:00+02:00"
+        );
+        // Z/offset is a real UTC instant converted to Amsterdam.
+        assert_eq!(
+            to_amsterdam_iso("2026-12-15T08:30:00Z").unwrap(),
+            "2026-12-15T09:30:00+01:00"
+        );
+        assert_eq!(
+            to_amsterdam_iso("2026-12-15T08:30:00.0000000Z").unwrap(),
+            "2026-12-15T09:30:00+01:00"
+        );
+        assert_eq!(
+            to_amsterdam_iso("2026-12-15T08:30:00+00:00").unwrap(),
+            "2026-12-15T09:30:00+01:00"
+        );
+        assert!(to_amsterdam_iso("volgende week").is_err());
+    }
+
+    #[test]
+    fn dst_errors_are_dutch_with_suggestion() {
+        let gap = to_amsterdam_iso("2026-03-29T02:30:00").unwrap_err();
+        assert!(gap.contains("bestaat niet"), "{gap}");
+        assert!(gap.contains("2026-03-29T03:30:00+02:00"), "{gap}");
+        let amb = to_amsterdam_iso("2026-10-25T02:30:00").unwrap_err();
+        assert!(amb.contains("komt twee keer voor"), "{amb}");
+        assert!(amb.contains("2026-10-25T02:30:00+02:00"), "{amb}");
+        assert!(amb.contains("2026-10-25T02:30:00+01:00"), "{amb}");
+    }
+
+    #[test]
+    fn magister_time_convention_winter_summer_and_z_variant() {
+        assert_eq!(
+            magister_time_to_amsterdam_iso("2026-12-15T08:30:00").unwrap(),
+            "2026-12-15T08:30:00+01:00"
+        );
+        assert_eq!(
+            magister_time_to_amsterdam_iso("2026-06-15T08:30:00").unwrap(),
+            "2026-06-15T08:30:00+02:00"
+        );
+        // Z is a real UTC instant (W0-4 convention): 08:30Z -> 09:30 CET.
+        assert_eq!(
+            magister_time_to_amsterdam_iso("2026-12-15T08:30:00.0000000Z").unwrap(),
+            "2026-12-15T09:30:00+01:00"
+        );
+        assert_eq!(
+            magister_time_to_amsterdam_iso("2026-06-15T08:30:00.0000000Z").unwrap(),
+            "2026-06-15T10:30:00+02:00"
+        );
+    }
+
+    #[test]
+    fn attach_meta_sets_tz_now_and_keeps_existing_meta() {
+        let v = attach_meta(serde_json::json!({ "items": [], "meta": { "total": 0 } }));
+        assert_eq!(v["meta"]["total"], 0);
+        assert_eq!(v["meta"]["tz"], "Europe/Amsterdam");
+        assert!(
+            v["meta"]["now"].as_str().unwrap().ends_with("+01:00")
+                || v["meta"]["now"].as_str().unwrap().ends_with("+02:00")
+        );
+        let arr = attach_meta(serde_json::json!([1, 2]));
+        assert_eq!(arr["count"], 2);
+        assert_eq!(arr["meta"]["tz"], "Europe/Amsterdam");
     }
 }

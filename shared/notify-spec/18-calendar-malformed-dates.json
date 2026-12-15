@@ -1,0 +1,80 @@
+{
+  "name": "18-calendar-malformed-dates",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 1,
+    "calendar": [
+      {
+        "Id": 1,
+        "Start": "kapot",
+        "Einde": "ook kapot",
+        "Omschrijving": "x"
+      },
+      {
+        "Id": 0,
+        "Start": "2026-12-06T09:00:00Z",
+        "Omschrijving": "geen id"
+      }
+    ],
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "calendar": [
+      {
+        "Id": 1,
+        "Start": "kapot",
+        "Einde": "ook kapot",
+        "Omschrijving": "x"
+      },
+      {
+        "Id": 2,
+        "Start": "2026-12-06T09:00:00Z",
+        "Omschrijving": "geldig"
+      }
+    ]
+  },
+  "options": {},
+  "expected": {
+    "events": [
+      {
+        "type": "calendar",
+        "page": "calendar",
+        "id": "2",
+        "title": "Agenda gewijzigd",
+        "body": "Nieuw: geldig",
+        "changes": [
+          {
+            "id": 2,
+            "title": "geldig",
+            "start": "2026-12-06T09:00:00Z",
+            "end": "",
+            "kinds": [
+              "new"
+            ]
+          }
+        ],
+        "relevance": 5
+      }
+    ],
+    "state": {
+      "version": 1,
+      "calendar": [
+        {
+          "Id": 1,
+          "Start": "kapot",
+          "Einde": "ook kapot",
+          "Omschrijving": "x"
+        },
+        {
+          "Id": 2,
+          "Start": "2026-12-06T09:00:00Z",
+          "Omschrijving": "geldig"
+        }
+      ],
+      "calendarSyncedAt": 1796558400000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

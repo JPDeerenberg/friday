@@ -1,3 +1,5 @@
+import type { SyncErrorKind } from "./sync-types.ts";
+
 /**
  * Background-sync health (E1f), shared by the Settings card and the compact
  * banner in the layout.
@@ -254,4 +256,195 @@ export function syncHealthBanner(
     return "Achtergrondsynchronisatie is nog niet gelukt. Tik voor hulp.";
   }
   return `Meldingen komen mogelijk te laat: al ${formatSyncAge(age)} geen geslaagde sync. Tik voor hulp.`;
+}
+
+// ---------------------------------------------------- Friday Sync failures
+
+export const SYNC_RETRY_BASE_MS = 30_000;
+export const SYNC_RETRY_MAX_MS = 10 * 60_000;
+export const SYNC_RETRY_JITTER = 0.2;
+
+export interface SyncErrorInfo {
+  kind: SyncErrorKind;
+  /** Calm Dutch message safe to show directly in the UI (never raw provider text). */
+  message: string;
+  retryable: boolean;
+}
+
+function rawErrorText(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message || err.name;
+  if (err && typeof err === "object") {
+    const message = (err as { message?: unknown }).message;
+    if (typeof message === "string") return message;
+  }
+  try {
+    return String(err ?? "");
+  } catch {
+    return "";
+  }
+}
+
+function errorStatus(err: unknown): number | null {
+  if (!err || typeof err !== "object") return null;
+  const status = (err as { status?: unknown }).status;
+  return typeof status === "number" && Number.isFinite(status) ? status : null;
+}
+
+/**
+ * Translate any sync/network/provider error into one calm Dutch state. Our own
+ * intentionally-Dutch sync errors (too large, wrong password, invalid config)
+ * are preserved verbatim; all raw English/HTTP/Rust strings are replaced.
+ */
+export function classifySyncError(err: unknown): SyncErrorInfo {
+  const raw = rawErrorText(err).trim();
+  const status = errorStatus(err);
+  const lower = raw.toLowerCase();
+
+  if (raw.startsWith("Sync-data is te groot")) {
+    return { kind: "too_large", message: raw, retryable: false };
+  }
+  if (
+    raw.startsWith("Sync-wachtwoord") ||
+    raw.startsWith("Het bestaande sync-document is versleuteld") ||
+    raw.startsWith("Deze sync is vergrendeld")
+  ) {
+    return { kind: "encrypted", message: raw, retryable: false };
+  }
+  if (
+    /sync-wachtwoord/i.test(raw) &&
+    /onjuist|onvolledig|versleuteld|vergrendeld/i.test(raw)
+  ) {
+    return {
+      kind: "encrypted",
+      message:
+        "Het sync-document is versleuteld. Voer je sync-wachtwoord in bij Instellingen → Synchronisatie.",
+      retryable: false,
+    };
+  }
+  if (/^synchronisatie loopt al/i.test(raw)) {
+    return { kind: "busy", message: raw, retryable: true };
+  }
+  if (/^synchronisatie staat uit/i.test(raw)) {
+    return {
+      kind: "disabled",
+      message: "Synchronisatie staat uit.",
+      retryable: false,
+    };
+  }
+  if (/^kies een geldige sync-datum/i.test(raw)) {
+    return {
+      kind: "invalid_config",
+      message: "Kies een geldige sync-datum bij Instellingen → Synchronisatie.",
+      retryable: false,
+    };
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    /\b(401|403)\b|unauthorized|forbidden|invalid_grant|sessie is verlopen|niet ingelogd/i.test(
+      lower,
+    )
+  ) {
+    return {
+      kind: "auth",
+      message: "Je sessie is verlopen. Log opnieuw in.",
+      retryable: false,
+    };
+  }
+  if (status === 429 || /\b429\b|too many requests|rate.?limit/i.test(lower)) {
+    return {
+      kind: "rate_limited",
+      message:
+        "Magister is even druk. De synchronisatie wordt automatisch opnieuw geprobeerd.",
+      retryable: true,
+    };
+  }
+  if (/server wordt opgestart|opgestart, even geduld/i.test(lower)) {
+    return {
+      kind: "server_starting",
+      message: "De server wordt opgestart, even geduld…",
+      retryable: true,
+    };
+  }
+  if (
+    status === 0 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    /failed to fetch|load failed|networkerror|network error|offline|time.?out|timed out|econn(?:refused|reset|aborted)|connection (?:refused|reset|closed|error)|error sending request|enotfound|dns|no such host|bad gateway|service unavailable|gateway time-?out|\b(502|503|504)\b/i.test(
+      lower,
+    )
+  ) {
+    return {
+      kind: "offline",
+      message:
+        "Geen verbinding met Magister. De synchronisatie wordt automatisch opnieuw geprobeerd.",
+      retryable: true,
+    };
+  }
+  if (
+    typeof navigator !== "undefined" &&
+    typeof navigator.onLine === "boolean" &&
+    !navigator.onLine
+  ) {
+    return {
+      kind: "offline",
+      message:
+        "Geen internetverbinding. De synchronisatie wordt automatisch opnieuw geprobeerd.",
+      retryable: true,
+    };
+  }
+  return {
+    kind: "other",
+    message: "Synchroniseren is mislukt. Probeer het zo opnieuw.",
+    retryable: true,
+  };
+}
+
+export interface BackoffOptions {
+  baseMs?: number;
+  maxMs?: number;
+  /** Fractional jitter (±), default 20%. */
+  jitter?: number;
+  /** Injectable RNG in [0, 1) for deterministic tests. */
+  random?: () => number;
+}
+
+/**
+ * Exponential retry delay with ±jitter for the Nth consecutive failure
+ * (1-based). Capped at maxMs.
+ */
+export function nextBackoffDelayMs(
+  failures: number,
+  opts: BackoffOptions = {},
+): number {
+  const base =
+    typeof opts.baseMs === "number" && opts.baseMs > 0
+      ? opts.baseMs
+      : SYNC_RETRY_BASE_MS;
+  const max =
+    typeof opts.maxMs === "number" && opts.maxMs > 0
+      ? opts.maxMs
+      : SYNC_RETRY_MAX_MS;
+  const jitter =
+    typeof opts.jitter === "number" && opts.jitter >= 0
+      ? Math.min(1, opts.jitter)
+      : SYNC_RETRY_JITTER;
+  const random = opts.random ?? Math.random;
+  const n = Math.max(1, Math.floor(Number.isFinite(failures) ? failures : 1));
+  const exponent = Math.min(n - 1, 30);
+  const delay = Math.min(max, Math.round(base * 2 ** exponent));
+  if (jitter === 0) return delay;
+  let r = 0;
+  try {
+    r = random();
+  } catch {
+    r = 0.5;
+  }
+  if (!Number.isFinite(r)) r = 0.5;
+  r = Math.min(1, Math.max(0, r));
+  const offset = (r * 2 - 1) * delay * jitter;
+  return Math.max(0, Math.min(max, Math.round(delay + offset)));
 }

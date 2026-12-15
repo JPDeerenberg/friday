@@ -305,9 +305,9 @@ pub async fn download_file(
     #[cfg(target_os = "ios")]
     {
         use tauri::Manager;
-        let window = app.get_webview_window("main").ok_or_else(|| {
-            "Kon het bestand niet delen: geen hoofdvenster gevonden.".to_string()
-        })?;
+        let window = app
+            .get_webview_window("main")
+            .ok_or_else(|| "Kon het bestand niet delen: geen hoofdvenster gevonden.".to_string())?;
         crate::share_file::share_file(&window, &save_path)
             .map_err(|e| format!("Kon het bestand niet delen: {}", e))?;
         return Ok(DownloadResult {

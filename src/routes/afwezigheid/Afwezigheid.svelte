@@ -1,6 +1,7 @@
 <script lang="ts">
   import { personId, resumedAt } from "#lib/stores.ts";
   import { getAbsences, formatDate, getSchoolyears } from "#lib/api.ts";
+  import { localDateKey } from "#lib/local-date.ts";
   import { cacheGet, cacheRefresh } from "#lib/cache.ts";
   import {
     sortSchoolyears,
@@ -57,8 +58,8 @@
         const now = new Date();
         const oneYearAgo = new Date(now);
         oneYearAgo.setFullYear(now.getFullYear() - 1);
-        van = oneYearAgo.toISOString().split("T")[0];
-        tot = now.toISOString().split("T")[0];
+        van = localDateKey(oneYearAgo);
+        tot = localDateKey(now);
       }
 
       await loadAbsences();

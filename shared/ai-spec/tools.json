@@ -4,25 +4,31 @@
     {
       "name": "get_calendar_events",
       "pack": "calendar",
-      "description": "Haal agenda-items/lessen op voor een datumbereik. Standaard is het 3-weken-venster (vorige week t/m volgende week) — laat start/eind weg als dat volstaat. Vraag alleen een ruimer bereik als de gebruiker iets daarbuiten wil weten (bijvoorbeeld een toets over 5 weken, lessen van vorige maand). Maximaal 62 dagen per keer; grote resultaten zijn gepagineerd.",
+      "scopes": ["agenda"],
+      "write": false,
+      "description": "Haal agenda-items op voor een datumbereik of schooljaar (Amsterdam-tijd). Standaard 3 weken; met schoolyear_id het hele jaar (in stukken).",
       "parameters": {
         "type": "object",
         "properties": {
           "start": {
             "type": "string",
-            "description": "Startdatum in yyyy-MM-dd formaat (default: maandag vorige week)"
+            "description": "Start yyyy-MM-dd"
           },
           "end": {
             "type": "string",
-            "description": "Einddatum in yyyy-MM-dd formaat (default: zondag volgende week)"
+            "description": "Eind yyyy-MM-dd"
+          },
+          "schoolyear_id": {
+            "type": "integer",
+            "description": "Schooljaar-ID"
           },
           "offset": {
             "type": "integer",
-            "description": "Aantal items over te slaan bij paginering (default 0)"
+            "description": "Overslaan (default 0)"
           },
           "limit": {
             "type": "integer",
-            "description": "Maximaal aantal items (default 60, max 200)"
+            "description": "Max 200 (default 60)"
           }
         },
         "required": []
@@ -31,17 +37,19 @@
     {
       "name": "get_calendar_event_detail",
       "pack": "calendar",
-      "description": "Haal de volledige details van één les/agenda-item op, inclusief de huiswerktekst. Gebruik dit als get_calendar_events huiswerk signaleert en de gebruiker hulp wil met de inhoud.",
+      "scopes": ["agenda"],
+      "write": false,
+      "description": "Volledige details van één les/agenda-item, inclusief huiswerktekst (Amsterdam-tijd). Gebruik bij huiswerk uit get_calendar_events.",
       "parameters": {
         "type": "object",
         "properties": {
           "id": {
             "type": "integer",
-            "description": "ID van het agenda-item (uit get_calendar_events)"
+            "description": "ID uit get_calendar_events"
           },
           "date": {
             "type": "string",
-            "description": "Datum van de les in yyyy-MM-dd formaat (default: vandaag)"
+            "description": "Datum yyyy-MM-dd (default: vandaag)"
           }
         },
         "required": ["id"]
@@ -50,14 +58,33 @@
     {
       "name": "get_grades",
       "pack": "grades",
-      "description": "Haal recente cijfers op.",
+      "scopes": ["cijfers"],
+      "write": false,
+      "description": "Haal cijfers op (Amsterdam-tijd). Zonder schoolyear_id recent; met schoolyear_id het hele jaar.",
       "parameters": {
         "type": "object",
         "properties": {
           "top": {
             "type": "integer",
-            "description": "Aantal cijfers om op te halen (max 20)",
+            "description": "Max 100 (default 10)",
             "default": 10
+          },
+          "skip": {
+            "type": "integer",
+            "description": "Overslaan (default 0)",
+            "default": 0
+          },
+          "schoolyear_id": {
+            "type": "integer",
+            "description": "Schooljaar-ID"
+          },
+          "vak": {
+            "type": "string",
+            "description": "Vaknaam/afkorting"
+          },
+          "since": {
+            "type": "string",
+            "description": "Vanaf yyyy-MM-dd"
           }
         },
         "required": []
@@ -66,17 +93,19 @@
     {
       "name": "get_full_grade_overview",
       "pack": "grades",
-      "description": "Haal het volledige cijferoverzicht op met gemiddelden per vak. Gebruik dit als de gebruiker vraagt hoe hij/zij ervoor staat per vak, of om gemiddelden te bekijken. Eerst moet je get_schoolyears ophalen voor de juiste IDs.",
+      "scopes": ["cijfers"],
+      "write": false,
+      "description": "Volledig cijferoverzicht met gemiddelden per vak (Amsterdam-tijd). Eerst get_schoolyears voor het ID.",
       "parameters": {
         "type": "object",
         "properties": {
           "schoolyear_id": {
             "type": "integer",
-            "description": "ID van het schooljaar (uit get_schoolyears)"
+            "description": "Schooljaar-ID (get_schoolyears)"
           },
           "einde": {
             "type": "string",
-            "description": "Peildatum in yyyy-MM-dd formaat (gebruik vandaag of einde schooljaar)"
+            "description": "Peildatum yyyy-MM-dd"
           }
         },
         "required": ["schoolyear_id", "einde"]
@@ -85,7 +114,9 @@
     {
       "name": "get_schoolyears",
       "pack": "grades",
-      "description": "Haal schooljaren op voor deze leerling. Nodig voor get_full_grade_overview.",
+      "scopes": ["cijfers"],
+      "write": false,
+      "description": "Haal schooljaren op met id, naam, start, einde en is_current. Gebruik het id voor cijfers, agenda of opdrachten.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -95,25 +126,33 @@
     {
       "name": "get_assignments",
       "pack": "homework",
-      "description": "Haal huiswerk/opdrachten op voor een datumbereik.",
+      "scopes": ["huiswerk"],
+      "write": false,
+      "description": "Haal huiswerk/opdrachten op voor een datumbereik of schooljaar (datums in Amsterdam-tijd). Geef start en eind, of alleen schoolyear_id. Bijv. get_assignments({\"start\":\"2026-12-01\",\"end\":\"2026-12-07\"}).",
       "parameters": {
         "type": "object",
         "properties": {
           "start": {
             "type": "string",
-            "description": "Startdatum in yyyy-MM-dd formaat"
+            "description": "Startdatum yyyy-MM-dd"
           },
           "end": {
             "type": "string",
-            "description": "Einddatum in yyyy-MM-dd formaat"
+            "description": "Einddatum yyyy-MM-dd"
+          },
+          "schoolyear_id": {
+            "type": "integer",
+            "description": "Optioneel: schooljaar-ID (uit get_schoolyears) voor het hele schooljaar"
           }
         },
-        "required": ["start", "end"]
+        "required": []
       }
     },
     {
       "name": "get_assignment_detail",
       "pack": "homework",
+      "scopes": ["huiswerk"],
+      "write": false,
       "description": "Haal de volledige details van een specifieke opdracht op, inclusief bijlagen (bestanden).",
       "parameters": {
         "type": "object",
@@ -129,6 +168,8 @@
     {
       "name": "get_messages",
       "pack": "messages",
+      "scopes": ["berichten"],
+      "write": false,
       "description": "Haal berichten op uit een map (bijvoorbeeld 'Postvak IN', 'Verzonden items', 'Verwijderde items'). Zonder folder-parameter wordt de eerste map gebruikt (meestal Postvak IN).",
       "parameters": {
         "type": "object",
@@ -149,6 +190,8 @@
     {
       "name": "get_message_content",
       "pack": "messages",
+      "scopes": ["berichten"],
+      "write": false,
       "description": "Haal de inhoud van een specifiek bericht op. Gebruik dit als de gebruiker wil weten wat er in een bericht staat.",
       "parameters": {
         "type": "object",
@@ -164,6 +207,8 @@
     {
       "name": "send_message",
       "pack": "messages",
+      "scopes": ["berichten"],
+      "write": true,
       "description": "Stuur een bericht via Magister. Gebruik dit om een bericht te verzenden naar een medeleerling, docent of klas.",
       "parameters": {
         "type": "object",
@@ -201,6 +246,8 @@
     {
       "name": "mark_messages_read",
       "pack": "messages",
+      "scopes": ["berichten"],
+      "write": true,
       "description": "Markeer een of meerdere berichten als gelezen. Geef de bericht-ID's op.",
       "parameters": {
         "type": "object",
@@ -219,25 +266,33 @@
     {
       "name": "get_absences",
       "pack": "info",
-      "description": "Haal absentie/verzuim op voor een datumbereik.",
+      "scopes": ["info"],
+      "write": false,
+      "description": "Haal absenties/verzuim op voor een datumbereik of schooljaar (datums in Amsterdam-tijd). Geef start en eind, of alleen schoolyear_id. Bijv. get_absences({\"schoolyear_id\":123}).",
       "parameters": {
         "type": "object",
         "properties": {
           "start": {
             "type": "string",
-            "description": "Startdatum in yyyy-MM-dd formaat"
+            "description": "Startdatum yyyy-MM-dd (default: maandag vorige week)"
           },
           "end": {
             "type": "string",
-            "description": "Einddatum in yyyy-MM-dd formaat"
+            "description": "Einddatum yyyy-MM-dd (default: zondag volgende week)"
+          },
+          "schoolyear_id": {
+            "type": "integer",
+            "description": "Optioneel: schooljaar-ID (uit get_schoolyears) voor het hele schooljaar"
           }
         },
-        "required": ["start", "end"]
+        "required": []
       }
     },
     {
       "name": "get_studiewijzers",
       "pack": "info",
+      "scopes": ["info"],
+      "write": false,
       "description": "Haal studiewijzers op (studiehandleidingen per vak).",
       "parameters": {
         "type": "object",
@@ -248,6 +303,8 @@
     {
       "name": "get_activities",
       "pack": "info",
+      "scopes": ["info"],
+      "write": false,
       "description": "Haal buitenschoolse activiteiten op.",
       "parameters": {
         "type": "object",
@@ -258,6 +315,8 @@
     {
       "name": "get_bronnen",
       "pack": "info",
+      "scopes": ["info"],
+      "write": false,
       "description": "Haal digitale leermaterialen en bronnen op (bijvoorbeeld lesmateriaal links, websites).",
       "parameters": {
         "type": "object",
@@ -268,6 +327,8 @@
     {
       "name": "get_leermiddelen",
       "pack": "info",
+      "scopes": ["info"],
+      "write": false,
       "description": "Haal digitale leermiddelen op (lesmateriaal, digitale boeken).",
       "parameters": {
         "type": "object",
@@ -278,6 +339,8 @@
     {
       "name": "get_profile_info",
       "pack": "info",
+      "scopes": ["info"],
+      "write": false,
       "description": "Haal uitgebreide profielinformatie op: naam, klas, adres, opleidingsgegevens, mentor.",
       "parameters": {
         "type": "object",
@@ -288,7 +351,21 @@
     {
       "name": "get_today_summary",
       "pack": "core",
-      "description": "Krijg een compleet overzicht van vandaag: rooster, cijfers, opdrachten, berichten, alle data in één keer.",
+      "scopes": ["agenda", "huiswerk", "cijfers", "berichten"],
+      "write": false,
+      "description": "Krijg een compleet overzicht van vandaag: rooster, cijfers, opdrachten, berichten, alle data in één keer (vandaag in Amsterdam-tijd).",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "get_server_info",
+      "pack": "core",
+      "scopes": [],
+      "write": false,
+      "description": "Geef serverinformatie: app-versie, tijdzone, huidig Amsterdams tijdstip (Amsterdam-tijd), persoon, schooljaar, scopes, schrijftoegang en limieten.",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -298,6 +375,8 @@
     {
       "name": "read_notes",
       "pack": "notes",
+      "scopes": ["notities"],
+      "write": false,
       "description": "Lees het AI-geheugen (feiten over de gebruiker). Lees opnieuw na een schrijfactie om de nieuwe revisie te zien.",
       "parameters": {
         "type": "object",
@@ -308,6 +387,8 @@
     {
       "name": "append_note",
       "pack": "notes",
+      "scopes": ["notities"],
+      "write": true,
       "description": "Onthoud één feit: voegt een bullet toe onder een rubriek (wordt aangemaakt als hij ontbreekt). Goedkoopste en veiligste schrijfactie — gebruik dit als het kan.",
       "parameters": {
         "type": "object",
@@ -327,6 +408,8 @@
     {
       "name": "edit_note",
       "pack": "notes",
+      "scopes": ["notities"],
+      "write": true,
       "description": "Werk één feit bij: exacte vervanging van oude naar nieuwe tekst. Moet precies één keer voorkomen, anders een fout.",
       "parameters": {
         "type": "object",
@@ -346,6 +429,8 @@
     {
       "name": "replace_notes",
       "pack": "notes",
+      "scopes": ["notities"],
+      "write": true,
       "description": "Volledige herschrijving van het AI-geheugen (bijvoorbeeld om samen te vatten bij de limiet). Geef expected_revision mee uit read_notes.",
       "parameters": {
         "type": "object",
@@ -365,7 +450,9 @@
     {
       "name": "list_files",
       "pack": "homework",
-      "description": "Som bijlagen op waar de gebruiker bij kan (opdrachten, berichten, lessen). Standaard het 3-weken-venster. Roep dit aan als de gebruiker hulp wil met een opdracht, toets of bericht met bijlagen, en lees daarna zelf met read_attachment_text — vraag niet eerst om toestemming.",
+      "scopes": ["huiswerk"],
+      "write": false,
+      "description": "Som bijlagen op waar de gebruiker bij kan (opdrachten, berichten, lessen; datums in Amsterdam-tijd). Standaard het 3-weken-venster. Roep dit aan als de gebruiker hulp wil met een opdracht, toets of bericht met bijlagen, en lees daarna zelf met read_attachment_text — vraag niet eerst om toestemming.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -392,6 +479,8 @@
     {
       "name": "read_attachment_text",
       "pack": "homework",
+      "scopes": ["huiswerk"],
+      "write": false,
       "description": "Lees de tekstinhoud van een bijlage (PDF, Word .docx, tekstbestand; op desktop ook PowerPoint .pptx), per pagina van maximaal 8000 tekens. Gebruik file_id uit list_files (of een URL). Grote bestanden lees je in pagina's via offset/next_offset.",
       "parameters": {
         "type": "object",
@@ -423,7 +512,9 @@
     {
       "name": "calculate_grade_scenario",
       "pack": "grades",
-      "description": "Bereken cijfer-scenario's voor een vak: benodigd cijfer voor de volgende toets om een streefcijfer te halen, voorspeld gemiddelde na een hypothetisch cijfer, minimum cijfer om te slagen, en het effect op je totale gemiddelde. Geef de huidige cijfers mee (grades: lijst van {value, weight}) óf een schoolyear_id + subject zodat de tool ze zelf ophaalt. Gebruik dit voor 'wat heb ik nodig'-vragen over cijfers.",
+      "scopes": ["cijfers"],
+      "write": false,
+      "description": "Bereken cijfer-scenario's voor een vak: benodigd cijfer voor de volgende toets om een streefcijfer te halen, voorspeld gemiddelde na een hypothetisch cijfer, minimum cijfer om te slagen, en het effect op je totale gemiddelde. Geef de huidige cijfers mee (grades: lijst van {value, weight}) óf een schoolyear_id + subject zodat de tool ze zelf ophaalt. Gebruik dit voor 'wat heb ik nodig'-vragen over cijfers (peildatum in Amsterdam-tijd).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -517,7 +608,9 @@
     {
       "name": "create_calendar_event",
       "pack": "calendar",
-      "description": "Maak een persoonlijke agenda-afspraak/herinnering aan (bijvoorbeeld een studiemoment of deadline-reminder). Deze actie wordt pas uitgevoerd nadat de gebruiker deze bevestigt.",
+      "scopes": ["agenda"],
+      "write": true,
+      "description": "Maak een persoonlijke agenda-afspraak/herinnering aan (bijvoorbeeld een studiemoment of deadline-reminder). Deze actie wordt pas uitgevoerd nadat de gebruiker deze bevestigt. Tijdstippen in Amsterdam-tijd (ISO 8601; Z/±hh:mm wordt omgerekend).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -551,8 +644,105 @@
       }
     },
     {
+      "name": "update_calendar_event",
+      "pack": "calendar",
+      "scopes": ["agenda"],
+      "write": true,
+      "description": "Wijzig een persoonlijke agenda-afspraak (titel, locatie, inhoud of tijd; Amsterdam-tijd, ISO 8601; Z/±hh:mm wordt omgerekend). Alleen eigen persoonlijke afspraken (Type 1); lessen, schoolafspraken en Friday Sync kunnen niet. De wijziging wordt pas uitgevoerd na bevestiging door de gebruiker.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "ID van de persoonlijke afspraak (uit get_calendar_events)"
+          },
+          "start": {
+            "type": "string",
+            "description": "Nieuwe startdatum/tijd in ISO-formaat (Amsterdam-tijd)"
+          },
+          "einde": {
+            "type": "string",
+            "description": "Nieuwe einddatum/tijd in ISO-formaat (Amsterdam-tijd)"
+          },
+          "omschrijving": {
+            "type": "string",
+            "description": "Nieuwe titel/korte omschrijving"
+          },
+          "lokatie": {
+            "type": "string",
+            "description": "Nieuwe locatie (leeg om te wissen)"
+          },
+          "inhoud": {
+            "type": "string",
+            "description": "Nieuwe volledige omschrijving (leeg om te wissen)"
+          },
+          "duurt_hele_dag": {
+            "type": "boolean",
+            "description": "Hele dag (alleen meegeven als dit wijzigt)"
+          }
+        },
+        "required": ["id"]
+      }
+    },
+    {
+      "name": "delete_calendar_event",
+      "pack": "calendar",
+      "scopes": ["agenda"],
+      "write": true,
+      "description": "Verwijder een persoonlijke agenda-afspraak (Amsterdam-tijd). Alleen eigen persoonlijke afspraken (Type 1); lessen, schoolafspraken en Friday Sync worden geweigerd. Geeft een snapshot van wat verwijderd is en is ongedaan te maken met undo_last_calendar_change; uitvoering wacht op bevestiging.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "ID van de persoonlijke afspraak (uit get_calendar_events)"
+          }
+        },
+        "required": ["id"]
+      }
+    },
+    {
+      "name": "delete_calendar_events",
+      "pack": "calendar",
+      "scopes": ["agenda"],
+      "write": true,
+      "description": "Verwijder meerdere persoonlijke agenda-afspraken in één keer (Amsterdam-tijd). Toont eerst een voorvertoning: zonder confirm=true krijg je alleen de lijst terug die verwijderd zou worden; roep na bevestiging opnieuw aan met confirm=true. Alleen eigen persoonlijke afspraken (Type 1); lessen, schoolafspraken en Friday Sync worden geweigerd.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "Lijst van ID's van persoonlijke afspraken"
+          },
+          "confirm": {
+            "type": "boolean",
+            "description": "Echt verwijderen pas na bevestiging (default false = voorvertoning)",
+            "default": false
+          }
+        },
+        "required": ["ids"]
+      }
+    },
+    {
+      "name": "undo_last_calendar_change",
+      "pack": "calendar",
+      "scopes": ["agenda"],
+      "write": true,
+      "description": "Maak de laatste agendawijziging via de AI ongedaan (verwijderde afspraak opnieuw aanmaken of gewijzigde afspraak terugzetten; Amsterdam-tijd). Herstel maakt een nieuwe afspraak met dezelfde gegevens; de oude id komt niet terug. Wacht op bevestiging.",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
       "name": "download_file",
       "pack": "homework",
+      "scopes": ["huiswerk"],
+      "write": false,
       "description": "Download een bestand van een opgegeven URL (uit de Magister API). Geeft de bestandsgrootte en het MIME-type terug. Gebruik read_attachment_text als je de inhoud van een PDF/Word/tekstbestand wilt lezen.",
       "parameters": {
         "type": "object",
@@ -568,7 +758,9 @@
     {
       "name": "get_ai_schedule",
       "pack": "plan",
-      "description": "Lees de huidige AI-planning (Friday's Plan) voor een datumbereik. Bevat alleen AI-items (huiswerk-blokken, study, slaap, vrije tijd), niet de echte Magister-lessen. Standaard is het 3-weken-venster; grote resultaten zijn gepagineerd.",
+      "scopes": ["plan"],
+      "write": false,
+      "description": "Lees de huidige AI-planning (Friday's Plan) voor een datumbereik (datums in Amsterdam-tijd). Bevat alleen AI-items (huiswerk-blokken, study, slaap, vrije tijd), niet de echte Magister-lessen. Standaard is het 3-weken-venster; grote resultaten zijn gepagineerd.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -595,7 +787,9 @@
     {
       "name": "create_ai_schedule_item",
       "pack": "plan",
-      "description": "Voeg een item toe aan de AI-planning (huiswerk, studieblok, pauze, eigen item). Alleen voor AI-planning, nooit voor de echte Magister-agenda.",
+      "scopes": ["plan"],
+      "write": true,
+      "description": "Voeg een item toe aan de AI-planning (huiswerk, studieblok, pauze, eigen item). Alleen voor AI-planning, nooit voor de echte Magister-agenda. Tijden in Amsterdam-tijd.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -653,7 +847,9 @@
     {
       "name": "update_ai_schedule_item",
       "pack": "plan",
-      "description": "Werk een bestaand AI-planning item bij (verplaatsen, urgentie/duratie wijzigen).",
+      "scopes": ["plan"],
+      "write": true,
+      "description": "Werk een bestaand AI-planning item bij (verplaatsen, urgentie/duratie wijzigen). Tijden in Amsterdam-tijd.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -704,6 +900,8 @@
     {
       "name": "complete_ai_schedule_item",
       "pack": "plan",
+      "scopes": ["plan"],
+      "write": true,
       "description": "Markeer een AI-planning item als voltooid.",
       "parameters": {
         "type": "object",
@@ -719,6 +917,8 @@
     {
       "name": "dismiss_ai_schedule_item",
       "pack": "plan",
+      "scopes": ["plan"],
+      "write": true,
       "description": "Negeer/wijs een AI-planning item af (uitsluiten van volgende herplanning). Anders dan verwijderen: dismissed items blijven bestaan maar worden uitgesloten van replans.",
       "parameters": {
         "type": "object",
@@ -734,6 +934,8 @@
     {
       "name": "set_homework_duration",
       "pack": "homework",
+      "scopes": ["huiswerk"],
+      "write": true,
       "description": "Stel de geschatte duur in voor een huiswerkopdracht. Gebruik dit wanneer een opdracht geen estimated_minutes heeft — toont een UI voor duur+urgentie en onthoudt het voor volgende planningen. Nooit zelf een duur gissen als deze ontbreekt.",
       "parameters": {
         "type": "object",
@@ -763,6 +965,8 @@
     {
       "name": "run_update_ai_schedule",
       "pack": "plan",
+      "scopes": ["plan"],
+      "write": true,
       "description": "Trigger 'Update AI Schedule' — herplan deze week + volgende week op basis van echte lessen, open opdrachten en bestaande planning. Zelfde als de handmatige knop.",
       "parameters": {
         "type": "object",
@@ -773,6 +977,8 @@
     {
       "name": "delete_ai_schedule_item",
       "pack": "plan",
+      "scopes": ["plan"],
+      "write": true,
       "description": "Verwijder een AI-planning item definitief. Anders dan dismiss: het item is weg en telt nergens meer mee.",
       "parameters": {
         "type": "object",
@@ -788,7 +994,9 @@
     {
       "name": "move_ai_schedule_item",
       "pack": "plan",
-      "description": "Verplaats een AI-planning item naar een nieuw starttijdstip (de duur blijft gelijk). Controleert overlap en stelt vrije plekken voor bij conflict.",
+      "scopes": ["plan"],
+      "write": true,
+      "description": "Verplaats een AI-planning item naar een nieuw starttijdstip (de duur blijft gelijk; Amsterdam-tijd). Controleert overlap en stelt vrije plekken voor bij conflict.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -807,6 +1015,8 @@
     {
       "name": "get_plan_settings",
       "pack": "plan",
+      "scopes": ["plan"],
+      "write": false,
       "description": "Lees de AI-planning instellingen (slaaptijden, blokkades, reistijd-buffer) zodat je ze kunt uitleggen en respecteren bij het plannen.",
       "parameters": {
         "type": "object",
@@ -817,7 +1027,9 @@
     {
       "name": "get_free_slots",
       "pack": "plan",
-      "description": "Zoek vrije plekken om huiswerk of studieblokken te plannen (lessen, slaap en blokkades al afgetrokken). Gebruik dit in plaats van te gissen waar ruimte is.",
+      "scopes": ["plan"],
+      "write": false,
+      "description": "Zoek vrije plekken om huiswerk of studieblokken te plannen (lessen, slaap en blokkades al afgetrokken; datums in Amsterdam-tijd). Gebruik dit in plaats van te gissen waar ruimte is.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -840,7 +1052,302 @@
     {
       "name": "undo_last_ai_plan_change",
       "pack": "plan",
+      "scopes": ["plan"],
+      "write": true,
       "description": "Maak de laatste AI-planwijziging ongedaan (aanmaken, wijzigen, verplaatsen, voltooien, afwijzen of verwijderen).",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "search_everything",
+      "pack": "search",
+      "scopes": [],
+      "write": false,
+      "description": "Doorzoek meerdere bronnen tegelijk (agenda, opdrachten, cijfers, berichten, notities, studiewijzers, bronnen, leermiddelen). Bronnen buiten je token-scopes worden overgeslagen en staan in searched.skipped. Voorbeeld: search_everything({\"query\":\"wiskunde toets\"}).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Zoekterm(en); case- en accentongevoelig, kleine typfouten toegestaan"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "calendar",
+                "assignments",
+                "grades",
+                "messages",
+                "notes",
+                "studiewijzers",
+                "bronnen",
+                "leermiddelen"
+              ]
+            },
+            "description": "Optioneel: alleen deze bronnen doorzoeken"
+          },
+          "start": {
+            "type": "string",
+            "description": "Optionele startdatum yyyy-MM-dd"
+          },
+          "end": {
+            "type": "string",
+            "description": "Optionele einddatum yyyy-MM-dd"
+          },
+          "schoolyear_id": {
+            "type": "integer",
+            "description": "Optioneel: schooljaar-ID voor agenda/opdrachten/cijfers"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximaal aantal hits (default 20, max 100)",
+            "default": 20
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Aantal hits overslaan (default 0)",
+            "default": 0
+          }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "search_calendar",
+      "pack": "search",
+      "scopes": ["agenda"],
+      "write": false,
+      "description": "Zoek in agenda-items op tekst, vak, docent, lokaal of toets/huiswerk. Werkt binnen een datumbereik of schooljaar. Voorbeeld: search_calendar({\"vak\":\"Frans\",\"only_tests\":true}).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Optionele zoekterm in omschrijving, inhoud, opmerking of aantekening"
+          },
+          "vak": {
+            "type": "string",
+            "description": "Optioneel: filter op vaknaam"
+          },
+          "docent": {
+            "type": "string",
+            "description": "Optioneel: filter op docent (code of naam)"
+          },
+          "lokaal": {
+            "type": "string",
+            "description": "Optioneel: filter op lokaal"
+          },
+          "only_tests": {
+            "type": "boolean",
+            "description": "Alleen toetsmomenten"
+          },
+          "only_homework": {
+            "type": "boolean",
+            "description": "Alleen huiswerkitems"
+          },
+          "start": {
+            "type": "string",
+            "description": "Startdatum yyyy-MM-dd"
+          },
+          "end": {
+            "type": "string",
+            "description": "Einddatum yyyy-MM-dd"
+          },
+          "schoolyear_id": {
+            "type": "integer",
+            "description": "Optioneel: schooljaar-ID (uit get_schoolyears)"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximaal aantal hits (default 20, max 100)",
+            "default": 20
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Aantal hits overslaan (default 0)",
+            "default": 0
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "search_grades",
+      "pack": "search",
+      "scopes": ["cijfers"],
+      "write": false,
+      "description": "Zoek en filter cijfers op vak, tekst, cijferbereik of datum binnen een schooljaar of alle jaren. Verborgen cijfers worden nooit getoond. Voorbeeld: search_grades({\"vak\":\"Wiskunde\",\"min\":6}).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "vak": {
+            "type": "string",
+            "description": "Optioneel: filter op vaknaam of afkorting"
+          },
+          "query": {
+            "type": "string",
+            "description": "Optionele zoekterm in vak, kolomtitel of omschrijving"
+          },
+          "schoolyear_id": {
+            "type": "integer",
+            "description": "Optioneel: schooljaar-ID (uit get_schoolyears)"
+          },
+          "all_years": {
+            "type": "boolean",
+            "description": "Doorzoek alle schooljaren"
+          },
+          "min": {
+            "type": "number",
+            "description": "Minimaal cijfer (inclusief)"
+          },
+          "max": {
+            "type": "number",
+            "description": "Maximaal cijfer (inclusief)"
+          },
+          "since": {
+            "type": "string",
+            "description": "Alleen cijfers vanaf deze datum (yyyy-MM-dd)"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximaal aantal hits (default 20, max 100)",
+            "default": 20
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Aantal hits overslaan (default 0)",
+            "default": 0
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "search_messages",
+      "pack": "search",
+      "scopes": ["berichten"],
+      "write": false,
+      "description": "Zoek berichten op onderwerp of afzender in een map, eventueel binnen een datumbereik. Magister zoekt server-side via trefwoorden; wat gedekt is staat in searched. Voorbeeld: search_messages({\"query\":\"mentor\"}).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Zoekterm"
+          },
+          "folder": {
+            "type": "string",
+            "description": "Optioneel: mapnaam (bijv. Postvak IN)"
+          },
+          "from": {
+            "type": "string",
+            "description": "Optionele startdatum yyyy-MM-dd"
+          },
+          "to": {
+            "type": "string",
+            "description": "Optionele einddatum yyyy-MM-dd"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximaal aantal hits (default 20, max 100)",
+            "default": 20
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Aantal hits overslaan (default 0)",
+            "default": 0
+          }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "get_day_overview",
+      "pack": "search",
+      "scopes": ["agenda", "huiswerk", "plan"],
+      "write": false,
+      "description": "Krijg één dagoverzicht met lessen, huiswerk, toetsen, planblokken en vrije plekken. Gebruik dit voor vragen over één specifieke dag. Voorbeeld: get_day_overview({\"date\":\"2026-12-15\"}).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string",
+            "description": "Datum yyyy-MM-dd (default: vandaag, Amsterdam-tijd)"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "get_week_overview",
+      "pack": "search",
+      "scopes": ["agenda", "huiswerk", "plan"],
+      "write": false,
+      "description": "Krijg een weekoverzicht met lessen, huiswerk, toetsen, planblokken en vrije plekken per dag. Geef de maandag van de week op (default: deze week). Voorbeeld: get_week_overview({\"week_start\":\"2026-12-14\"}).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "week_start": {
+            "type": "string",
+            "description": "Maandag van de week yyyy-MM-dd (default: maandag van deze week)"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "find_upcoming_tests",
+      "pack": "search",
+      "scopes": ["agenda"],
+      "write": false,
+      "description": "Zoek aankomende toetsen en proefwerken in de agenda, inclusief toetssignalen in opmerkingen. Standaard de komende 6 weken. Voorbeeld: find_upcoming_tests({\"weeks\":4}).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "weeks": {
+            "type": "integer",
+            "description": "Aantal weken vooruit (default 6, max 26)",
+            "default": 6
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "get_unfinished_homework",
+      "pack": "search",
+      "scopes": ["agenda", "huiswerk"],
+      "write": false,
+      "description": "Haal openstaand huiswerk op: opdrachten die nog niet ingeleverd/afgesloten zijn en open huiswerk in de agenda. Voorbeeld: get_unfinished_homework({}).",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "list_subjects",
+      "pack": "search",
+      "scopes": ["cijfers"],
+      "write": false,
+      "description": "Som de vakken van dit schooljaar op met naam en afkorting. Gebruik dit om een vaknaam op te zoeken voor een filter. Voorbeeld: list_subjects({}).",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "list_teachers",
+      "pack": "search",
+      "scopes": ["agenda"],
+      "write": false,
+      "description": "Som docenten op uit de agenda en opdrachten, met docentcode of achternaam (privacyredactie). Voorbeeld: list_teachers({}).",
       "parameters": {
         "type": "object",
         "properties": {},

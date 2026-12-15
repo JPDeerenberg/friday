@@ -615,6 +615,18 @@ export function migrationEntryId(season?: string): string {
 export const cardEntryId = (cardId: number | string): string =>
   `card:${cardId}`;
 
+/**
+ * Idempotency-key helper for stock XP effects: trade record ids are
+ * `trade:<uuid>` (or a deterministic `trade:sell:<hash>` / `trade:legacy:<hash>`),
+ * ledger ids are `stock:<tradeId>` with the `trade:` prefix stripped once, so
+ * `stockEntryId("trade:abc")` → `stock:abc`. A trade can never pay or charge
+ * twice, even when replayed/merged.
+ */
+export function stockEntryId(tradeId: string): string {
+  const bare = tradeId.startsWith("trade:") ? tradeId.slice(6) : tradeId;
+  return `stock:${bare}`;
+}
+
 export interface MigrationParams {
   device: string;
   /** Trusted timestamp (ms) supplied by the caller. */

@@ -1,0 +1,38 @@
+[package]
+name = "friday-notifier"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone desktop background notification service for Friday (no Tauri)."
+
+[lib]
+name = "friday_notifier"
+path = "src/lib.rs"
+
+[[bin]]
+name = "friday-notifier"
+path = "src/main.rs"
+
+[dependencies]
+# Shared Magister protocol plus Tauri-free auth/session/client core (keyring,
+# token persistence, 30 s token_refresh.lock protocol, lock-free GET helpers).
+magister-core = { path = "../magister-core" }
+friday-auth = { path = "../friday-auth" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "7"
+# Cross-process advisory file locks for state/single-instance (same flock family
+# as the app's token_refresh.lock).
+fs4 = "1.1"
+rand = "0.10"
+log = "0.4"
+# Pure-Rust D-Bus backend (`z` = zbus); never pulls libdbus/dbus-rs.
+notify-rust = { version = "4", default-features = false, features = ["z"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

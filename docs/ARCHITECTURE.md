@@ -14,6 +14,9 @@ Friday is one SvelteKit single-page app with three ways to reach Magister. The U
 - **Routing:** custom, not SvelteKit file routing. `src/routes/+page.svelte` lazy-loads page components based on the `currentPage` store. The navigation stack and resume signal live in `src/lib/stores.ts`.
 - **State:** global stores in `src/lib/stores.ts`; settings in `localStorage`; app data in IndexedDB through `src/lib/cache.ts` and `src/lib/offline.ts`.
 - **Caching:** short TTLs (5–30 minutes) with stale-while-revalidate. Parallel dashboard fetches use `Promise.allSettled()` so one failing section does not take down the rest.
+- **Dashboard layout:** `src/lib/dashboard-layout.ts` is a pure widget registry + layout sanitizer (`order`/`hidden`, forward-compatible). `Dashboard.svelte` is a thin shell over `components/dashboard/*`; `dashboard-data.ts` fetches only the needs of visible widgets. Persisted in `userSettings.dashboardLayout` and synced with the `settings` category.
+- **Dates:** `src/lib/local-date.ts` provides local `yyyy-MM-dd` and wall-clock helpers; `ai-time.ts` owns Europe/Amsterdam "now". UTC slices are guarded by `no-utc-date-slice.test.ts`.
+- **Updates:** `updates.ts` handles the GitHub check (ETag/304), show/dismiss/snooze/skip logic; `components/UpdateDialog.svelte` is mounted once in `+layout.svelte` and uses `MarkdownRenderer` for release notes.
 - **HTML safety:** remote HTML is sanitized at the data boundary with DOMPurify (`src/lib/sanitize.ts`). Every `{@html}` receives already-safe markup.
 
 ## Data paths
@@ -49,9 +52,18 @@ The invariants are documented in [AGENTS.md](../AGENTS.md) §5 and in [fixes/FRI
 - `src-tauri/src/lib.rs` registers commands with `generate_handler!`.
 - `commands/*` are thin `#[tauri::command]` wrappers returning `Result<T, String>`.
 - `models/*` map Magister's PascalCase JSON to snake_case with serde renames.
-- `client.rs` owns token lifecycle and HTTP. It is the highest-risk file in the repo.
-- `auth.rs`, `tls.rs` and `secure_store.rs` handle OAuth, TLS and OS credential storage.
-- `ai/` contains the native AI loop, providers, attachment reader, planner, budgets and time handling.
+- `crates/friday-auth` owns the Tauri-free token lifecycle, keyring secure store, session persistence and the 30 s `token_refresh.lock` refresh protocol. `src-tauri/src/client.rs` and `secure_store.rs` re-export it plus Tauri host shims, so the invariants in AGENTS §5 remain in one place.
+- `auth.rs`, `tls.rs` handle OAuth/TLS (re-exporting `magister-core`); `jni.rs` is Android-only glue.
+- `ai/` contains the native AI loop, providers, attachment reader, planner, budgets and time handling (Europe/Amsterdam).
+- `mcp_server.rs` + `mcp/` implement the built-in loopback/LAN HTTP MCP server: bearer token, scopes incl. `info`, `allow_write`, hidden-grade egress filter, audit ring, LAN guards (private peer, local Host, no Origin, token ≥32 chars, auth throttle). `mcp/tools.rs` is hand-mirrored from `shared/ai-spec/tools.json` and pinned by a parity test.
+
+## Friday Sync
+
+Friday Sync stores a JSON document in a hidden Magister appointment (`Friday Sync`). Each entry is `{key, category, rev, updatedAt, device, deleted, value}`; merge uses HLC/trusted-time stamps with device tie-break, tombstones persist and are GC'd after 90 days, and a budget preflight rejects documents that would exceed the chunk limit. Settings sync uses an explicit allow-list (`SYNCED_SETTING_KEYS`; secrets such as `mcpToken` and device preferences never sync). The XP ledger travels as per-device segments; stocks are append-only `trade:<uuid>` events (`stocks-sync.ts`) replayed deterministically so a trade can pay XP at most once. Plan items stay opaque local wall-clock strings.
+
+## Desktop notification service
+
+`crates/friday-notifier` is a standalone binary (no Tauri dependency, own release profile) that shares `friday-auth` for keyring tokens and refresh locking. It polls Magister on a ≥15 min jittered interval, computes diffs from shared golden fixtures (`shared/notify-spec/`), never leaks hidden grade values, and delivers via `notify-rust` (pure-Rust zbus backend). **Single-writer rule:** when `notifier_heartbeat.json` is newer than 3 minutes, the in-app TS engine stands down for the categories the service owns; the Tauri tray + 60 s `notify-tick` remains only as fallback. The service's first run is a silent baseline; `--install`/`--uninstall` manage per-user autostart; packaging uses a Tauri `externalBin` sidecar. See `docs/NOTIFIER.md`.
 
 ## Web API
 
@@ -77,7 +89,8 @@ Do Not Disturb uses the same exact-alarm mechanism and needs the user-granted `S
 
 ## AI
 
-- Tool definitions and the system prompt come from `shared/ai-spec/` (`tools.json`, `prompt.nl.md`). Both the TypeScript and Rust sides render the same spec.
+- Tool definitions and the system prompt come from `shared/ai-spec/` (`tools.json`, `prompt.nl.md`). Both the TypeScript and Rust sides render the same spec, and the hand-mirrored MCP table is parity-tested against it. Tools are grouped into packs (`core`, `calendar`, `homework`, `tests`, `grades`, `messages`, `plan`, `notes`, `reminders`, `info`, `search`); MCP exposes all packs, the in-app router picks packs per request.
+- Dates are Europe/Amsterdam wall-clock: naive input is Amsterdam, `Z`/offset is an instant, output carries ISO offset plus `meta.tz`/`meta.now`.
 - Profiles (`lite`, `standard`, `full`) and the deterministic tool router live in `shared/ai-spec/profiles.json` and `router.json`.
 - The native loop is in `src-tauri/src/commands/ai.rs`; the web loop is in `src/lib/ai-loop.ts`. Both have the same round limit and verification rules.
 - On desktop and Android, AI requests go from the device to the chosen provider. On web, they pass through `/api/ai/*`, carrying the user's API key and prompts. The API does not store either.
@@ -88,11 +101,15 @@ Do Not Disturb uses the same exact-alarm mechanism and needs the user-granted `S
 src/                       SvelteKit SPA — routes/*, lib/* (api, stores, cache, ai, planner)
 static/                    icons and PWA manifest
 src-tauri/src/             Rust backend — commands/*, models/*, client.rs, auth.rs,
-                           tls.rs, secure_store.rs, ai/*, jni.rs
+                           tls.rs, secure_store.rs, ai/*, mcp*, desktop_notify.rs, jni.rs
 src-tauri/gen/android/     Kotlin — MainActivity, SyncWorker, SyncAlarmReceiver,
                            SyncStateManager, NotificationHelper, DndScheduler/Receiver
 crates/magister-core/      shared protocol: auth flow, TLS, TokenSet, jsparser
+crates/friday-auth/        Tauri-free client/session/secure_store/refresh lock
+crates/friday-notifier/    standalone desktop notification service (zbus)
 crates/web-api/            stateless Axum API and Dockerfile
+shared/ai-spec/            tools, prompt, profiles, router (+ cases)
+shared/notify-spec/        golden notifier diff fixtures (Rust + TS)
 Dockerfile.web / Caddyfile / docker-compose.yml   VPS stack
 .github/workflows/         deploy-web.yml (Pages), release.yml (desktop + Android)
 ```

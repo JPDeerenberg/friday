@@ -24,9 +24,11 @@ import {
 } from "./quests.ts";
 import { appendEntry, makeEntry, type LedgerEntry } from "./xp-ledger.ts";
 
-const MON = new Date(2026, 10, 9, 10); // Monday 9 Nov 2026
+// Fixed UTC instants at Amsterdam midday, so tests are independent of the
+// machine timezone (TZ matrix) while quest rollover itself uses Amsterdam.
+const MON = new Date(Date.UTC(2026, 10, 9, 10)); // Monday 9 Nov 2026, 11:00 Amsterdam
 const at = (offsetDays: number, h = 10) =>
-  new Date(2026, 10, 9 + offsetDays, h);
+  new Date(Date.UTC(2026, 10, 9 + offsetDays, h));
 
 /** The first day in a window where the homework mission is on the board. */
 function dayWithHomework(): Date {
@@ -37,18 +39,38 @@ function dayWithHomework(): Date {
   throw new Error("homework mission never rotates in");
 }
 
-describe("keys", () => {
+describe("keys (Europe/Amsterdam rollover)", () => {
   it("uses ISO weeks that start on Monday", () => {
-    assert.equal(weekKey(new Date(2026, 10, 9)), "2026-W46");
-    assert.equal(weekKey(new Date(2026, 10, 15)), "2026-W46");
-    assert.equal(weekKey(new Date(2026, 10, 16)), "2026-W47");
-    assert.equal(weekKey(new Date(2026, 0, 1)), "2026-W01");
-    assert.equal(weekKey(new Date(2027, 0, 1)), "2026-W53");
+    assert.equal(weekKey(new Date(Date.UTC(2026, 10, 9, 12))), "2026-W46");
+    assert.equal(weekKey(new Date(Date.UTC(2026, 10, 15, 12))), "2026-W46");
+    assert.equal(weekKey(new Date(Date.UTC(2026, 10, 16, 12))), "2026-W47");
+    assert.equal(weekKey(new Date(Date.UTC(2026, 0, 1, 12))), "2026-W01");
+    assert.equal(weekKey(new Date(Date.UTC(2027, 0, 1, 12))), "2026-W53");
   });
   it("formats days and school years", () => {
-    assert.equal(dayKey(new Date(2026, 0, 5)), "2026-01-05");
-    assert.equal(questSeason(new Date(2026, 7, 1)), "2026-2027");
-    assert.equal(questSeason(new Date(2026, 6, 31)), "2025-2026");
+    assert.equal(dayKey(new Date(Date.UTC(2026, 0, 5, 12))), "2026-01-05");
+    assert.equal(questSeason(new Date(Date.UTC(2026, 7, 1, 12))), "2026-2027");
+    assert.equal(questSeason(new Date(Date.UTC(2026, 6, 31, 12))), "2025-2026");
+  });
+  it("X-6: derives day/week/season keys from Amsterdam time, not device-local time", () => {
+    // 2026-12-15 23:30 UTC = 2026-12-16 00:30 CET in Amsterdam.
+    assert.equal(dayKey(new Date("2026-12-15T23:30:00Z")), "2026-12-16");
+    // 2026-06-15 22:30 UTC = 2026-06-16 00:30 CEST in Amsterdam.
+    assert.equal(dayKey(new Date("2026-06-15T22:30:00Z")), "2026-06-16");
+    // New school year starts at Amsterdam midnight on 1 August (CEST).
+    assert.equal(questSeason(new Date("2026-07-31T22:30:00Z")), "2026-2027");
+    assert.equal(questSeason(new Date("2026-07-31T21:30:00Z")), "2025-2026");
+    // Monday 2026-11-09 00:30 CET is still Monday in Amsterdam.
+    assert.equal(
+      weekKey(new Date("2026-11-08T23:30:00Z")),
+      weekKey(new Date("2026-11-09T12:00:00Z")),
+    );
+  });
+  it("X-6: weekStreak counts Amsterdam weeks around the Sunday/Monday edge", () => {
+    const active = ["2026-W45", "2026-W46"];
+    // 2026-11-08 23:30 UTC is Monday 9 Nov 00:30 Amsterdam (week 46).
+    const s: QuestState = { ...emptyQuestState(MON), activeWeeks: active };
+    assert.equal(weekStreak(s, new Date("2026-11-08T23:30:00Z")), 2);
   });
 });
 
@@ -92,10 +114,12 @@ describe("completing missions", () => {
       ["d-open"],
     );
     assert.equal(r1.awarded, 3);
-    assert.equal(r1.state.xp, 3);
+    // Pure reducer only tracks mission progress; the wallet is ledger-derived.
+    assert.equal(r1.state.xp, 0);
+    assert.equal(r1.state.dayXp, 3);
     const r2 = applyQuestEvent(r1.state, "app_open", MON);
     assert.deepEqual(r2.completed, []);
-    assert.equal(r2.state.xp, 3);
+    assert.equal(r2.awarded, 0);
   });
   it("counts progress towards a target before completing", () => {
     const now = dayWithHomework();
@@ -184,10 +208,12 @@ describe("completing missions", () => {
     }
     assert.ok(s.dayXp <= DAILY_XP_CAP);
     assert.ok(total <= DAILY_XP_CAP + WEEKLY_XP_CAP);
-    assert.equal(s.xp, total);
+    // No unbacked wallet increase in the pure reducer (X-2).
+    assert.equal(s.xp, 0);
   });
   it("caps a full week and a full day at the same limits for everyone", () => {
     let s = emptyQuestState(at(0));
+    let awardedTotal = 0;
     for (let d = 0; d < 7; d++) {
       const now = at(d);
       for (const ev of [
@@ -201,24 +227,32 @@ describe("completing missions", () => {
         "wrapped_viewed",
         "translated",
       ] as const) {
-        for (let i = 0; i < 10; i++) s = applyQuestEvent(s, ev, now).state;
+        for (let i = 0; i < 10; i++) {
+          const r = applyQuestEvent(s, ev, now);
+          s = r.state;
+          awardedTotal += r.awarded;
+        }
       }
+      assert.ok(s.dayXp <= DAILY_XP_CAP, `day ${d} xp ${s.dayXp}`);
     }
-    assert.ok(s.xp <= 7 * DAILY_XP_CAP + WEEKLY_XP_CAP, `xp ${s.xp}`);
+    assert.ok(awardedTotal <= 7 * DAILY_XP_CAP + WEEKLY_XP_CAP);
     assert.ok(s.weekXp <= WEEKLY_XP_CAP);
+    assert.equal(s.xp, 0);
   });
 });
 
 describe("rolling over", () => {
   it("resets the day's progress tomorrow but keeps the points", () => {
     const r = applyQuestEvent(emptyQuestState(MON), "app_open", MON);
-    const tomorrow = rollState(r.state, at(1));
+    // Rollover does not touch the (ledger-derived) compat wallet.
+    const withWallet = { ...r.state, xp: 3 };
+    const tomorrow = rollState(withWallet, at(1));
     assert.deepEqual(tomorrow.dailyDone, []);
     assert.equal(tomorrow.dayXp, 0);
     assert.equal(tomorrow.xp, 3);
   });
   it("starts a new season in August and keeps the dedupe log", () => {
-    const june = new Date(2027, 5, 15, 10);
+    const june = new Date(Date.UTC(2027, 5, 15, 12));
     const s = applyQuestEvent(
       emptyQuestState(june),
       "app_open",
@@ -226,8 +260,9 @@ describe("rolling over", () => {
       1,
       "keep-me",
     ).state;
-    assert.equal(s.xp, 3);
-    const august = rollState(s, new Date(2027, 7, 20, 10));
+    assert.equal(s.dayXp, 3);
+    const withWallet = { ...s, xp: 3 };
+    const august = rollState(withWallet, new Date(Date.UTC(2027, 7, 20, 12)));
     assert.equal(august.season, "2027-2028");
     assert.equal(august.xp, 0);
     assert.deepEqual(august.activeWeeks, []);

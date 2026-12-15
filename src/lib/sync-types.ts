@@ -20,7 +20,8 @@ export type SyncCategory =
   | "calendar"
   | "grades"
   | "chats"
-  | "todos";
+  | "todos"
+  | "stocks";
 
 export interface SyncCategoryState {
   enabled: boolean;
@@ -29,7 +30,8 @@ export interface SyncCategoryState {
 /**
  * Default per-category switches for a device that has no stored preference
  * yet. `todos` starts OFF: todos are local-only until the user explicitly
- * turns their sync category on.
+ * turns their sync category on. `stocks` is on by default like the other
+ * school/game data categories (append-only trade events, see stocks-sync.ts).
  */
 export const DEFAULT_SYNC_CATEGORIES: Record<SyncCategory, SyncCategoryState> =
   {
@@ -46,7 +48,161 @@ export const DEFAULT_SYNC_CATEGORIES: Record<SyncCategory, SyncCategoryState> =
     grades: { enabled: true },
     chats: { enabled: true },
     todos: { enabled: false },
+    stocks: { enabled: true },
   };
+
+/**
+ * Settings sync allow-list (S-6). Only these keys from `userSettings` may
+ * travel in the `settings.*` entries of the sync document. Everything that
+ * is a secret, a per-device capability/scheduler/tray preference, or a
+ * device-local storage choice is explicitly listed in DEVICE_LOCAL_SETTING_KEYS
+ * below and is never collected or applied. New settings keys must be
+ * classified (see sync-settings.test.ts) before they can sync.
+ */
+export const SYNCED_SETTING_KEYS = [
+  // UI / display preferences
+  "startPage",
+  "dashboardLayout",
+  "roundedGraphs",
+  "showSummary",
+  "decimalPoints",
+  "compactView",
+  "zoomGraph",
+  "showWeekend",
+  "weekView",
+  "themeColor",
+  "backgroundMode",
+  "motionStyle",
+  "customThemeColor",
+  "hideCancelled",
+  "combineLessons",
+  "showBreakSeparator",
+  "breakThresholdMinutes",
+  "showMinpunten",
+  "highlightFailing",
+  "restoreHiddenGrades",
+  "gamesEnabled",
+  // Grades configuration
+  "letterGradeRules",
+  "retakeRule",
+  "gradeRounding",
+  "judgeRounded",
+  "lettersGetCards",
+  "compensationEnabled",
+  "compensation",
+  "compensationExcluded",
+  "gradeReveal",
+  "cardIntensity",
+  "insufficientThreshold",
+  "seDetection",
+  "grade_se_overrides",
+  "teacherAliases",
+  // User-facing notification preferences (not the device scheduler/engine keys)
+  "notifyMessages",
+  "notifyGrades",
+  "notifyDeadlines",
+  "notifyCalendar",
+  "notifyAutoDnd",
+  // Update popup preference (owned by updates.ts, not always in DEFAULT_SETTINGS)
+  "updateNotifications",
+] as const;
+
+export const DEVICE_LOCAL_SETTING_KEYS = [
+  // Sensitive / local MCP server config: never leaves this device.
+  "mcpEnabled",
+  "mcpToken",
+  "mcpAllowWrite",
+  "mcpLanAccess",
+  // Per-device notification engine / tray / scheduler preferences.
+  "notifyEnabled",
+  "notifyIntervalMinutes",
+  "notifyNightSleep",
+  "notifyNightSleepStart",
+  "notifyNightSleepEnd",
+  "notifyCloseToTray",
+  "notifyStartAtLogin",
+  // Notifications/sensors/capabilities that describe one device.
+  "uiHaptics",
+  "cardSound",
+  "offlineStorage",
+  "widgetLessons",
+  "widgetHomework",
+  "widgetTodos",
+  "widgetXp",
+  "widgetGrades",
+  // Local filesystem / local AI chat storage choice.
+  "downloadDir",
+  "saveAiChats",
+  "aiChatsRetentionDays",
+  // Plan settings travel in the `plan` category as `plan.settings`.
+  "aiSchedule",
+] as const;
+
+const SYNCED_SETTING_SET: ReadonlySet<string> = new Set(SYNCED_SETTING_KEYS);
+const DEVICE_LOCAL_SETTING_SET: ReadonlySet<string> = new Set(
+  DEVICE_LOCAL_SETTING_KEYS,
+);
+
+export function isSyncedSettingKey(key: string): boolean {
+  return SYNCED_SETTING_SET.has(key);
+}
+
+export function isDeviceLocalSettingKey(key: string): boolean {
+  return DEVICE_LOCAL_SETTING_SET.has(key);
+}
+
+/**
+ * Pick only allow-listed, own settings keys for sync. Never includes
+ * mcpToken/mcpAllowWrite or any other device-local key.
+ */
+export function collectSyncedSettings(
+  settings: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of SYNCED_SETTING_KEYS) {
+    if (
+      Object.prototype.hasOwnProperty.call(settings, key) &&
+      settings[key] !== undefined
+    ) {
+      out[key] = settings[key];
+    }
+  }
+  return out;
+}
+
+/** Apply only allow-listed remote settings keys; ignore everything else. */
+export function filterSyncedSettingsPatch(
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (isSyncedSettingKey(key)) out[key] = value;
+  }
+  return out;
+}
+
+export type SyncErrorKind =
+  | "offline"
+  | "server_starting"
+  | "rate_limited"
+  | "auth"
+  | "encrypted"
+  | "too_large"
+  | "invalid_config"
+  | "disabled"
+  | "busy"
+  | "other";
+
+export interface SyncStatus {
+  state: "idle" | "syncing" | "ok" | "error";
+  message: string;
+  at: number | null;
+  lastResult: SyncResult | null;
+  errorKind?: SyncErrorKind | null;
+  retryAt?: number | null;
+  retryDelayMs?: number | null;
+  consecutiveFailures?: number;
+}
 
 /**
  * Merge stored category switches over the defaults, honouring an explicit
@@ -99,6 +255,13 @@ export interface SyncEntry {
   rev: number;
   updatedAt: number;
   device: string;
+  /**
+   * Hybrid/lamport logical clock (S-2): incremented for local edits and
+   * advanced past every observed entry. When both sides of a same-rev
+   * conflict carry a clock, it decides the winner instead of device wall time,
+   * so a phone with a wrong clock cannot win every conflict.
+   */
+  clock?: number;
   deleted?: boolean;
   value?: unknown;
 }
@@ -116,6 +279,9 @@ export interface SyncMetaEntry {
   rev: number;
   updatedAt: number;
   hash: string;
+  clock?: number;
+  /** True when the last known entry is a deletion tombstone that still needs re-emission. */
+  deleted?: boolean;
 }
 
 export type SyncMeta = Record<string, SyncMetaEntry>;

@@ -47,6 +47,7 @@ import {
 } from "../web-tier-b.ts";
 import { webRequest } from "../web-session.ts";
 import { cacheGet } from "../cache.ts";
+import { localDateKey } from "../local-date.ts";
 
 type Call = { name: string };
 const realStorageCalls: Call[] = [];
@@ -173,7 +174,6 @@ test("fixtures parse through the real Tier-B parsers (zero fetch)", async () => 
   const be = new DemoBackend();
 
   const now = new Date();
-  const ymd = (d: Date) => d.toISOString().slice(0, 10);
   const start = new Date(now);
   start.setDate(start.getDate() - 7);
   const end = new Date(now);
@@ -183,8 +183,8 @@ test("fixtures parse through the real Tier-B parsers (zero fetch)", async () => 
     be,
     tokens,
     DEMO_PERSON_ID,
-    ymd(start),
-    ymd(end),
+    localDateKey(start),
+    localDateKey(end),
   );
   assert.ok(events.length >= 20, "two weeks of timetable");
   assert.ok(
@@ -200,8 +200,8 @@ test("fixtures parse through the real Tier-B parsers (zero fetch)", async () => 
     be,
     tokens,
     DEMO_PERSON_ID,
-    ymd(start),
-    ymd(end),
+    localDateKey(start),
+    localDateKey(end),
   );
   assert.ok(absences.length >= 2);
 
@@ -210,7 +210,7 @@ test("fixtures parse through the real Tier-B parsers (zero fetch)", async () => 
     tokens,
     DEMO_PERSON_ID,
     "2013-01-01",
-    ymd(now),
+    localDateKey(now),
   );
   assert.equal(years.length, 1);
   assert.equal(years[0].id, 4242);
@@ -262,7 +262,7 @@ test("fixtures parse through the real Tier-B parsers (zero fetch)", async () => 
     tokens,
     DEMO_PERSON_ID,
     "2013-01-01",
-    ymd(new Date(now.getTime() + 365 * 86400000)),
+    localDateKey(new Date(now.getTime() + 365 * 86400000)),
   );
   assert.ok(assignments.length >= 5);
   const assignment = await webGetAssignmentDetail(

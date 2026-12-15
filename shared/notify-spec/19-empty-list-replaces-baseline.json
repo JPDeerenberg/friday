@@ -1,0 +1,34 @@
+{
+  "name": "19-empty-list-replaces-baseline",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 1,
+    "messages": [
+      {
+        "id": 1,
+        "onderwerp": "onderwerp 1",
+        "van": {
+          "voornaam": "Test",
+          "achternaam": "Sender"
+        },
+        "verzondenOp": "2026-12-06T10:00:00Z"
+      }
+    ],
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "messages": []
+  },
+  "options": {},
+  "expected": {
+    "events": [],
+    "state": {
+      "version": 1,
+      "messages": [],
+      "calendarSyncedAt": 1796554800000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

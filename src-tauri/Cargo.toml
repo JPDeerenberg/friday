@@ -1,7 +1,7 @@
 [package]
 name = "friday"
 default-run = "friday"
-version = "2.26.2"
+version = "2.27.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -45,6 +45,10 @@ tauri = { version = "2", features = ["tray-icon"] }
 # existing `crate::auth::` / `crate::tls::` / `crate::client::TokenSet`
 # path keeps working unchanged.
 magister-core = { path = "../crates/magister-core" }
+# Tauri-free auth/session/client core (OS keyring, token persistence, refresh
+# lock, lock-free GET helpers). Re-exported by src/client.rs and
+# src/secure_store.rs so every existing crate::client/secure_store path works.
+friday-auth = { path = "../crates/friday-auth" }
 log = "0.4"
 tauri-plugin-log = "2"
 tauri-plugin-opener = "2"

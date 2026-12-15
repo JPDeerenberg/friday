@@ -38,6 +38,7 @@ import {
   resolveCalendarRange,
   slimCalendarEvent,
   weightedSum,
+  __clearCalendarUndoForTests,
   __clearPendingForTests,
   __pendingForTests,
 } from "./web-ai-tools.ts";
@@ -52,7 +53,12 @@ import {
   saveScheduleItems,
 } from "./web-ai-schedule-store.ts";
 import type { AiScheduleItem } from "./ai-schedule-types.ts";
-import { addDays, getContextWindow, todayAmsterdam } from "./ai-time.ts";
+import {
+  addDays,
+  getContextWindow,
+  startOfWeek,
+  todayAmsterdam,
+} from "./ai-time.ts";
 import type { TierA } from "./web-tier-b.ts";
 import type { SessionTokens } from "./backend.ts";
 
@@ -204,19 +210,26 @@ test("web tool set includes schedule tools (Phase 7 parity), keeps writes", () =
     "read_attachment_text",
     "calculate_grade_scenario",
     "create_calendar_event",
+    "update_calendar_event",
+    "delete_calendar_event",
+    "delete_calendar_events",
+    "undo_last_calendar_change",
     "download_file",
   ]) {
     assert.ok(names.includes(needed), `missing tool: ${needed}`);
   }
-  assert.strictEqual(names.length, 39);
+  assert.strictEqual(names.length, 54);
 });
 
 // ─── Executors (fake Tier-A) ───────────────────────────────────────────────
 
 function fakeBe(routes: Record<string, unknown>): TierA {
+  const entries = Object.entries(routes).sort(
+    ([a], [b]) => b.length - a.length,
+  );
   return {
     async magister<T>(_: SessionTokens, _m: string, path: string): Promise<T> {
-      for (const [key, value] of Object.entries(routes)) {
+      for (const [key, value] of entries) {
         if (path.includes(key)) return value as T;
       }
       throw new Error(`unexpected path: ${path}`);
@@ -569,9 +582,12 @@ test("get_calendar_event_detail returns full text for one lesson", async () => {
 test("grades and messages report totals", async () => {
   const grades = await executeWebTool(
     {
-      be: fakeBe({ cijfers: { Items: [{ Id: 1 }] } }),
+      be: fakeBe({
+        cijfers: { Items: [{ CijferId: 1, Id: 1, CijferStr: "7,0" }] },
+      }),
       tokens: TOKENS,
       personId: 7,
+      openedGradeIds: [1],
     },
     "get_grades",
     { top: 5 },
@@ -939,6 +955,335 @@ test("string args are parsed, junk fails gracefully", async () => {
   const bad = await executeWebTool(ctx, "read_notes", "{oops");
   assert.strictEqual(bad.success, false);
   assert.match(bad.error ?? "", /Ongeldige argumenten/);
+});
+
+// ─── M-3: calendar update/delete/undo on web ───────────────────────────────
+
+function calendarRaw(
+  over: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    Id: 41,
+    Start: "2026-12-15T15:00:00",
+    Einde: "2026-12-15T16:00:00",
+    DuurtHeleDag: false,
+    Omschrijving: "Tandarts",
+    Lokatie: "Thuis",
+    Inhoud: null,
+    Type: 1,
+    Status: 2,
+    InfoType: 0,
+    Afgerond: false,
+    ...over,
+  };
+}
+
+test("web update_calendar_event stages, guards, confirms PUT and undo restores", async () => {
+  __clearPendingForTests();
+  __clearCalendarUndoForTests();
+  const events: Record<number, Record<string, unknown>> = {
+    41: calendarRaw(),
+    42: calendarRaw({
+      Id: 42,
+      Omschrijving: "Wiskunde",
+      Type: 13,
+      Vakken: [{ Naam: "Wiskunde" }],
+    }),
+    43: calendarRaw({
+      Id: 43,
+      Omschrijving: "Friday Sync",
+      Inhoud: "FSY2E|chunk",
+      InfoType: 6,
+    }),
+  };
+  const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+  const be: TierA = {
+    async magister<T>(
+      _: SessionTokens,
+      method: string,
+      path: string,
+      body?: unknown,
+    ): Promise<T> {
+      calls.push({ method, path, body });
+      if (method === "GET") {
+        const m = path.match(/afspraken\/(\d+)$/);
+        if (m && events[Number(m[1])]) return events[Number(m[1])] as T;
+        throw new Error("HTTP 404 Not Found");
+      }
+      return {} as T;
+    },
+  };
+  const ctx = { be, tokens: TOKENS, personId: 7 };
+
+  const staged = await executeWebTool(ctx, "update_calendar_event", {
+    id: 41,
+    omschrijving: "Nieuwe afspraak",
+    inhoud: "Neem verwijsbrief mee",
+    lokatie: "Praktijk",
+    start: "2026-12-15T15:30:00",
+    einde: "2026-12-15T16:30:00",
+  });
+  assert.strictEqual(staged.success, true, `update failed: ${staged.error}`);
+  const sdata = staged.data as Record<string, unknown>;
+  assert.strictEqual(sdata["status"], "pending_user_confirmation");
+  assert.strictEqual(sdata["action_type"], "update_calendar_event");
+  assert.strictEqual(
+    (sdata["snapshot"] as Record<string, unknown>)["omschrijving"],
+    "Tandarts",
+  );
+  assert.strictEqual(sdata["start"], "2026-12-15T15:30:00+01:00");
+  assert.strictEqual(
+    calls.some((c) => c.method === "PUT"),
+    false,
+    "update must wait for confirmation",
+  );
+
+  const out = (await confirmWebPendingAction(
+    ctx,
+    sdata["action_id"] as string,
+  )) as Record<string, unknown>;
+  assert.strictEqual(out["status"], "gewijzigd");
+  assert.strictEqual(
+    (out["snapshot"] as Record<string, unknown>)["omschrijving"],
+    "Tandarts",
+  );
+  const firstPut = calls.find((c) => c.method === "PUT")!;
+  assert.strictEqual(firstPut.path, "personen/7/afspraken/41");
+  const putBody = firstPut.body as Record<string, unknown>;
+  assert.strictEqual(putBody["Omschrijving"], "Nieuwe afspraak");
+  assert.strictEqual(putBody["Inhoud"], "Neem verwijsbrief mee");
+  assert.strictEqual(putBody["InfoType"], 6);
+  assert.strictEqual(putBody["Lokatie"], "Praktijk");
+  assert.strictEqual(putBody["Start"], "2026-12-15T15:30:00+01:00");
+  assert.strictEqual(putBody["Einde"], "2026-12-15T16:30:00+01:00");
+  assert.strictEqual(putBody["Type"], 1);
+
+  const undoStaged = await executeWebTool(ctx, "undo_last_calendar_change", {});
+  assert.strictEqual(
+    undoStaged.success,
+    true,
+    `undo failed: ${undoStaged.error}`,
+  );
+  const undoData = undoStaged.data as Record<string, unknown>;
+  assert.strictEqual(undoData["action_type"], "undo_last_calendar_change");
+  assert.strictEqual(undoData["undo_action"], "update");
+  const undo = (await confirmWebPendingAction(
+    ctx,
+    undoData["action_id"] as string,
+  )) as Record<string, unknown>;
+  assert.strictEqual(undo["action"], "update");
+  const puts = calls.filter((c) => c.method === "PUT");
+  assert.strictEqual(puts.length, 2);
+  assert.strictEqual(
+    (puts[1].body as Record<string, unknown>)["Omschrijving"],
+    "Tandarts",
+  );
+
+  for (const [name, args, needle] of [
+    ["update_calendar_event", { id: 42, omschrijving: "x" }, "les"],
+    ["update_calendar_event", { id: 43, omschrijving: "x" }, "Friday Sync"],
+    ["delete_calendar_event", { id: 42 }, "les"],
+    ["delete_calendar_event", { id: 43 }, "Friday Sync"],
+  ] as Array<[string, Record<string, unknown>, string]>) {
+    const refused = await executeWebTool(ctx, name, args);
+    assert.strictEqual(refused.success, false);
+    assert.match(refused.error ?? "", new RegExp(needle));
+  }
+  assert.strictEqual(calls.filter((c) => c.method === "DELETE").length, 0);
+});
+
+test("web delete_calendar_event returns snapshot and undo recreates it", async () => {
+  __clearPendingForTests();
+  __clearCalendarUndoForTests();
+  const events: Record<number, Record<string, unknown>> = {
+    61: calendarRaw({
+      Id: 61,
+      Omschrijving: "Werken aan verslag",
+      Inhoud: "Hoofdstuk 3 afmaken",
+    }),
+  };
+  const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+  const be: TierA = {
+    async magister<T>(
+      _: SessionTokens,
+      method: string,
+      path: string,
+      body?: unknown,
+    ): Promise<T> {
+      calls.push({ method, path, body });
+      if (method === "GET") {
+        const m = path.match(/afspraken\/(\d+)$/);
+        if (m && events[Number(m[1])]) return events[Number(m[1])] as T;
+        throw new Error("HTTP 404 Not Found");
+      }
+      return {} as T;
+    },
+  };
+  const ctx = { be, tokens: TOKENS, personId: 8 };
+  const staged = await executeWebTool(ctx, "delete_calendar_event", { id: 61 });
+  assert.strictEqual(staged.success, true, `delete failed: ${staged.error}`);
+  const sdata = staged.data as Record<string, unknown>;
+  assert.strictEqual(sdata["status"], "pending_user_confirmation");
+  const snapshot = sdata["snapshot"] as Record<string, unknown>;
+  assert.strictEqual(snapshot["id"], 61);
+  assert.strictEqual(snapshot["omschrijving"], "Werken aan verslag");
+  assert.strictEqual(snapshot["inhoud"], "Hoofdstuk 3 afmaken");
+  assert.strictEqual(snapshot["start"], "2026-12-15T15:00:00+01:00");
+  assert.strictEqual(
+    calls.some((c) => c.method === "DELETE"),
+    false,
+    "delete must wait for confirmation",
+  );
+
+  const out = (await confirmWebPendingAction(
+    ctx,
+    sdata["action_id"] as string,
+  )) as Record<string, unknown>;
+  assert.strictEqual(out["status"], "verwijderd");
+  assert.strictEqual(
+    (out["snapshot"] as Record<string, unknown>)["omschrijving"],
+    "Werken aan verslag",
+  );
+  assert.strictEqual(calls.filter((c) => c.method === "DELETE").length, 1);
+
+  const undoStaged = await executeWebTool(ctx, "undo_last_calendar_change", {});
+  assert.strictEqual(undoStaged.success, true);
+  const undoData = undoStaged.data as Record<string, unknown>;
+  assert.strictEqual(undoData["undo_action"], "delete");
+  const undo = (await confirmWebPendingAction(
+    ctx,
+    undoData["action_id"] as string,
+  )) as Record<string, unknown>;
+  assert.strictEqual(undo["status"], "ongedaan_gemaakt");
+  assert.strictEqual(undo["action"], "delete");
+  assert.strictEqual(undo["count"], 1);
+  const post = calls.find((c) => c.method === "POST")!;
+  const body = post.body as Record<string, unknown>;
+  assert.strictEqual(body["Start"], "2026-12-15T15:00:00");
+  assert.strictEqual(body["Einde"], "2026-12-15T16:00:00");
+  assert.strictEqual(body["Omschrijving"], "Werken aan verslag");
+  assert.strictEqual(body["Inhoud"], "Hoofdstuk 3 afmaken");
+  assert.strictEqual(body["InfoType"], 6);
+  assert.strictEqual(body["Type"], 1);
+
+  const empty = await executeWebTool(ctx, "undo_last_calendar_change", {});
+  assert.strictEqual(empty.success, false);
+  assert.match(empty.error ?? "", /Niets om ongedaan te maken/);
+});
+
+test("web delete_calendar_events previews first, guards and undoes bulk", async () => {
+  __clearPendingForTests();
+  __clearCalendarUndoForTests();
+  const events: Record<number, Record<string, unknown>> = {
+    81: calendarRaw({ Id: 81, Omschrijving: "Afspraak A" }),
+    82: calendarRaw({ Id: 82, Omschrijving: "Afspraak B" }),
+    83: calendarRaw({
+      Id: 83,
+      Omschrijving: "Wiskunde",
+      Type: 13,
+      Vakken: [{ Naam: "Wiskunde" }],
+    }),
+    84: calendarRaw({
+      Id: 84,
+      Omschrijving: "Friday Sync",
+      Inhoud: "FSY2E|chunk",
+      InfoType: 6,
+    }),
+  };
+  const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+  const be: TierA = {
+    async magister<T>(
+      _: SessionTokens,
+      method: string,
+      path: string,
+      body?: unknown,
+    ): Promise<T> {
+      calls.push({ method, path, body });
+      if (method === "GET") {
+        const m = path.match(/afspraken\/(\d+)$/);
+        if (m && events[Number(m[1])]) return events[Number(m[1])] as T;
+        throw new Error("HTTP 404 Not Found");
+      }
+      return {} as T;
+    },
+  };
+  const ctx = { be, tokens: TOKENS, personId: 9 };
+
+  const preview = await executeWebTool(ctx, "delete_calendar_events", {
+    ids: [81, 82],
+  });
+  assert.strictEqual(preview.success, true, `preview failed: ${preview.error}`);
+  const pdata = preview.data as Record<string, unknown>;
+  assert.strictEqual(pdata["status"], "preview");
+  assert.strictEqual(pdata["count"], 2);
+  assert.strictEqual((pdata["events"] as unknown[]).length, 2);
+  assert.strictEqual(
+    calls.some((c) => c.method === "DELETE"),
+    false,
+    "preview must not delete",
+  );
+  assert.strictEqual(__pendingForTests().size, 0);
+
+  const staged = await executeWebTool(ctx, "delete_calendar_events", {
+    ids: [81, 82],
+    confirm: true,
+  });
+  assert.strictEqual(
+    staged.success,
+    true,
+    `confirm stage failed: ${staged.error}`,
+  );
+  const sdata = staged.data as Record<string, unknown>;
+  assert.strictEqual(sdata["status"], "pending_user_confirmation");
+  assert.strictEqual(sdata["action_type"], "delete_calendar_events");
+  assert.strictEqual(sdata["count"], 2);
+  const out = (await confirmWebPendingAction(
+    ctx,
+    sdata["action_id"] as string,
+  )) as Record<string, unknown>;
+  assert.strictEqual(out["status"], "verwijderd");
+  assert.strictEqual(out["count"], 2);
+  assert.strictEqual((out["snapshots"] as unknown[]).length, 2);
+  assert.strictEqual(calls.filter((c) => c.method === "DELETE").length, 2);
+
+  const undoStaged = await executeWebTool(ctx, "undo_last_calendar_change", {});
+  assert.strictEqual(undoStaged.success, true);
+  const undoData = undoStaged.data as Record<string, unknown>;
+  const undo = (await confirmWebPendingAction(
+    ctx,
+    undoData["action_id"] as string,
+  )) as Record<string, unknown>;
+  assert.strictEqual(undo["action"], "delete");
+  assert.strictEqual(undo["count"], 2);
+  const posts = calls.filter((c) => c.method === "POST");
+  assert.strictEqual(posts.length, 2);
+  assert.strictEqual(
+    (posts[0].body as Record<string, unknown>)["Omschrijving"],
+    "Afspraak A",
+  );
+  assert.strictEqual(
+    (posts[1].body as Record<string, unknown>)["Omschrijving"],
+    "Afspraak B",
+  );
+
+  const deletesBefore = calls.filter((c) => c.method === "DELETE").length;
+  const mixed = await executeWebTool(ctx, "delete_calendar_events", {
+    ids: [81, 83],
+    confirm: true,
+  });
+  assert.strictEqual(mixed.success, false);
+  assert.match(mixed.error ?? "", /Agenda-item 83/);
+  assert.match(mixed.error ?? "", /les/);
+  const sync = await executeWebTool(ctx, "delete_calendar_events", {
+    ids: [84],
+  });
+  assert.strictEqual(sync.success, false);
+  assert.match(sync.error ?? "", /Friday Sync/);
+  assert.strictEqual(
+    calls.filter((c) => c.method === "DELETE").length,
+    deletesBefore,
+    "refused batches must not delete anything",
+  );
 });
 
 // ─── Phase 7: plan tools on web ────────────────────────────────────────────
@@ -1449,4 +1794,600 @@ test("homework reconcile drops only dead planned homework items", async () => {
     }).removed,
     [],
   );
+});
+
+// ─── M-4 completeness: schoolyears, search, convenience ───────────────────
+
+test("get_schoolyears returns id/naam/start/einde/is_current", async () => {
+  const be = fakeBe({
+    aanmeldingen: {
+      Items: [
+        {
+          Id: 77,
+          Naam: "2025-2026",
+          Begin: "2025-08-25T00:00:00",
+          Einde: "2026-07-05T00:00:00",
+          IsActief: true,
+        },
+        {
+          Id: 88,
+          Studie: { Omschrijving: "2024-2025" },
+          Van: "2024-08-26",
+          Tot: "2025-07-06",
+          IsActief: false,
+        },
+      ],
+    },
+  });
+  const r = await executeWebTool(
+    { be, tokens: TOKENS, personId: 7 },
+    "get_schoolyears",
+    {},
+  );
+  assert.strictEqual(r.success, true);
+  const data = r.data as {
+    items: Array<Record<string, unknown>>;
+    meta: Record<string, unknown>;
+  };
+  assert.strictEqual(data.items.length, 2);
+  assert.deepStrictEqual(data.items[0], {
+    id: 77,
+    naam: "2025-2026",
+    start: "2025-08-25",
+    einde: "2026-07-05",
+    is_current: true,
+  });
+  assert.strictEqual(data.items[1]["naam"], "2024-2025");
+  assert.strictEqual(data.items[1]["is_current"], false);
+  assert.strictEqual(data.meta["tz"], "Europe/Amsterdam");
+});
+
+test("get_grades supports schoolyear filters and hidden-grade filter", async () => {
+  const be = fakeBe({
+    aanmeldingen: {
+      Items: [
+        {
+          Id: 77,
+          Naam: "2025-2026",
+          Begin: "2025-08-25",
+          Einde: "2026-07-05",
+          IsActief: true,
+        },
+      ],
+    },
+    cijferoverzichtvooraanmelding: {
+      CijferVakken: [
+        {
+          Vak: { Id: 1, Omschrijving: "Wiskunde", Afkorting: "Wi" },
+          Cijfers: [
+            {
+              CijferId: 11,
+              CijferStr: "8,0",
+              DatumIngevoerd: "2026-01-10",
+              Weging: 2,
+              CijferKolom: { Titel: "Toets 1" },
+            },
+            {
+              CijferId: 424242,
+              CijferStr: "9,9",
+              DatumIngevoerd: "2026-01-11",
+              Weging: 1,
+              CijferKolom: { Titel: "Geheim" },
+            },
+          ],
+        },
+        {
+          Vak: { Id: 2, Omschrijving: "Frans", Afkorting: "Fa" },
+          Cijfers: [
+            {
+              CijferId: 22,
+              CijferStr: "6,5",
+              DatumIngevoerd: "2026-01-09",
+              CijferKolom: { Titel: "SO" },
+            },
+          ],
+        },
+      ],
+    },
+  });
+  const ctx = { be, tokens: TOKENS, personId: 7, openedGradeIds: [11, 22] };
+  const all = await executeWebTool(ctx, "get_grades", {
+    schoolyear_id: 77,
+    top: 100,
+  });
+  assert.strictEqual(all.success, true);
+  const data = all.data as {
+    items: Array<Record<string, unknown>>;
+    total: number;
+    meta: Record<string, unknown>;
+  };
+  assert.strictEqual(data.total, 2);
+  assert.strictEqual(data.meta["hidden_filtered"], 1);
+  const json = JSON.stringify(data);
+  assert.ok(!json.includes("9,9"), "hidden grade value leaked");
+  assert.ok(!json.includes("424242"), "hidden grade id leaked");
+  const filtered = await executeWebTool(ctx, "get_grades", {
+    schoolyear_id: 77,
+    vak: "wis",
+    since: "2026-01-10",
+  });
+  const fdata = filtered.data as {
+    items: Array<Record<string, unknown>>;
+    total: number;
+  };
+  assert.strictEqual(fdata.total, 1);
+  assert.strictEqual(fdata.items[0]["vak"], "Wiskunde");
+  const overview = await executeWebTool(ctx, "get_full_grade_overview", {
+    schoolyear_id: 77,
+    einde: "2026-07-05",
+  });
+  const odata = overview.data as { vakken: Array<Record<string, unknown>> };
+  const ojson = JSON.stringify(odata);
+  assert.ok(!ojson.includes("9,9"), "overview leaked hidden grade");
+  assert.ok(!ojson.includes("424242"));
+  assert.ok(ojson.includes("8,0"));
+  assert.strictEqual(odata.vakken[0]["gemiddelde"], null);
+  const failClosed = await executeWebTool(
+    { be, tokens: TOKENS, personId: 7, openedGradeIds: [] },
+    "get_grades",
+    { schoolyear_id: 77 },
+  );
+  const closed = failClosed.data as { items: unknown[]; hint: string };
+  assert.strictEqual(closed.items.length, 0);
+  assert.match(closed.hint, /verborgen cijfers/);
+});
+
+test("get_calendar_events schoolyear chunks, caches and hints when unavailable", async () => {
+  const paths: string[] = [];
+  const be: TierA = {
+    async magister<T>(_t: SessionTokens, _m: string, path: string): Promise<T> {
+      paths.push(path);
+      if (path.includes("aanmeldingen")) {
+        return {
+          Items: [
+            {
+              Id: 77,
+              Naam: "2025-2026",
+              Begin: "2025-08-25",
+              Einde: "2026-07-05",
+              IsActief: true,
+            },
+          ],
+        } as T;
+      }
+      if (path.includes("afspraken")) {
+        return {
+          Items: [
+            {
+              Id: 7,
+              Start: "2026-01-12T08:30:00",
+              Einde: "2026-01-12T09:20:00",
+              Type: 13,
+              Status: 2,
+              Vakken: [{ Naam: "Wiskunde" }],
+              Omschrijving: "Les",
+              Afgerond: false,
+            },
+          ],
+        } as T;
+      }
+      throw new Error(`unexpected path ${path}`);
+    },
+  };
+  const ctx = { be, tokens: TOKENS, personId: 7 };
+  const r = await executeWebTool(ctx, "get_calendar_events", {
+    schoolyear_id: 77,
+    limit: 10,
+  });
+  assert.strictEqual(r.success, true);
+  const data = r.data as {
+    items: Array<Record<string, unknown>>;
+    meta: Record<string, unknown>;
+  };
+  assert.strictEqual(data.items.length, 1);
+  assert.strictEqual(data.items[0]["date"], "2026-01-12");
+  const chunks = data.meta["chunks"] as number;
+  assert.ok(chunks >= 5, `chunks=${chunks}`);
+  const before = paths.filter((p) => p.includes("afspraken")).length;
+  assert.strictEqual(before, chunks);
+  await executeWebTool(ctx, "get_calendar_events", {
+    schoolyear_id: 77,
+    limit: 10,
+    offset: 0,
+  });
+  const after = paths.filter((p) => p.includes("afspraken")).length;
+  assert.strictEqual(after, before, "calendar chunks are cached");
+  const missing = await executeWebTool(ctx, "get_calendar_events", {
+    schoolyear_id: 999,
+  });
+  const mdata = missing.data as { items: unknown[]; hint: string };
+  assert.strictEqual(mdata.items.length, 0);
+  assert.match(mdata.hint, /niet beschikbaar bij jouw school/);
+});
+
+test("search_calendar and search_messages return hits and searched metadata", async () => {
+  const paths: string[] = [];
+  const be: TierA = {
+    async magister<T>(_t: SessionTokens, _m: string, path: string): Promise<T> {
+      paths.push(path);
+      if (path.includes("afspraken")) {
+        return {
+          Items: [
+            {
+              Id: 7,
+              Start: "2026-01-12T08:30:00",
+              Einde: "2026-01-12T09:20:00",
+              Type: 13,
+              Status: 2,
+              InfoType: 2,
+              Vakken: [{ Naam: "Wiskunde" }],
+              Docenten: [{ Id: 9, Docentcode: "JNS", Naam: "Jan Jansen" }],
+              Lokalen: [{ Naam: "A101" }],
+              Omschrijving: "Wiskundetoets",
+              Inhoud: null,
+              Afgerond: false,
+            },
+          ],
+        } as T;
+      }
+      if (path.includes("mappen/alle")) {
+        return {
+          Items: [
+            {
+              Id: 1,
+              Naam: "Postvak IN",
+              Links: [{ Href: "berichten/mappen/1/berichten" }],
+            },
+          ],
+        } as T;
+      }
+      if (path.includes("mappen/1/berichten")) {
+        return {
+          Items: [
+            {
+              Id: 5,
+              Onderwerp: "Wiskunde toets",
+              Afzender: { Naam: "Mevrouw Janssen" },
+              DatumVerzonden: "2026-01-11T10:00:00",
+            },
+          ],
+        } as T;
+      }
+      throw new Error(`unexpected path ${path}`);
+    },
+  };
+  const ctx = { be, tokens: TOKENS, personId: 7 };
+  // Accent/case-insensitive + typo tolerance.
+  const cal = await executeWebTool(ctx, "search_calendar", {
+    query: "wiskuunde",
+    start: "2026-01-01",
+    end: "2026-01-31",
+  });
+  const cdata = cal.data as {
+    hits: Array<Record<string, unknown>>;
+    searched: Record<string, unknown>;
+  };
+  assert.strictEqual(cdata.hits.length, 1);
+  assert.strictEqual(cdata.hits[0]["kind"], "calendar");
+  assert.strictEqual(cdata.hits[0]["date"], "2026-01-12");
+  assert.ok(typeof cdata.hits[0]["score"] === "number");
+  assert.ok(Array.isArray(cdata.searched["sources"]));
+  const cjson = JSON.stringify(cdata);
+  assert.ok(!cjson.includes("Jan Jansen"), "teacher name leaked");
+
+  const msg = await executeWebTool(ctx, "search_messages", {
+    query: "wiskunde",
+  });
+  const mdata = msg.data as {
+    hits: Array<Record<string, unknown>>;
+    searched: Record<string, unknown>;
+  };
+  assert.strictEqual(mdata.hits.length, 1);
+  assert.strictEqual(mdata.hits[0]["kind"], "message");
+  assert.strictEqual(
+    (mdata.searched["sources"] as Array<Record<string, unknown>>)[0][
+      "server_side_search"
+    ],
+    true,
+  );
+  assert.ok(paths.some((p) => p.includes("trefwoorden=wiskunde")));
+});
+
+test("search_grades and search_everything filter hidden grades fail-closed", async () => {
+  const be = fakeBe({
+    aanmeldingen: {
+      Items: [
+        {
+          Id: 77,
+          Naam: "2025-2026",
+          Begin: "2025-08-25",
+          Einde: "2026-07-05",
+          IsActief: true,
+        },
+      ],
+    },
+    cijferoverzichtvooraanmelding: {
+      CijferVakken: [
+        {
+          Vak: { Id: 1, Omschrijving: "Wiskunde", Afkorting: "Wi" },
+          Cijfers: [
+            {
+              CijferId: 11,
+              CijferStr: "8,0",
+              DatumIngevoerd: "2026-01-10",
+              CijferKolom: { Titel: "Toets 1" },
+            },
+            {
+              CijferId: 424242,
+              CijferStr: "9,9",
+              DatumIngevoerd: "2026-01-11",
+              CijferKolom: { Titel: "Geheim" },
+            },
+          ],
+        },
+      ],
+    },
+    afspraken: {
+      Items: [
+        {
+          Id: 7,
+          Start: "2026-01-12T08:30:00",
+          Einde: "2026-01-12T09:20:00",
+          Type: 13,
+          Status: 2,
+          Vakken: [{ Naam: "Wiskunde" }],
+          Omschrijving: "Wiskunde toets",
+          Inhoud: null,
+          Afgerond: false,
+        },
+      ],
+    },
+    "mappen/alle": {
+      Items: [
+        {
+          Id: 1,
+          Naam: "Postvak IN",
+          Links: [{ Href: "berichten/mappen/1/berichten" }],
+        },
+      ],
+    },
+    "mappen/1/berichten": {
+      Items: [
+        {
+          Id: 5,
+          Onderwerp: "Wiskunde toets",
+          Afzender: { Naam: "Janssen" },
+          DatumVerzonden: "2026-01-11T10:00:00",
+        },
+      ],
+    },
+  });
+  const ctx = { be, tokens: TOKENS, personId: 7, openedGradeIds: [11] };
+  const sg = await executeWebTool(ctx, "search_grades", {
+    vak: "wiskunde",
+    schoolyear_id: 77,
+    min: 7,
+  });
+  const sdata = sg.data as {
+    hits: Array<Record<string, unknown>>;
+    searched: Record<string, unknown>;
+  };
+  assert.strictEqual(sdata.hits.length, 1);
+  assert.match(String(sdata.hits[0]["title"]), /8,0/);
+  const sjson = JSON.stringify(sdata);
+  assert.ok(!sjson.includes("9,9"));
+  assert.ok(!sjson.includes("424242"));
+  assert.strictEqual(
+    (sdata.searched["sources"] as Array<Record<string, unknown>>)[0][
+      "hidden_filtered"
+    ],
+    1,
+  );
+
+  const everything = await executeWebTool(ctx, "search_everything", {
+    query: "wiskunde",
+    scopes: ["calendar", "grades", "messages"],
+    start: "2026-01-01",
+    end: "2026-01-31",
+    schoolyear_id: 77,
+  });
+  const edata = everything.data as {
+    hits: Array<Record<string, unknown>>;
+    searched: Record<string, unknown>;
+  };
+  const kinds = edata.hits.map((h) => h["kind"]);
+  assert.ok(kinds.includes("calendar"));
+  assert.ok(kinds.includes("grade"));
+  assert.ok(kinds.includes("message"));
+  const ejson = JSON.stringify(edata);
+  assert.ok(!ejson.includes("9,9"));
+  assert.ok(!ejson.includes("424242"));
+  const empty = await executeWebTool(ctx, "search_everything", {
+    query: "onvindbaarxyz",
+    scopes: ["calendar", "grades"],
+    start: "2026-01-01",
+    end: "2026-01-31",
+    schoolyear_id: 77,
+  });
+  const em = empty.data as { hits: unknown[]; hint: string };
+  assert.strictEqual(em.hits.length, 0);
+  assert.match(em.hint, /probeer een ruimer datumbereik/);
+
+  const hidden = await executeWebTool(
+    { be, tokens: TOKENS, personId: 7, openedGradeIds: [] },
+    "search_grades",
+    { vak: "wiskunde", schoolyear_id: 77 },
+  );
+  const hdata = hidden.data as { hits: unknown[]; hint: string };
+  assert.strictEqual(hdata.hits.length, 0);
+  assert.match(hdata.hint, /verborgen cijfers/);
+});
+
+test("convenience tools: day/week overview, tests, homework, subjects, teachers", async () => {
+  const today = todayAmsterdam();
+  const tomorrow = addDays(today, 1);
+  const weekStart = startOfWeek(today);
+  const be = fakeBe({
+    afspraken: {
+      Items: [
+        {
+          Id: 1,
+          Start: "2026-01-12T08:30:00",
+          Einde: "2026-01-12T09:20:00",
+          Type: 13,
+          Status: 2,
+          InfoType: 1,
+          Vakken: [{ Naam: "Wiskunde" }],
+          Docenten: [{ Id: 1, Docentcode: "JNS", Naam: "Jan Jansen" }],
+          Omschrijving: "Wiskunde les",
+          Inhoud: "Lees blz 3",
+          Afgerond: false,
+        },
+        {
+          Id: 2,
+          Start: "2026-01-12T10:00:00",
+          Einde: "2026-01-12T10:50:00",
+          Type: 13,
+          Status: 2,
+          InfoType: 2,
+          Vakken: [{ Naam: "Frans" }],
+          Docenten: [{ Id: 2, Naam: "Anna Bakker" }],
+          Omschrijving: "Frans toets",
+          Inhoud: null,
+          Afgerond: false,
+        },
+        {
+          Id: 3,
+          Start: `${tomorrow}T08:30:00`,
+          Einde: `${tomorrow}T09:20:00`,
+          Type: 13,
+          Status: 2,
+          InfoType: 2,
+          Vakken: [{ Naam: "Wiskunde" }],
+          Docenten: [{ Id: 1, Docentcode: "JNS", Naam: "Jan Jansen" }],
+          Omschrijving: "Wiskunde proefwerk",
+          Inhoud: null,
+          Afgerond: false,
+        },
+      ],
+    },
+    opdrachten: {
+      Items: [
+        {
+          Id: 10,
+          Titel: "Werkblad",
+          Vak: "Wiskunde",
+          InleverenVoor: "2026-01-12",
+          Afgesloten: false,
+          IngeleverdOp: null,
+        },
+        {
+          Id: 11,
+          Titel: "Verslag",
+          Vak: "Frans",
+          InleverenVoor: tomorrow,
+          Afgesloten: false,
+          IngeleverdOp: null,
+        },
+        {
+          Id: 12,
+          Titel: "Klaar",
+          Vak: "Duits",
+          InleverenVoor: tomorrow,
+          Afgesloten: true,
+          IngeleverdOp: null,
+        },
+      ],
+    },
+    aanmeldingen: {
+      Items: [
+        {
+          Id: 77,
+          Naam: "2026-2027",
+          Begin: "2026-08-24",
+          Einde: "2027-07-04",
+          IsActief: true,
+        },
+      ],
+    },
+    cijferoverzichtvooraanmelding: {
+      CijferVakken: [
+        {
+          Vak: { Id: 1, Omschrijving: "Wiskunde", Afkorting: "Wi" },
+          Cijfers: [],
+        },
+        { Vak: { Id: 2, Omschrijving: "Frans", Afkorting: "Fa" }, Cijfers: [] },
+      ],
+    },
+  });
+  const ctx = { be, tokens: TOKENS, personId: 7 };
+  const day = await executeWebTool(ctx, "get_day_overview", {
+    date: "2026-01-12",
+  });
+  const d = day.data as Record<string, unknown>;
+  assert.strictEqual(day.success, true);
+  assert.strictEqual((d["lessons"] as unknown[]).length, 2);
+  assert.strictEqual((d["tests"] as unknown[]).length, 1);
+  assert.ok((d["homework"] as unknown[]).length >= 2);
+  assert.ok(Array.isArray(d["free_slots"]));
+  assert.strictEqual(
+    (d["meta"] as Record<string, unknown>)["tz"],
+    "Europe/Amsterdam",
+  );
+
+  const week = await executeWebTool(ctx, "get_week_overview", {
+    week_start: "2026-01-12",
+  });
+  const w = week.data as { days: Array<Record<string, unknown>> };
+  assert.strictEqual(w.days.length, 7);
+  assert.strictEqual(w.days[0]["date"], "2026-01-12");
+  assert.strictEqual((w.days[0]["lessons"] as unknown[]).length, 2);
+  assert.ok(
+    (w.days[0]["homework"] as unknown[]).some(
+      (h) => (h as Record<string, unknown>)["id"] === 10,
+    ),
+  );
+
+  const tests = await executeWebTool(ctx, "find_upcoming_tests", { weeks: 2 });
+  const t = tests.data as { items: Array<Record<string, unknown>> };
+  assert.ok(t.items.some((x) => x["omschrijving"] === "Wiskunde proefwerk"));
+
+  const hw = await executeWebTool(ctx, "get_unfinished_homework", {});
+  const h = hw.data as { items: Array<Record<string, unknown>> };
+  assert.ok(h.items.some((x) => x["id"] === 11));
+  assert.ok(!h.items.some((x) => x["id"] === 12));
+
+  const subjects = await executeWebTool(ctx, "list_subjects", {});
+  const names = (
+    subjects.data as { items: Array<Record<string, unknown>> }
+  ).items.map((x) => x["naam"]);
+  assert.ok(names.includes("Wiskunde"));
+  assert.ok(names.includes("Frans"));
+
+  const teachers = await executeWebTool(ctx, "list_teachers", {});
+  const tjson = JSON.stringify(teachers.data);
+  assert.ok(tjson.includes("JNS"));
+  assert.ok(tjson.includes("Bakker"));
+  assert.ok(!tjson.includes("Jan Jansen"));
+  assert.ok(!tjson.includes("Anna Bakker"));
+
+  // Editable teacher names from userSettings.teacherAliases win over redaction.
+  const originalGet = (globalThis as Record<string, any>)["localStorage"]
+    .getItem;
+  const originalSet = (globalThis as Record<string, any>)["localStorage"]
+    .setItem;
+  (globalThis as Record<string, any>)["localStorage"].getItem = (
+    key: string,
+  ) =>
+    key === "user_settings"
+      ? JSON.stringify({ teacherAliases: { "Jan Jansen": "Meneer J" } })
+      : null;
+  try {
+    const aliased = await executeWebTool(ctx, "list_teachers", {});
+    assert.ok(JSON.stringify(aliased.data).includes("Meneer J"));
+  } finally {
+    (globalThis as Record<string, any>)["localStorage"].getItem = originalGet;
+    (globalThis as Record<string, any>)["localStorage"].setItem = originalSet;
+  }
+  assert.ok(weekStart <= today);
 });

@@ -1,10 +1,9 @@
-//! Tool table mirroring `shared/ai-spec/tools.json` (names + packs).
+//! Tool table mirroring `shared/ai-spec/tools.json` (names + packs + scopes +
+//! write flags).
 //!
-//! Hand-mirrored for this core step: the table lists tool names per pack with
-//! their MCP scope(s) and read/write classification. `tools.json` itself is
-//! NOT parsed here (unlike `ai/spec.rs`, which renders the AI spec) — a
-//! parity check against `tools.json` is a NEXT step before dispatch wiring,
-//! so the per-pack counts are pinned by unit test below.
+//! Hand-mirrored at compile time (static table) and pinned by unit tests and
+//! the `parity_with_tools_json_names_packs_scopes_write` test, which loads
+//! `shared/ai-spec/tools.json` via `include_str!` and compares every entry.
 
 use super::auth::{DenyReason, McpConfig, Scope};
 
@@ -40,18 +39,20 @@ const CIJFERS: &[Scope] = &[Scope::Cijfers];
 const BERICHTEN: &[Scope] = &[Scope::Berichten];
 const PLAN: &[Scope] = &[Scope::Plan];
 const NOTITIES: &[Scope] = &[Scope::Notities];
+const INFO: &[Scope] = &[Scope::Info];
 const TODAY: &[Scope] = &[
     Scope::Agenda,
     Scope::Huiswerk,
     Scope::Cijfers,
     Scope::Berichten,
 ];
+const OVERVIEW: &[Scope] = &[Scope::Agenda, Scope::Huiswerk, Scope::Plan];
+const HOMEWORK_OPEN: &[Scope] = &[Scope::Agenda, Scope::Huiswerk];
 
-/// All 39 tools from `shared/ai-spec/tools.json`, grouped by pack.
-/// The `info` pack has no dedicated scope in the closed scope list, so its
-/// read-only tools map to `agenda` for now (see docs/MCP.md limitation);
-/// `get_profile_info` being agenda-gated is a known mismatch to revisit
-/// before dispatch is wired. `todos`/`xp` scopes have no tools yet.
+/// All 54 tools from `shared/ai-spec/tools.json`, grouped by pack.
+/// Parity with tools.json (names, packs, scopes, write flags) is enforced by
+/// the `parity_with_tools_json` test below. `todos`/`xp` scopes have no tools
+/// yet; the `search` pack holds completeness/search tools.
 pub const TOOL_DEFS: &[ToolDef] = &[
     // pack: calendar (agenda)
     ToolDef {
@@ -72,11 +73,41 @@ pub const TOOL_DEFS: &[ToolDef] = &[
         scopes: AGENDA,
         write: true,
     },
-    // pack: core (multi-scope summary)
+    ToolDef {
+        name: "update_calendar_event",
+        pack: "calendar",
+        scopes: AGENDA,
+        write: true,
+    },
+    ToolDef {
+        name: "delete_calendar_event",
+        pack: "calendar",
+        scopes: AGENDA,
+        write: true,
+    },
+    ToolDef {
+        name: "delete_calendar_events",
+        pack: "calendar",
+        scopes: AGENDA,
+        write: true,
+    },
+    ToolDef {
+        name: "undo_last_calendar_change",
+        pack: "calendar",
+        scopes: AGENDA,
+        write: true,
+    },
+    // pack: core (multi-scope summary + server info without extra scope)
     ToolDef {
         name: "get_today_summary",
         pack: "core",
         scopes: TODAY,
+        write: false,
+    },
+    ToolDef {
+        name: "get_server_info",
+        pack: "core",
+        scopes: &[],
         write: false,
     },
     // pack: grades (cijfers)
@@ -166,41 +197,41 @@ pub const TOOL_DEFS: &[ToolDef] = &[
         scopes: BERICHTEN,
         write: true,
     },
-    // pack: info (mapped to agenda; see table docs)
+    // pack: info (info scope)
     ToolDef {
         name: "get_absences",
         pack: "info",
-        scopes: AGENDA,
+        scopes: INFO,
         write: false,
     },
     ToolDef {
         name: "get_studiewijzers",
         pack: "info",
-        scopes: AGENDA,
+        scopes: INFO,
         write: false,
     },
     ToolDef {
         name: "get_activities",
         pack: "info",
-        scopes: AGENDA,
+        scopes: INFO,
         write: false,
     },
     ToolDef {
         name: "get_bronnen",
         pack: "info",
-        scopes: AGENDA,
+        scopes: INFO,
         write: false,
     },
     ToolDef {
         name: "get_leermiddelen",
         pack: "info",
-        scopes: AGENDA,
+        scopes: INFO,
         write: false,
     },
     ToolDef {
         name: "get_profile_info",
         pack: "info",
-        scopes: AGENDA,
+        scopes: INFO,
         write: false,
     },
     // pack: notes (notities)
@@ -295,6 +326,67 @@ pub const TOOL_DEFS: &[ToolDef] = &[
         scopes: PLAN,
         write: true,
     },
+    // pack: search (completeness + search; search_everything filters by scopes internally)
+    ToolDef {
+        name: "search_everything",
+        pack: "search",
+        scopes: &[],
+        write: false,
+    },
+    ToolDef {
+        name: "search_calendar",
+        pack: "search",
+        scopes: AGENDA,
+        write: false,
+    },
+    ToolDef {
+        name: "search_grades",
+        pack: "search",
+        scopes: CIJFERS,
+        write: false,
+    },
+    ToolDef {
+        name: "search_messages",
+        pack: "search",
+        scopes: BERICHTEN,
+        write: false,
+    },
+    ToolDef {
+        name: "get_day_overview",
+        pack: "search",
+        scopes: OVERVIEW,
+        write: false,
+    },
+    ToolDef {
+        name: "get_week_overview",
+        pack: "search",
+        scopes: OVERVIEW,
+        write: false,
+    },
+    ToolDef {
+        name: "find_upcoming_tests",
+        pack: "search",
+        scopes: AGENDA,
+        write: false,
+    },
+    ToolDef {
+        name: "get_unfinished_homework",
+        pack: "search",
+        scopes: HOMEWORK_OPEN,
+        write: false,
+    },
+    ToolDef {
+        name: "list_subjects",
+        pack: "search",
+        scopes: CIJFERS,
+        write: false,
+    },
+    ToolDef {
+        name: "list_teachers",
+        pack: "search",
+        scopes: AGENDA,
+        write: false,
+    },
 ];
 
 pub fn tool_def(name: &str) -> Option<&'static ToolDef> {
@@ -329,15 +421,16 @@ mod tests {
     #[test]
     fn mirrors_tools_json_pack_counts() {
         // Counts read from shared/ai-spec/tools.json at implementation time.
-        assert_eq!(TOOL_DEFS.len(), 39);
-        assert_eq!(pack_count("calendar"), 3);
-        assert_eq!(pack_count("core"), 1);
+        assert_eq!(TOOL_DEFS.len(), 54);
+        assert_eq!(pack_count("calendar"), 7);
+        assert_eq!(pack_count("core"), 2);
         assert_eq!(pack_count("grades"), 4);
         assert_eq!(pack_count("homework"), 6);
         assert_eq!(pack_count("info"), 6);
         assert_eq!(pack_count("messages"), 4);
         assert_eq!(pack_count("notes"), 4);
         assert_eq!(pack_count("plan"), 11);
+        assert_eq!(pack_count("search"), 10);
 
         let mut seen = HashSet::new();
         for def in TOOL_DEFS {
@@ -354,6 +447,10 @@ mod tests {
             .collect();
         assert!(writes.contains(&"send_message"));
         assert!(writes.contains(&"create_calendar_event"));
+        assert!(writes.contains(&"update_calendar_event"));
+        assert!(writes.contains(&"delete_calendar_event"));
+        assert!(writes.contains(&"delete_calendar_events"));
+        assert!(writes.contains(&"undo_last_calendar_change"));
         assert!(writes.contains(&"append_note"));
         assert!(writes.contains(&"set_homework_duration"));
         assert!(writes.contains(&"create_ai_schedule_item"));
@@ -370,6 +467,18 @@ mod tests {
             authorize_tool(&read_agenda, "create_calendar_event"),
             Err(ToolDeny::WriteNotAllowed)
         );
+        for write_tool in [
+            "update_calendar_event",
+            "delete_calendar_event",
+            "delete_calendar_events",
+            "undo_last_calendar_change",
+        ] {
+            assert_eq!(
+                authorize_tool(&read_agenda, write_tool),
+                Err(ToolDeny::WriteNotAllowed),
+                "{write_tool} must require allow_write"
+            );
+        }
         assert_eq!(
             authorize_tool(&read_agenda, "get_grades"),
             Err(ToolDeny::MissingScope(Scope::Cijfers))
@@ -386,5 +495,57 @@ mod tests {
 
         let write_agenda = McpConfig::with_write("t", &[Scope::Agenda]);
         assert!(authorize_tool(&write_agenda, "create_calendar_event").is_ok());
+        for write_tool in [
+            "update_calendar_event",
+            "delete_calendar_event",
+            "delete_calendar_events",
+            "undo_last_calendar_change",
+        ] {
+            assert!(authorize_tool(&write_agenda, write_tool).is_ok());
+        }
+    }
+
+    #[test]
+    fn parity_with_tools_json_names_packs_scopes_write() {
+        let spec: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/ai-spec/tools.json"))
+                .expect("tools.json parses");
+        let tools = spec["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), TOOL_DEFS.len(), "tool count drift");
+        let parsed_scope = |name: &str| -> Scope {
+            match name {
+                "agenda" => Scope::Agenda,
+                "huiswerk" => Scope::Huiswerk,
+                "cijfers" => Scope::Cijfers,
+                "berichten" => Scope::Berichten,
+                "plan" => Scope::Plan,
+                "todos" => Scope::Todos,
+                "notities" => Scope::Notities,
+                "xp" => Scope::Xp,
+                "info" => Scope::Info,
+                other => panic!("unknown scope in tools.json: {other}"),
+            }
+        };
+        for t in tools {
+            let name = t["name"].as_str().expect("name");
+            let def = tool_def(name).unwrap_or_else(|| panic!("missing in mcp/tools.rs: {name}"));
+            assert_eq!(
+                def.pack,
+                t["pack"].as_str().unwrap_or(""),
+                "pack drift: {name}"
+            );
+            assert_eq!(
+                def.write,
+                t["write"].as_bool().unwrap_or(false),
+                "write drift: {name}"
+            );
+            let expected: Vec<Scope> = t["scopes"]
+                .as_array()
+                .unwrap_or_else(|| panic!("scopes missing: {name}"))
+                .iter()
+                .map(|s| parsed_scope(s.as_str().expect("scope string")))
+                .collect();
+            assert_eq!(def.scopes, expected.as_slice(), "scope drift: {name}");
+        }
     }
 }

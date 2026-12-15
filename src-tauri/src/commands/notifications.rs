@@ -279,6 +279,320 @@ pub fn trigger_sync(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Desktop notifier prefs path: `notify_prefs.json` in app_data_dir.
+const DESKTOP_NOTIFY_PREFS_FILE: &str = "notify_prefs.json";
+
+/// Atomic private write (tmp + rename, 0600 on Unix) shared by the desktop
+/// prefs commands. Mirrors `crates/friday-notifier/src/state.rs`.
+#[cfg(not(target_os = "android"))]
+fn write_json_atomic_private(
+    path: &std::path::Path,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("notify_prefs.json");
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}.{}",
+        name,
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+fn bool_or(value: &serde_json::Value, key: &str, default: bool) -> bool {
+    value.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn number_or(value: &serde_json::Value, key: &str, default: i64) -> i64 {
+    match value.get(key) {
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.trunc() as i64)
+            })
+            .unwrap_or(default),
+        _ => default,
+    }
+}
+
+/// Canonical fail-closed prefs object stored to `notify_prefs.json`.
+fn sanitize_desktop_prefs(value: &serde_json::Value, now_ms: i64) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let mut opened: Vec<i64> = Vec::new();
+    if let Some(arr) = value.get("openedGradeIds").and_then(Value::as_array) {
+        for item in arr {
+            let n = if let Some(n) = item.as_i64() {
+                n
+            } else if let Some(f) = item.as_f64() {
+                if f.is_finite() {
+                    f.trunc() as i64
+                } else {
+                    continue;
+                }
+            } else if let Some(s) = item.as_str() {
+                match s.trim().parse::<i64>() {
+                    Ok(n) => n,
+                    Err(_) => continue,
+                }
+            } else {
+                continue;
+            };
+            if n > 0 && !opened.contains(&n) {
+                opened.push(n);
+                if opened.len() >= 5000 {
+                    break;
+                }
+            }
+        }
+    }
+    json!({
+        "notifyEnabled": bool_or(value, "notifyEnabled", true),
+        "notifyIntervalMinutes": number_or(value, "notifyIntervalMinutes", 15).clamp(15, 24 * 60),
+        "notifyMessages": bool_or(value, "notifyMessages", true),
+        "notifyGrades": bool_or(value, "notifyGrades", true),
+        "notifyDeadlines": bool_or(value, "notifyDeadlines", true),
+        "notifyCalendar": bool_or(value, "notifyCalendar", true),
+        "notifyAutoDnd": bool_or(value, "notifyAutoDnd", false),
+        "notifyNightSleep": bool_or(value, "notifyNightSleep", false),
+        "notifyNightSleepStart": number_or(value, "notifyNightSleepStart", 22).clamp(0, 23),
+        "notifyNightSleepEnd": number_or(value, "notifyNightSleepEnd", 7).clamp(0, 23),
+        // Fail-closed: missing/wrong type hides grade values/details.
+        "gradeReveal": bool_or(value, "gradeReveal", true),
+        "openedGradeIds": opened,
+        "updatedAt": now_ms,
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+fn desktop_data_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    use tauri::Manager;
+    app.path().app_data_dir().map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_desktop_prefs_object(dir: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(dir.join(DESKTOP_NOTIFY_PREFS_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Merge a partial patch over the existing prefs object (corrupt/missing file
+/// starts from {} -> notifier fail-closed defaults fill the rest) and write it
+/// atomically. Never used for Android (`filesDir/notification_prefs.json`).
+#[cfg(not(target_os = "android"))]
+fn merge_desktop_prefs_patch(
+    dir: &std::path::Path,
+    patch: serde_json::Value,
+) -> Result<(), String> {
+    let mut current = read_desktop_prefs_object(dir);
+    if let Some(obj) = patch.as_object() {
+        for (key, value) in obj {
+            if !value.is_null() {
+                current.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let merged = sanitize_desktop_prefs(&serde_json::Value::Object(current), now_ms);
+    write_json_atomic_private(&dir.join(DESKTOP_NOTIFY_PREFS_FILE), &merged)
+}
+
+/// Full desktop prefs write from the app (categories, night window, DND,
+/// master switch, interval >= 15 min, gradeReveal + opened grade ids).
+#[tauri::command]
+pub fn write_desktop_notify_prefs(app: AppHandle, prefs: serde_json::Value) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let dir = desktop_data_dir(&app)?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let sanitized = sanitize_desktop_prefs(&prefs, now_ms);
+        write_json_atomic_private(&dir.join(DESKTOP_NOTIFY_PREFS_FILE), &sanitized)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, prefs);
+        Ok(())
+    }
+}
+
+/// Locate the bundled/adjacent sidecar executable.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn find_notifier_sidecar() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let ext = if cfg!(target_os = "windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    let mut names = vec![format!("friday-notifier{ext}")];
+    // Tauri sidecar naming uses the Rust target triple before the extension.
+    for triple in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
+        "x86_64-apple-darwin",
+        "aarch64-apple-darwin",
+        "universal-apple-darwin",
+    ] {
+        names.push(format!("friday-notifier-{triple}{ext}"));
+    }
+    for name in names {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn run_notifier_sidecar(args: &[&str], data_dir: &std::path::Path) -> Result<(), String> {
+    let sidecar = find_notifier_sidecar().ok_or_else(|| {
+        "Achtergrondservice-programma niet gevonden (friday-notifier).".to_string()
+    })?;
+    let output = std::process::Command::new(&sidecar)
+        .args(args)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .output()
+        .map_err(|e| format!("Achtergrondservice starten mislukt: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Achtergrondservice mislukt: {}",
+            stderr.trim().chars().take(200).collect::<String>()
+        ));
+    }
+    Ok(())
+}
+
+/// Desktop notifier status for Settings (N-8): installed/active heartbeat,
+/// last check/success/error and auth-required flag.
+#[tauri::command]
+pub fn get_desktop_notifier_status(app: AppHandle) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri::Manager;
+        let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let hb = crate::desktop_notify::read_heartbeat_object(&data_dir);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let active = crate::desktop_notify::notifier_heartbeat_fresh(&data_dir, now_ms);
+        let installed = crate::desktop_notify::desktop_notifier_installed();
+        Ok(json!({
+            "supported": true,
+            "installed": installed,
+            "active": active,
+            "lastCheck": hb.as_ref().and_then(|v| v.get("lastCheck")).cloned().unwrap_or(serde_json::Value::Null),
+            "lastSuccess": hb.as_ref().and_then(|v| v.get("lastSuccess")).cloned().unwrap_or(serde_json::Value::Null),
+            "lastError": hb.as_ref().and_then(|v| v.get("lastError")).cloned().unwrap_or(serde_json::Value::Null),
+            "nextCheck": hb.as_ref().and_then(|v| v.get("nextCheck")).cloned().unwrap_or(serde_json::Value::Null),
+            "consecutiveFailures": hb.as_ref().and_then(|v| v.get("consecutiveFailures")).cloned().unwrap_or(json!(0)),
+            "authRequired": hb.as_ref().and_then(|v| v.get("authRequired")).cloned().unwrap_or(json!(false)),
+            "skipped": hb.as_ref().and_then(|v| v.get("skipped")).cloned().unwrap_or(serde_json::Value::Null),
+            "version": hb.as_ref().and_then(|v| v.get("version")).cloned().unwrap_or(serde_json::Value::Null),
+        }))
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        Ok(json!({
+            "supported": false,
+            "installed": false,
+            "active": false,
+            "lastCheck": null,
+            "lastError": null,
+            "authRequired": false,
+        }))
+    }
+}
+
+/// Register per-user autostart via the sidecar (`--install`, no admin), then
+/// start the service detached so it is active immediately.
+#[tauri::command]
+pub fn install_desktop_notifier(app: AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let dir = desktop_data_dir(&app)?;
+        run_notifier_sidecar(&["--install"], &dir)?;
+        let sidecar = find_notifier_sidecar()
+            .ok_or_else(|| "Achtergrondservice-programma niet gevonden.".to_string())?;
+        // Detached spawn; the single-instance lock keeps it singular.
+        std::process::Command::new(sidecar)
+            .arg("--data-dir")
+            .arg(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Achtergrondservice starten mislukt: {e}"))?;
+        get_desktop_notifier_status(app)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        Err("Achtergrondservice is alleen beschikbaar op desktop.".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn uninstall_desktop_notifier(app: AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let dir = desktop_data_dir(&app)?;
+        run_notifier_sidecar(&["--uninstall"], &dir)?;
+        get_desktop_notifier_status(app)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        Ok(serde_json::json!({"supported": false, "installed": false, "active": false}))
+    }
+}
+
 #[tauri::command]
 pub fn sync_notification_preferences(
     app: AppHandle,
@@ -366,6 +680,24 @@ pub fn sync_notification_preferences(
         if let Some(msg) = err_msg {
             return Err(msg);
         }
+    }
+
+    // Desktop: actually persist the category/DND toggles to notify_prefs.json
+    // (used to be a no-op). The notifier re-reads it every tick; missing
+    // fields stay fail-closed in the notifier defaults.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let dir = desktop_data_dir(&app)?;
+        merge_desktop_prefs_patch(
+            &dir,
+            serde_json::json!({
+                "notifyMessages": notify_messages,
+                "notifyGrades": notify_grades,
+                "notifyDeadlines": notify_deadlines,
+                "notifyCalendar": notify_calendar,
+                "notifyAutoDnd": notify_auto_dnd,
+            }),
+        )?;
     }
 
     Ok(())
@@ -757,7 +1089,16 @@ pub fn get_sync_interval(app: AppHandle) -> Result<i64, String> {
         }
     }
     #[cfg(not(target_os = "android"))]
-    Ok(900)
+    {
+        let dir = desktop_data_dir(&app)?;
+        let prefs = read_desktop_prefs_object(&dir);
+        let minutes = prefs
+            .get("notifyIntervalMinutes")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(15)
+            .clamp(15, 24 * 60);
+        Ok(minutes * 60)
+    }
 }
 
 #[tauri::command]
@@ -818,7 +1159,15 @@ pub fn get_night_sleep_config(app: AppHandle) -> Result<serde_json::Value, Strin
         }
     }
     #[cfg(not(target_os = "android"))]
-    Ok(serde_json::json!({"enabled":false,"startHour":22,"endHour":7}))
+    {
+        let dir = desktop_data_dir(&app)?;
+        let prefs = read_desktop_prefs_object(&dir);
+        Ok(serde_json::json!({
+            "enabled": prefs.get("notifyNightSleep").and_then(|v| v.as_bool()).unwrap_or(false),
+            "startHour": prefs.get("notifyNightSleepStart").and_then(|v| v.as_i64()).unwrap_or(22).clamp(0, 23),
+            "endHour": prefs.get("notifyNightSleepEnd").and_then(|v| v.as_i64()).unwrap_or(7).clamp(0, 23),
+        }))
+    }
 }
 
 #[tauri::command]
@@ -870,9 +1219,23 @@ pub fn set_night_sleep_config(
         ));
     }
     #[cfg(not(target_os = "android"))]
-    Ok(format!(
-        "set_night_sleep_config is only supported on Android"
-    ))
+    {
+        let dir = desktop_data_dir(&app)?;
+        merge_desktop_prefs_patch(
+            &dir,
+            serde_json::json!({
+                "notifyNightSleep": enabled,
+                "notifyNightSleepStart": start_hour.clamp(0, 23),
+                "notifyNightSleepEnd": end_hour.clamp(0, 23),
+            }),
+        )?;
+        Ok(format!(
+            "Night sleep config set: {} {}-{}",
+            enabled,
+            start_hour.clamp(0, 23),
+            end_hour.clamp(0, 23)
+        ))
+    }
 }
 
 #[tauri::command]
@@ -917,7 +1280,14 @@ pub fn get_disable_all_notifications(app: AppHandle) -> Result<bool, String> {
         }
     }
     #[cfg(not(target_os = "android"))]
-    Ok(false)
+    {
+        let dir = desktop_data_dir(&app)?;
+        let prefs = read_desktop_prefs_object(&dir);
+        Ok(!prefs
+            .get("notifyEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true))
+    }
 }
 
 #[tauri::command]
@@ -955,9 +1325,11 @@ pub fn set_disable_all_notifications(app: AppHandle, enabled: bool) -> Result<St
         return Ok(format!("Disable all notifications set to {}", enabled));
     }
     #[cfg(not(target_os = "android"))]
-    Ok(format!(
-        "set_disable_all_notifications is only supported on Android"
-    ))
+    {
+        let dir = desktop_data_dir(&app)?;
+        merge_desktop_prefs_patch(&dir, serde_json::json!({"notifyEnabled": !enabled}))?;
+        Ok(format!("Disable all notifications set to {}", enabled))
+    }
 }
 
 /// Whether the app has Android "Notification policy access" (DND access) granted.
@@ -1066,10 +1438,15 @@ pub fn set_sync_interval(app: AppHandle, seconds: i64) -> Result<String, String>
         return Ok(format!("Sync interval set to {} seconds", clamped));
     }
     #[cfg(not(target_os = "android"))]
-    Ok(format!(
-        "set_sync_interval({}) is only supported on Android",
-        clamped
-    ))
+    {
+        let dir = desktop_data_dir(&app)?;
+        let minutes = ((clamped as f64) / 60.0).ceil() as i64;
+        merge_desktop_prefs_patch(
+            &dir,
+            serde_json::json!({"notifyIntervalMinutes": minutes.clamp(15, 24 * 60)}),
+        )?;
+        Ok(format!("Sync interval set to {} seconds", clamped))
+    }
 }
 
 /// Read a small JSON object from disk (missing/unreadable/non-object → None).
@@ -1278,4 +1655,118 @@ pub fn open_battery_optimization_settings(app: AppHandle) -> Result<(), String> 
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod desktop_prefs_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "friday-prefs-{}-{}-{}",
+            std::process::id(),
+            name,
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sanitize_prefs_fail_closed_and_clamps() {
+        let prefs = sanitize_desktop_prefs(
+            &json!({
+                "notifyEnabled": false,
+                "notifyIntervalMinutes": 5,
+                "notifyMessages": false,
+                "notifyNightSleepStart": 99,
+                "notifyNightSleepEnd": -2,
+                "openedGradeIds": [3, "4", 3, -9, "x"],
+                "gradeReveal": "kapot"
+            }),
+            1234,
+        );
+        assert_eq!(prefs["notifyEnabled"], false);
+        assert_eq!(prefs["notifyIntervalMinutes"], 15);
+        assert_eq!(prefs["notifyMessages"], false);
+        assert_eq!(prefs["notifyGrades"], true);
+        assert_eq!(prefs["notifyNightSleepStart"], 23);
+        assert_eq!(prefs["notifyNightSleepEnd"], 0);
+        assert_eq!(prefs["gradeReveal"], true); // fail closed
+        assert_eq!(prefs["openedGradeIds"], json!([3, 4]));
+        assert_eq!(prefs["updatedAt"], 1234);
+    }
+
+    #[test]
+    fn merge_patch_writes_atomic_private_prefs() {
+        let dir = temp_dir("merge");
+        merge_desktop_prefs_patch(
+            &dir,
+            json!({
+                "notifyMessages": false,
+                "gradeReveal": true,
+                "openedGradeIds": [7, 8],
+                "notifyNightSleep": true,
+                "notifyNightSleepStart": 23,
+                "notifyNightSleepEnd": 7,
+                "notifyIntervalMinutes": 10
+            }),
+        )
+        .unwrap();
+        let path = dir.join(DESKTOP_NOTIFY_PREFS_FILE);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["notifyMessages"], false);
+        assert_eq!(value["notifyGrades"], true);
+        assert_eq!(value["notifyIntervalMinutes"], 15);
+        assert_eq!(value["notifyNightSleep"], true);
+        assert_eq!(value["openedGradeIds"], json!([7, 8]));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Second patch merges instead of clobbering other fields.
+        merge_desktop_prefs_patch(&dir, json!({"notifyGrades": false})).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["notifyGrades"], false);
+        assert_eq!(value["notifyMessages"], false);
+        assert_eq!(value["openedGradeIds"], json!([7, 8]));
+
+        // Corrupt file never panics; next patch repairs it fail-closed.
+        std::fs::write(&path, "kapot{{{").unwrap();
+        merge_desktop_prefs_patch(&dir, json!({"notifyMessages": true})).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["notifyMessages"], true);
+        assert_eq!(value["gradeReveal"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn heartbeat_freshness_gates_fallback_ticker() {
+        let dir = temp_dir("hb");
+        let now = 1_800_000_000_000i64;
+        assert!(!crate::desktop_notify::notifier_heartbeat_fresh(&dir, now));
+        std::fs::write(
+            dir.join("notifier_heartbeat.json"),
+            json!({"lastCheck": now - 60_000}).to_string(),
+        )
+        .unwrap();
+        assert!(crate::desktop_notify::notifier_heartbeat_fresh(&dir, now));
+        std::fs::write(
+            dir.join("notifier_heartbeat.json"),
+            json!({"lastCheck": now - 180_000}).to_string(),
+        )
+        .unwrap();
+        assert!(!crate::desktop_notify::notifier_heartbeat_fresh(&dir, now));
+        std::fs::write(dir.join("notifier_heartbeat.json"), "kapot").unwrap();
+        assert!(!crate::desktop_notify::notifier_heartbeat_fresh(&dir, now));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

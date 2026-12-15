@@ -118,6 +118,7 @@ pub fn route_packs(
         "notes",
         "reminders",
         "info",
+        "search",
     ];
     let mut ordered: Vec<String> = vec!["core".to_string()];
     for pack in order {

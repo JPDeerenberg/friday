@@ -70,6 +70,15 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(deleteOldCaches());
 });
 
+// UpdateDialog asks a waiting worker to activate immediately. The install
+// handler already calls skipWaiting(), so this mainly covers browsers that
+// hold a waiting worker while the dialog is open.
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    void self.skipWaiting();
+  }
+});
+
 // Web notifications are foreground-only (the app polls Magister while open),
 // but the OS notification can outlive the tab. This fallback opens/focuses the
 // app on the right page. There is no push: no VAPID, no server-held tokens.

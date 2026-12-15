@@ -99,7 +99,26 @@ export interface NotifyBaseline {
   calendarSyncedAt?: number;
   /** assignment id -> time we sent a deadline notification (7 day TTL). */
   notifiedDeadlines?: Record<string, number>;
+  /**
+   * grade id -> first time a successful fetch stopped returning it. Kept for
+   * 10 days (mirrors `hidden-grades.ts` HIDDEN_GRADE_DAYS) so a school-hidden
+   * grade returning later is not announced as a brand-new grade. Shared with
+   * the Rust notifier (`shared/notify-spec/*.json`).
+   */
+  missingGrades?: Record<string, number>;
   lastSync?: number;
+}
+
+/**
+ * Visibility context for grade notifications. Fail-closed: when omitted,
+ * `gradeReveal` behaves as `true` with an empty opened set, so an unrevealed
+ * grade's value (and course/column detail) never ends up in title/body.
+ */
+export interface DiffNotifyOptions {
+  /** Setting `gradeReveal`: true means hide grades until opened. Default true. */
+  gradeReveal?: boolean;
+  /** CijferIds the user has opened (only relevant while gradeReveal is on). */
+  openedGradeIds?: Array<number | string>;
 }
 
 /** `null` means that section's fetch failed (no notifications, keep baseline). */
@@ -117,6 +136,8 @@ export interface NotifyDiffResult {
 
 const DEADLINE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+/** Keep school-hidden grade ids this long (hidden-grades.ts HIDDEN_GRADE_DAYS). */
+const HIDDEN_GRADE_TTL_MS = 10 * 24 * 60 * 60 * 1000;
 
 function str(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -177,15 +198,84 @@ function extractCourseName(grade: RawGrade): string {
 function detectNewGrades(
   previous: RawGrade[] | undefined,
   current: RawGrade[],
+  missing: Record<string, number>,
 ): RawGrade[] {
   if (current.length === 0 || previous === undefined) return [];
-  const previousIds = new Set(
+  const seenIds = new Set(
     previous.map((g) => num(g.CijferId)).filter((id) => id > 0),
   );
+  // Previously seen but temporarily hidden by school: returning is not new.
+  for (const key of Object.keys(missing)) {
+    const id = Number(key);
+    if (Number.isFinite(id) && id > 0) seenIds.add(id);
+  }
   return current.filter((g) => {
     const id = num(g.CijferId);
-    return id > 0 && !previousIds.has(id);
+    return id > 0 && !seenIds.has(id);
   });
+}
+
+/**
+ * Baseline stores only grade ids: no grade values/course/column detail belong
+ * in persisted seen-state (N-10). Keeps array length/shape predictable across
+ * the TS engine and the Rust notifier.
+ */
+function sanitizeGradesForState(grades: RawGrade[]): RawGrade[] {
+  return grades
+    .map((g) => ({ CijferId: num(g.CijferId) }))
+    .filter((g) => (g.CijferId ?? 0) > 0);
+}
+
+function pruneMissingGrades(
+  missing: Record<string, number> | undefined,
+  nowMs: number,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [key, since] of Object.entries(missing ?? {})) {
+    if (!Number.isFinite(since)) continue;
+    if (nowMs - since > HIDDEN_GRADE_TTL_MS) continue;
+    out[key] = since;
+  }
+  return out;
+}
+
+/**
+ * Track grades that disappeared from a successful fetch for 10 days. A grade
+ * returns from school hiding → drop its missing marker, never notify it again.
+ */
+function reconcileMissingGrades(
+  previousGrades: RawGrade[] | undefined,
+  previousMissing: Record<string, number>,
+  currentGrades: RawGrade[],
+  nowMs: number,
+): Record<string, number> {
+  const currentIds = new Set(
+    currentGrades.map((g) => num(g.CijferId)).filter((id) => id > 0),
+  );
+  const next: Record<string, number> = {};
+  for (const [key, since] of Object.entries(previousMissing)) {
+    if (currentIds.has(Number(key))) continue;
+    if (nowMs - since > HIDDEN_GRADE_TTL_MS) continue;
+    next[key] = since;
+  }
+  for (const g of previousGrades ?? []) {
+    const id = num(g.CijferId);
+    if (id <= 0 || currentIds.has(id)) continue;
+    const key = String(id);
+    if (!(key in next)) next[key] = nowMs;
+  }
+  return next;
+}
+
+function normalizeOpenedIds(
+  ids: Array<number | string> | undefined,
+): Set<number> {
+  const out = new Set<number>();
+  for (const raw of ids ?? []) {
+    const id = typeof raw === "number" ? raw : Number(raw);
+    if (Number.isFinite(id) && id > 0) out.add(id);
+  }
+  return out;
 }
 
 // ─── Assignments / deadlines ────────────────────────────────────────────────
@@ -391,6 +481,9 @@ export function diffCalendarChanges(
 
   const prevById = indexCalendarById(previous, window);
   const curById = indexCalendarById(current, window);
+  // Magister Start values are UTC instants (Z), so comparing their UTC prefix
+  // against the current UTC instant is intentional.
+  // utc-safe: UTC instant comparison
   const nowUtcIso = new Date(nowMs).toISOString().slice(0, 19);
   const out: NotifyCalendarChange[] = [];
 
@@ -554,9 +647,13 @@ export function diffNotify(
   previous: NotifyBaseline | null,
   current: NotifySections,
   nowMs: number,
+  options: DiffNotifyOptions = {},
 ): NotifyDiffResult {
   const events: NotifyEvent[] = [];
   const previousDeadlines = previous?.notifiedDeadlines ?? {};
+  // Fail-closed: missing options behave like gradeReveal on with nothing opened.
+  const gradeReveal = options.gradeReveal !== false;
+  const openedGradeIds = normalizeOpenedIds(options.openedGradeIds);
 
   const prevMessages = previousSection<RawMessage>(previous, "messages");
   const prevGrades = previousSection<RawGrade>(previous, "grades");
@@ -576,6 +673,12 @@ export function diffNotify(
     notifiedDeadlines: pruneNotifiedDeadlines(previousDeadlines, nowMs),
     lastSync: nowMs,
   };
+  if (
+    previous?.missingGrades &&
+    Object.keys(previous.missingGrades).length > 0
+  ) {
+    state.missingGrades = { ...previous.missingGrades };
+  }
   let messageCount = 0;
   let gradeCount = 0;
   let deadlineCount = 0;
@@ -604,25 +707,39 @@ export function diffNotify(
   }
 
   if (Array.isArray(current.grades)) {
-    state.grades = current.grades;
-    const fresh = detectNewGrades(prevGrades, current.grades);
+    state.grades = sanitizeGradesForState(current.grades);
+    const validPrevMissing = pruneMissingGrades(previous?.missingGrades, nowMs);
+    const nextMissing = reconcileMissingGrades(
+      prevGrades,
+      validPrevMissing,
+      current.grades,
+      nowMs,
+    );
+    if (Object.keys(nextMissing).length > 0) state.missingGrades = nextMissing;
+    else delete state.missingGrades;
+    const fresh = detectNewGrades(prevGrades, current.grades, validPrevMissing);
     gradeCount = fresh.length;
     if (fresh.length > 0) {
       const first = fresh[0];
-      const course = extractCourseName(first);
-      const grade = str(first.CijferStr);
+      const firstId = num(first.CijferId);
+      // Fail closed: while grade reveal hides grades, only show value/course
+      // for an opened grade. Unrevealed notifications carry no detail at all.
+      const revealed = !gradeReveal || openedGradeIds.has(firstId);
+      const title =
+        fresh.length === 1 ? "Nieuw cijfer" : `${fresh.length} nieuwe cijfers`;
+      const body = revealed
+        ? fresh.length === 1
+          ? `${extractCourseName(first)}: ${str(first.CijferStr)}`
+          : `Laatste: ${extractCourseName(first)} (${str(first.CijferStr)})`
+        : fresh.length === 1
+          ? "Open Friday om je cijfer te bekijken"
+          : "Open Friday om je nieuwe cijfers te bekijken";
       events.push({
         type: "grade",
         page: "grades",
-        id: String(num(first.CijferId)),
-        title:
-          fresh.length === 1
-            ? "Nieuw cijfer"
-            : `${fresh.length} nieuwe cijfers`,
-        body:
-          fresh.length === 1
-            ? `${course}: ${grade}`
-            : `Laatste: ${course} (${grade})`,
+        id: String(firstId),
+        title,
+        body,
       });
     }
   }

@@ -133,7 +133,14 @@ const TOOL_ACTIVITY: Array<[RegExp, string]> = [
     /^send_message|^mark_messages_read|^create_calendar_event/,
     "Actie voorbereiden…",
   ],
+  [
+    /^update_calendar|^delete_calendar|^undo_last_calendar/,
+    "Agenda bijwerken…",
+  ],
   [/^get_current_time/, "Tijd opzoeken…"],
+  [/^search_|^find_upcoming_tests|^get_unfinished_homework/, "Zoeken…"],
+  [/^get_day_overview|^get_week_overview/, "Overzicht ophalen…"],
+  [/^list_subjects|^list_teachers/, "Lijst ophalen…"],
 ];
 
 /** Dutch liveness message for a tool call. Pure — shared with desktop UI. */
@@ -595,7 +602,12 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
           cache.set(item.key, { text, ok: false });
           return { text, ok: false };
         }
-        if (outcome.ok && isWrite(item.call.name)) successfulWrites += 1;
+        const status =
+          outcome.data && typeof outcome.data === "object"
+            ? (outcome.data as Record<string, unknown>)["status"]
+            : undefined;
+        if (outcome.ok && isWrite(item.call.name) && status !== "preview")
+          successfulWrites += 1;
         if (outcome.staged !== undefined) staged.push(outcome.staged);
         const { payload, budgetHit } = deps.onBudgetAccount(outcome.data);
         if (budgetHit) budgetTripped = true;

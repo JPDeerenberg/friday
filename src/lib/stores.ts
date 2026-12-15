@@ -21,6 +21,12 @@ import {
   sanitizeCompensation,
   type CompensationConfig,
 } from "./grades/compensation.ts";
+import { resetLayout, sanitizeLayout } from "./dashboard-layout.ts";
+import { gradeRevealState } from "./grade-reveal.ts";
+import {
+  isDesktopTauriRuntime,
+  syncDesktopNotifyPrefs,
+} from "./notify-desktop.ts";
 export const isLoggedIn = writable(false);
 export const personId = writable<number | null>(null);
 export const accountInfo = writable<Account | null>(null);
@@ -116,6 +122,7 @@ export function resolveBackgroundMode(
 
 export const DEFAULT_SETTINGS = {
   startPage: "dashboard",
+  dashboardLayout: resetLayout(),
   roundedGraphs: true,
   showSummary: true,
   decimalPoints: 1,
@@ -166,6 +173,7 @@ export const DEFAULT_SETTINGS = {
   mcpEnabled: false,
   mcpToken: "",
   mcpAllowWrite: false,
+  mcpLanAccess: false,
   insufficientThreshold: 5.5,
   // SE (schoolexamen) herkenning: "auto" | "magister" | "off". Alleen deze
   // twee sleutels horen bij Task E — andere settings blijven onaangeroerd.
@@ -198,6 +206,8 @@ export const DEFAULT_SETTINGS = {
   // Desktop lifecycle. Both off by default; autostart starts hidden in the tray.
   notifyCloseToTray: false,
   notifyStartAtLogin: false,
+  // Update popup (Over de app): show when a new version is available.
+  updateNotifications: true,
   hideCancelled: false,
   combineLessons: false,
   showBreakSeparator: false,
@@ -251,6 +261,7 @@ export function loadSettings() {
         ...DEFAULT_SETTINGS,
         ...parsed,
       };
+      merged.dashboardLayout = sanitizeLayout((parsed as any).dashboardLayout);
       // Task E: valideer SE-herkenning (alleen deze twee sleutels).
       if (!["auto", "magister", "off"].includes(merged.seDetection)) {
         merged.seDetection = DEFAULT_SETTINGS.seDetection;
@@ -365,6 +376,7 @@ export function loadSettings() {
       merged.widgetGrades = (parsed as any).widgetGrades === true;
       merged.mcpEnabled = (parsed as any).mcpEnabled === true;
       merged.mcpAllowWrite = (parsed as any).mcpAllowWrite === true;
+      merged.mcpLanAccess = (parsed as any).mcpLanAccess === true;
       merged.mcpToken =
         typeof (parsed as any).mcpToken === "string"
           ? (parsed as any).mcpToken
@@ -391,6 +403,8 @@ export function loadSettings() {
         : 7;
       merged.notifyCloseToTray = (parsed as any).notifyCloseToTray === true;
       merged.notifyStartAtLogin = (parsed as any).notifyStartAtLogin === true;
+      merged.updateNotifications =
+        (parsed as any).updateNotifications !== false;
       if (!START_PAGE_VALUES.includes((merged as any).startPage)) {
         (merged as any).startPage = "dashboard";
       }
@@ -546,6 +560,27 @@ if (typeof window !== "undefined") {
       syncPreferencesToAndroid(val, engineChanged);
     }
   });
+
+  // Desktop notifier service reads notify_prefs.json every tick. Write it
+  // whenever a notification setting or the opened-grade reveal state changes
+  // (fail-closed reveal boolean + opened ids travel with the prefs).
+  if (isDesktopTauriRuntime()) {
+    userSettings.subscribe((val) => {
+      void syncDesktopNotifyPrefs(
+        val,
+        val.gradeReveal !== false,
+        get(gradeRevealState).opened,
+      );
+    });
+    gradeRevealState.subscribe((reveal) => {
+      const val = get(userSettings);
+      void syncDesktopNotifyPrefs(
+        val,
+        val.gradeReveal !== false,
+        reveal.opened,
+      );
+    });
+  }
 }
 
 // Sync preferences to Android via Tauri bridge

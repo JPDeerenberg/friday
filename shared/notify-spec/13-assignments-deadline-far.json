@@ -1,0 +1,42 @@
+{
+  "name": "13-assignments-deadline-far",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 1,
+    "assignments": [
+      {
+        "Id": 1,
+        "Titel": "opdracht 1",
+        "InleverenVoor": "2026-12-07T18:00:00.000Z"
+      }
+    ],
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "assignments": [
+      {
+        "Id": 1,
+        "Titel": "opdracht 1",
+        "InleverenVoor": "2026-12-07T18:00:00.000Z"
+      }
+    ]
+  },
+  "options": {},
+  "expected": {
+    "events": [],
+    "state": {
+      "version": 1,
+      "assignments": [
+        {
+          "Id": 1,
+          "Titel": "opdracht 1",
+          "InleverenVoor": "2026-12-07T18:00:00.000Z"
+        }
+      ],
+      "calendarSyncedAt": 1796554800000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

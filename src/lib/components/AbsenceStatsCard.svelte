@@ -9,6 +9,7 @@
   import { effectsTier } from "#lib/effects-tier.ts";
   import { personId } from "#lib/stores.ts";
   import { formatDate, getAbsences, getSchoolyears } from "#lib/api.ts";
+  import { localDateKey } from "#lib/local-date.ts";
   import { cacheGet, cacheRefresh } from "#lib/cache.ts";
   import { currentSchoolyear, schoolyearLabel } from "#lib/schoolyears.ts";
   import { summarizeAbsences, type AbsenceStats } from "#lib/absence-stats.ts";
@@ -59,8 +60,8 @@
         const now = new Date();
         const start = new Date(now);
         start.setFullYear(now.getFullYear() - 1);
-        van = start.toISOString().split("T")[0];
-        tot = now.toISOString().split("T")[0];
+        van = localDateKey(start);
+        tot = localDateKey(now);
         label = "Laatste 12 maanden";
       }
 

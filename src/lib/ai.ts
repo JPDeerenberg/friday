@@ -18,6 +18,7 @@ import {
 } from "./web-ai-tools.ts";
 import { loadSettings } from "./stores.ts";
 import { formatNowBlock } from "./ai-time.ts";
+import { loadGradeRevealState } from "./grade-reveal.ts";
 import { formatNotesBlock, getNotes, type NotesPrompt } from "./ai-notes.ts";
 import {
   getPromptSections,
@@ -124,6 +125,13 @@ export interface WebAiChatRequest {
   tools: unknown[];
 }
 
+export interface PendingActionEvent {
+  id?: number | null;
+  omschrijving?: string;
+  start?: string;
+  einde?: string;
+}
+
 /** A side-effecting action the AI staged that still awaits user confirmation. */
 export interface PendingActionInfo {
   status: string;
@@ -137,6 +145,13 @@ export interface PendingActionInfo {
   start?: string;
   einde?: string;
   omschrijving?: string;
+  id?: number;
+  ids?: number[];
+  events?: PendingActionEvent[];
+  changes?: Record<string, unknown>;
+  snapshot?: PendingActionEvent;
+  undo_action?: string;
+  count?: number | null;
 }
 
 /** Live callbacks for a turn: streamed text deltas + liveness line. */
@@ -522,6 +537,8 @@ export async function aiChatWithTools(
           // Frontend AI-Planning settings so the AI replan respects them.
           planSettings: loadSettings().aiSchedule ?? null,
           chatId: chatId || null,
+          // Hidden-grade egress: only opened grade ids may leave through tools.
+          openedGradeIds: loadGradeRevealState().opened,
         }) as Promise<AiChatWithToolsResult>,
     );
   } catch (e) {
@@ -831,7 +848,7 @@ async function webChatWithToolsLoop(
     packs.some((p) =>
       ["plan", "reminders", "messages", "notes", "calendar"].includes(p),
     ) &&
-    /\b(voeg|maak|zet|plan|verplaats|verwijder|stuur|herinner|noteer|schrijf|pas)\b/i.test(
+    /\b(voeg|maak|zet|plan|verplaats|verwijder|wijzig|stuur|herinner|noteer|schrijf|pas|ondoen)\b/i.test(
       lastUser,
     );
   const diagMeta = {
@@ -942,6 +959,10 @@ async function webChatWithToolsLoop(
       name === "send_message" ||
       name === "mark_messages_read" ||
       name === "create_calendar_event" ||
+      name === "update_calendar_event" ||
+      name === "delete_calendar_event" ||
+      name === "delete_calendar_events" ||
+      name === "undo_last_calendar_change" ||
       NOTES_WRITE_TOOLS.includes(name) ||
       PLAN_WRITE_TOOLS.includes(name) ||
       name === "run_update_ai_schedule" ||

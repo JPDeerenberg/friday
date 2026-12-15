@@ -136,6 +136,32 @@ jobs:
           console.log(`Synced ${path} version -> ${version}`);
           NODE
 
+      # Desktop notification sidecar (N-9): standalone crate with its own
+      # release profile (opt-level "s", LTO, panic=abort, strip), bundled via
+      # bundle.externalBin. Tauri expects
+      # `src-tauri/binaries/friday-notifier-<target-triple>[.exe]`.
+      - name: Build desktop notifier sidecar
+        if: ${{ !matrix.settings.is-android }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path crates/friday-notifier/Cargo.toml
+          mkdir -p src-tauri/binaries
+          case "${{ matrix.settings.platform }}" in
+            windows-*)
+              triple="x86_64-pc-windows-msvc"
+              cp "crates/friday-notifier/target/release/friday-notifier.exe" \
+                "src-tauri/binaries/friday-notifier-${triple}.exe"
+              ;;
+            *)
+              triple="x86_64-unknown-linux-gnu"
+              cp "crates/friday-notifier/target/release/friday-notifier" \
+                "src-tauri/binaries/friday-notifier-${triple}"
+              ;;
+          esac
+          ls -la src-tauri/binaries
+          echo "Notifier sidecar size: $(du -h src-tauri/binaries/friday-notifier-* | tail -n 1)"
+
       - name: Build and Release (Desktop)
         if: ${{ !matrix.settings.is-android }}
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
@@ -434,6 +460,19 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install xcodegen
+
+      # Universal desktop notifier sidecar for bundle.externalBin (N-9).
+      - name: Build desktop notifier sidecar (macOS universal)
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path crates/friday-notifier/Cargo.toml --target aarch64-apple-darwin
+          cargo build --release --manifest-path crates/friday-notifier/Cargo.toml --target x86_64-apple-darwin
+          mkdir -p src-tauri/binaries
+          lipo -create \
+            -output src-tauri/binaries/friday-notifier-universal-apple-darwin \
+            crates/friday-notifier/target/aarch64-apple-darwin/release/friday-notifier \
+            crates/friday-notifier/target/x86_64-apple-darwin/release/friday-notifier
+          ls -la src-tauri/binaries
 
       # FRIDAY_REQUIRE_MAC_WIDGET=1 turns build-mac.sh's best-effort widget
       # embedding into a hard failure here, so this job compile-verifies

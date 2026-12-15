@@ -255,6 +255,11 @@ pub fn run() {
             commands::notifications::get_sync_health,
             commands::notifications::open_exact_alarm_settings,
             commands::notifications::open_battery_optimization_settings,
+            // Desktop background notification service (N-4/N-8)
+            commands::notifications::write_desktop_notify_prefs,
+            commands::notifications::get_desktop_notifier_status,
+            commands::notifications::install_desktop_notifier,
+            commands::notifications::uninstall_desktop_notifier,
             // Desktop lifecycle (tray/close-to-tray/started-hidden)
             desktop_notify::set_close_to_tray,
             desktop_notify::get_started_hidden,
