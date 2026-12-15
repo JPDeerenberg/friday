@@ -4244,21 +4244,32 @@ async fn execute_tool_inner(
             }
         }
         "get_studiewijzers" => {
+            // Studiewijzers live under leerlingen/ (not personen/) and carry
+            // Titel/Van/TotEnMet/VakCodes — mirror of webGetStudiewijzers.
+            let peildatum = crate::ai::time::today_amsterdam();
             match client
-                .get(&format!("personen/{}/studiewijzers", person_id))
+                .get(&format!(
+                    "leerlingen/{}/studiewijzers?peildatum={}",
+                    person_id, peildatum
+                ))
                 .await
             {
                 Ok(data) => {
                     let items = data.get("Items").cloned().unwrap_or(Value::Array(vec![]));
-                    let simplified: Vec<Value> = items.as_array().map(|arr| {
-                        arr.iter().map(|item| {
-                            serde_json::json!({
-                                "id": item.get("Id"), "naam": item.get("Naam"),
-                                "vak": item.get("VakNaam"),
-                                "geldig_vanaf": item.get("GeldigVanaf"), "geldig_tot": item.get("GeldigTot"),
-                            })
-                        }).collect()
-                    }).unwrap_or_default();
+                    let simplified: Vec<Value> = items
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|item| {
+                                    serde_json::json!({
+                                        "id": item.get("Id"), "titel": item.get("Titel"),
+                                        "vakken": item.get("VakCodes"),
+                                        "van": item.get("Van"), "tot": item.get("TotEnMet"),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     ToolResult {
                         tool: tool_name.to_string(),
                         success: true,

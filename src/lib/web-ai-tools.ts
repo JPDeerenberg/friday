@@ -2870,19 +2870,21 @@ export async function executeWebTool(
       }
 
       case "get_studiewijzers": {
+        // Studiewijzers live under leerlingen/ (not personen/) and carry
+        // Titel/Van/TotEnMet/VakCodes — mirror of Rust ai/tools.rs.
         const data = await get(
           ctx.be,
           ctx.tokens,
-          `personen/${pid}/studiewijzers`,
+          `leerlingen/${pid}/studiewijzers?peildatum=${todayAmsterdam()}`,
         );
         const simplified = itemsOf(data).map((item) => {
           const r = asRecord(item) ?? {};
           return {
             id: r["Id"] ?? null,
-            naam: r["Naam"] ?? null,
-            vak: r["VakNaam"] ?? null,
-            geldig_vanaf: r["GeldigVanaf"] ?? null,
-            geldig_tot: r["GeldigTot"] ?? null,
+            titel: r["Titel"] ?? null,
+            vakken: r["VakCodes"] ?? null,
+            van: r["Van"] ?? null,
+            tot: r["TotEnMet"] ?? null,
           };
         });
         return ok(toolName, { items: simplified, count: simplified.length });
