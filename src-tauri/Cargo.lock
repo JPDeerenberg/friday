@@ -1793,13 +1793,14 @@ dependencies = [
 
 [[package]]
 name = "friday"
-version = "2.26.2"
+version = "2.27.0"
 dependencies = [
  "apple-native-keyring-store",
  "async-trait",
  "base64 0.23.1",
  "chrono",
  "dirs 7.0.0",
+ "friday-auth",
  "fs4",
  "futures",
  "jni 0.21.1",
@@ -1835,6 +1836,28 @@ dependencies = [
  "webpki-roots",
  "wiremock",
  "zip",
+]
+
+[[package]]
+name = "friday-auth"
+version = "0.1.0"
+dependencies = [
+ "apple-native-keyring-store",
+ "chrono",
+ "fs4",
+ "jni 0.21.1",
+ "keyring",
+ "keyring-core",
+ "log",
+ "magister-core",
+ "ndk-context",
+ "rand 0.10.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
 ]
 
 [[package]]

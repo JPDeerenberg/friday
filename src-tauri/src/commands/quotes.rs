@@ -238,11 +238,17 @@ fn parse_yahoo_series(body: &str) -> Vec<(String, i64)> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
     };
-    let Some(chart) = value.get("chart") else { return Vec::new() };
+    let Some(chart) = value.get("chart") else {
+        return Vec::new();
+    };
     if chart.get("error").is_some_and(|e| !e.is_null()) {
         return Vec::new();
     }
-    let Some(first) = chart.get("result").and_then(|r| r.as_array()).and_then(|a| a.first()) else {
+    let Some(first) = chart
+        .get("result")
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+    else {
         return Vec::new();
     };
     let gmtoffset = first
@@ -252,18 +258,32 @@ fn parse_yahoo_series(body: &str) -> Vec<(String, i64)> {
         .unwrap_or(0);
     let (Some(timestamps), Some(closes)) = (
         first.get("timestamp").and_then(|v| v.as_array()),
-        first.get("indicators").and_then(|i| i.get("quote")).and_then(|q| q.as_array()).and_then(|a| a.first()).and_then(|q| q.get("close")).and_then(|c| c.as_array()),
+        first
+            .get("indicators")
+            .and_then(|i| i.get("quote"))
+            .and_then(|q| q.as_array())
+            .and_then(|a| a.first())
+            .and_then(|q| q.get("close"))
+            .and_then(|c| c.as_array()),
     ) else {
         return Vec::new();
     };
     let mut out: Vec<(String, i64)> = Vec::new();
     for (timestamp, close) in timestamps.iter().zip(closes.iter()) {
-        let (Some(timestamp), Some(close)) = (timestamp.as_i64(), close.as_f64()) else { continue };
-        if !close.is_finite() || close <= 0.0 { continue; }
+        let (Some(timestamp), Some(close)) = (timestamp.as_i64(), close.as_f64()) else {
+            continue;
+        };
+        if !close.is_finite() || close <= 0.0 {
+            continue;
+        }
         let micro = (close * 1_000_000.0).round() as i64;
-        if micro <= 0 { continue; }
+        if micro <= 0 {
+            continue;
+        }
         let date = format_epoch_date(timestamp, gmtoffset);
-        if !is_valid_date(&date) { continue; }
+        if !is_valid_date(&date) {
+            continue;
+        }
         match out.last_mut() {
             Some((d, m)) if *d == date => *m = micro,
             _ => out.push((date, micro)),
@@ -415,8 +435,18 @@ fn parse_nasdaq_latest(body: &str) -> Option<(String, i64)> {
     }
     let month_num = |abbr: &str| -> Option<u32> {
         Some(match abbr {
-            "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6,
-            "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+            "Jan" => 1,
+            "Feb" => 2,
+            "Mar" => 3,
+            "Apr" => 4,
+            "May" => 5,
+            "Jun" => 6,
+            "Jul" => 7,
+            "Aug" => 8,
+            "Sep" => 9,
+            "Oct" => 10,
+            "Nov" => 11,
+            "Dec" => 12,
             _ => return None,
         })
     };
@@ -456,7 +486,9 @@ async fn fetch_nasdaq_latest(
         .text()
         .await
         .map_err(|_| "Nasdaq-antwoord niet leesbaar.".to_string())?;
-    parse_nasdaq_latest(&text).map(|latest| vec![latest]).ok_or_else(|| "Geen koersdata ontvangen.".to_string())
+    parse_nasdaq_latest(&text)
+        .map(|latest| vec![latest])
+        .ok_or_else(|| "Geen koersdata ontvangen.".to_string())
 }
 
 /// Fetch one symbol's latest close from Stooq (fallback only; see the
@@ -478,7 +510,9 @@ async fn fetch_stooq_latest(
         .text()
         .await
         .map_err(|_| "Stooq-antwoord niet leesbaar.".to_string())?;
-    parse_latest_close(&text).map(|latest| vec![latest]).ok_or_else(|| "Geen koersdata ontvangen.".to_string())
+    parse_latest_close(&text)
+        .map(|latest| vec![latest])
+        .ok_or_else(|| "Geen koersdata ontvangen.".to_string())
 }
 
 /// Fetch one ticker's latest close: Yahoo Finance first, Stooq as a
@@ -658,11 +692,13 @@ mod tests {
         assert_eq!(parse_yahoo_latest_close(SAMPLE_CSV), None);
     }
 
-    
     #[test]
     fn parse_nasdaq_takes_last_sale_price_and_time_as_of_date() {
         let body = r#"{"data":{"symbol":"AAPL","timeAsOf":"Dec 11, 2026","lastSalePrice":"$338.45","previousClose":"$341.43"}}"#;
-        assert_eq!(parse_nasdaq_latest(body), Some(("2026-12-11".to_string(), 338_450_000)));
+        assert_eq!(
+            parse_nasdaq_latest(body),
+            Some(("2026-12-11".to_string(), 338_450_000))
+        );
         assert_eq!(parse_nasdaq_latest("{}"), None);
         assert_eq!(
             parse_nasdaq_latest(r#"{"data":{"timeAsOf":"Dec 11, 2026","lastSalePrice":"N/A"}}"#),

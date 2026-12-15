@@ -1,0 +1,90 @@
+{
+  "name": "26-calendar-room-and-teacher-mixed",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 1,
+    "calendar": [
+      {
+        "Id": 10,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "wiskunde",
+        "Status": 0,
+        "Lokatie": "",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ],
+        "Lokalen": [
+          {
+            "Naam": "B2"
+          },
+          {
+            "Naam": "A1"
+          }
+        ]
+      }
+    ],
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "calendar": [
+      {
+        "Id": 10,
+        "Start": "2026-12-06T09:00:00Z",
+        "Einde": "2026-12-06T10:00:00Z",
+        "Omschrijving": "wiskunde",
+        "Status": 0,
+        "Lokatie": "",
+        "Docenten": [
+          {
+            "Naam": "Jansen"
+          }
+        ],
+        "Lokalen": [
+          {
+            "Naam": "A1"
+          },
+          {
+            "Naam": "B2"
+          }
+        ]
+      }
+    ]
+  },
+  "options": {},
+  "expected": {
+    "events": [],
+    "state": {
+      "version": 1,
+      "calendar": [
+        {
+          "Id": 10,
+          "Start": "2026-12-06T09:00:00Z",
+          "Einde": "2026-12-06T10:00:00Z",
+          "Omschrijving": "wiskunde",
+          "Status": 0,
+          "Lokatie": "",
+          "Docenten": [
+            {
+              "Naam": "Jansen"
+            }
+          ],
+          "Lokalen": [
+            {
+              "Naam": "A1"
+            },
+            {
+              "Naam": "B2"
+            }
+          ]
+        }
+      ],
+      "calendarSyncedAt": 1796558400000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

@@ -11,7 +11,8 @@ pnpm dev                        # Vite dev server on :1420 (LAN-reachable, phone
 pnpm build                      # frontend-only static build → build/
 pnpm check                      # svelte-kit sync + svelte-check (type-check)
 pnpm exec prettier --check .    # frontend format check (prettier + prettier-plugin-svelte)
-pnpm test                       # all 6 frontend test files (node built-in test runner)
+pnpm test                       # all src/**/*.test.ts via scripts/run-tests.mjs (node --test, no early exit)
+pnpm test:tz                    # full TZ matrix: Europe/Amsterdam, UTC, America/Los_Angeles, Pacific/Auckland
 pnpm tauri dev                  # full desktop app (frontend + Rust backend)
 pnpm dev:tools                  # = tauri dev + devtools feature + `src-tauri/tauri.devtools.conf.json` (MCP automation bridge; use this one, see §9)
 pnpm tauri build                # desktop production binary
@@ -19,12 +20,15 @@ pnpm tauri android build --apk --target aarch64 --split-per-abi  # Android APK, 
 
 cd src-tauri && cargo check --lib   # fast Rust compile check (~30s)
 cd src-tauri && cargo test --lib    # Rust tests (wiremock; full build takes several minutes)
+cd crates/friday-auth && cargo test     # shared Tauri-free auth/client/token crate
+cd crates/friday-notifier && cargo test # standalone desktop notification service
+cd crates/web-api && cargo test         # stateless web API tests
 cd crates/web-api && PORT=3000 cargo run   # stateless web API for web dev
 python3 scripts/security-report.py         # refresh dependabot-alerts.md from all GitHub security surfaces
 ```
 
 - Node 22+, pnpm 9+, stable Rust toolchain. Android builds need Android SDK + JDK 17.
-- `pnpm test` runs: `stores`, `web-tier-b`, `web-ai-tools`, `ai`, `web-planner`, `web-stores` (all `*.test.ts` via plain `node`, some with `test-hooks-register.ts` for DOM shims).
+- `pnpm test` runs `scripts/run-tests.mjs`: discovers every `src/**/*.test.ts`, dedupes, applies `--import ./src/lib/test-hooks-register.ts` to the files that need DOM shims (see the allow-list in the runner), runs all files without early exit and prints a summary. `pnpm test:tz` runs the same suite sequentially under `Europe/Amsterdam,UTC,America/Los_Angeles,Pacific/Auckland`. New `*.test.ts` files are picked up automatically.
 - When everything is valid: bump version (`package.json` + `src-tauri/Cargo.toml` + `src-tauri/Cargo.lock`) and commit. `src-tauri/tauri.conf.json` version field is stale — leave it.
 
 ## 2. What this repo is
@@ -59,7 +63,18 @@ src/                          SvelteKit SPA (adapter-static, SPA fallback index.
                               ai-files.ts (paged attachment text), ai-diagnostics.ts
                               (ring buffer), ai-spec.ts (shared prompt/tools renderer),
                               ai-stream tests (SSE framing)
+                              local-date.ts (local yyyy-MM-dd / wall-clock helpers,
+                              no UTC slicing), updates.ts + components/UpdateDialog.svelte,
+                              dashboard-layout.ts + components/dashboard/*,
+                              dashboard components: settings/*.svelte snippets,
+                              components/settings/*.svelte, plan-quickadd.ts,
+                              plan-suggestions.ts, stocks-sync.ts/stocks-store.ts,
+                              notify-*.ts (diff/engine/desktop/spec), sync-*.ts
   app.css / app.html / service-worker.js / ...
+scripts/                      run-tests.mjs (discovery + TZ matrix), mcp-smoke.mjs,
+                              apk-size-report.sh, security-report.py, ...
+shared/ai-spec/               tools.json, prompt.nl.md, profiles.json, router.json + cases
+shared/notify-spec/           golden notification diff fixtures (Rust + TS parity)
 static/                       icons, manifest.webmanifest (PWA, nl)
 src-tauri/src/                Rust backend (Tauri v2)
   lib.rs / main.rs            command registration via generate_handler!
@@ -67,13 +82,21 @@ src-tauri/src/                Rust backend (Tauri v2)
                               calendar, diagnostics, export, grades, leermiddelen,
                               messages, studiewijzers, notifications
   models/*.rs                 PascalCase Magister JSON → snake_case (serde renames)
-  client.rs                   token lifecycle + HTTP (see §5 — read before touching auth)
-  auth.rs / tls.rs / secure_store.rs / jni.rs
+  client.rs                   re-exports friday_auth + Tauri host shims (see §5)
+  secure_store.rs             re-exports friday_auth::secure_store
+  mcp_server.rs / mcp/        built-in loopback/LAN HTTP MCP server, hand-mirrored
+                              tool table, hidden-grade egress filter
   ai/                         attachment_reader, grade_calc, schedule, tools, providers,
                               budget (TurnBudget, same caps as TS), time (Amsterdam),
                               spec (include_str! of shared/ai-spec)
+  desktop_notify.rs           tray + 60s fallback tick (notifier service owns when fresh)
+  auth.rs / tls.rs / jni.rs
 crates/
   magister-core/              shared protocol: auth flow, TLS, TokenSet, jsparser
+  friday-auth/                Tauri-free client/session/secure_store/token-refresh lock
+                              (shared by src-tauri and friday-notifier)
+  friday-notifier/            standalone desktop notification service (lib + bin,
+                              zbus notify-rust, no tauri; own release profile)
   web-api/                    stateless Axum API: /health, /ping, /api/auth/*,
                               /api/magister/* proxy, AI endpoints (Dockerfile included)
   spike-password-login/       one-off login experiment, not shipped
@@ -94,13 +117,14 @@ fixes/                        diagnosis docs (e.g. FRIDAY_AUTH_LOGOUT_DIAGNOSIS.
 - **Desktop/Android data path**: Svelte → `src/lib/api.ts` (`invoke()`) → Rust command (`src-tauri/src/commands/`) → `MagisterClient` (`client.rs`) → Magister REST. All commands `async`, errors are `Result<T, String>`.
 - **Web data path**: Svelte → `backend.ts`/`web-session.ts` (`fetch`) → `web-api` (`/api/magister/*` Tier-A passthrough, `/api/auth/*` grants) → Magister. Tokens stay in browser IndexedDB; server holds nothing. Tier-B aggregation (grades shaping, planner) runs in TypeScript (`web-tier-b.ts`); Tier-C (auth/AI/export) has dedicated endpoints.
 - **Build variants**: `BASE_PATH` env controls subpath (optional, for subdirectory hosting only). GitHub Pages serves fridayapp.nl at root, so do Tauri/Caddy/dev builds — leave `BASE_PATH` unset. `VITE_API_URL` is baked at web build time (`/api` default for same-origin Caddy, full URL for split Pages+Render hosting). `vite.config.js` proxies `/api` → `WEB_API_TARGET` (default `localhost:3000`) in dev.
-- **State & caching**: global state in `src/lib/stores.ts` (writable stores, `$store` in templates). App data cached to IndexedDB via `idb` (`cacheGet`/`cacheRefresh`, 5–30 min TTL, stale-while-revalidate). Settings in `localStorage` (merge strategy). Dashboard fans out with `Promise.allSettled()` (per-section errors).
-- **Notifications**: Android is Kotlin-only (`SyncWorker`/`SyncStateManager`, `NotificationHelper`). Desktop/web use the shared TS engine (`notify-engine.ts` + `notify-diff.ts`, seen-state in IndexedDB `friday-notify`, key `person:<pid>`) with `notify-adapters.ts` for `tauri-plugin-notification` / the Web Notification API. It polls calendar, grades, messages and assignments sequentially with live-only reads (no offline fallback), mirrors `detectChanges`, skips Android/night sleep/master-off, and clears on logout. Desktop gets a Rust 60 s `notify-tick` (tray + close-to-tray + optional autostart) so hidden webview timers cannot starve the engine. Never add server-side web push or move Android notifications into TS.
+- **State & caching**: global state in `src/lib/stores.ts` (writable stores, `$store` in templates). App data cached to IndexedDB via `idb` (`cacheGet`/`cacheRefresh`, 5–30 min TTL, stale-while-revalidate). Settings in `localStorage` (merge strategy); only the explicit allow-list in `sync-types.ts` travels in the `settings` sync category (secrets like `mcpToken` and device prefs stay local). Dashboard is layout-driven (`dashboard-layout.ts`): hidden widgets don't fetch, visible needs are fetched once via `dashboard-data.ts` with `Promise.allSettled()` (per-section errors).
+- **Sync**: Friday Sync stores a document in a hidden Magister appointment (`Friday Sync`); entries merge by HLC/updatedAt/device (`sync-merge.ts`), tombstones persist with GC, budget preflight rejects oversized docs. XP ledger rides as per-device segments (`xp-ledger.ts`); stocks are append-only `trade:<uuid>` events (`stocks-sync.ts`, `stocks-store.ts`) replayed deterministically so a trade pays at most once. Plan items are opaque local wall-clock strings.
+- **Notifications / desktop notifier single-writer rule**: Android is Kotlin-only (`SyncWorker`/`SyncStateManager`, `NotificationHelper`). Web uses the TS engine (`notify-engine.ts` + `notify-diff.ts`, seen-state in IndexedDB `friday-notify`) with the Web Notification API. On desktop, when the Rust `friday-notifier` service heartbeat (`notifier_heartbeat.json`) is fresh (<3 min), the in-app TS engine must stand down and never deliver the categories the service owns; the 60 s Rust `notify-tick` + tray is only the fallback when no service runs. The service shares `friday-auth` (keyring tokens, 30 s `token_refresh.lock`) and never starts OAuth or clears tokens; hidden grade values must never leak into notifications/state/fixtures. Never add server-side web push or move Android notifications into TS.
 - **Styling**: Tailwind CSS 4 + Material 3 semantic tokens (`--m3-*` in `src/app.css`). Dark default, AMOLED via `.mode-amoled`. Utility-first, `@apply` sparingly. Shared primitives in `src/lib/components/` (Button, Card, Chip, Switch, …).
 
 ## 5. Auth & token lifecycle — read this before touching `client.rs`
 
-`client.rs` is the highest-risk file in the repo. Two fixed logout bugs document the invariants (see `fixes/FRIDAY_AUTH_LOGOUT_DIAGNOSIS.md`):
+The implementation now lives in `crates/friday-auth` (Tauri-free) and `src-tauri/src/client.rs` re-exports it plus the Tauri host shims; the invariants below are unchanged and apply to the shared crate. Two fixed logout bugs document the invariants (see `fixes/FRIDAY_AUTH_LOGOUT_DIAGNOSIS.md`):
 
 - **`force_refresh(client, stale_access_token)` must keep its staleness guard.** N concurrent 401s (Dashboard fires ~6) queue on the client mutex; only the caller whose token is still live may trigger a real `refresh_token` grant. Removing the guard turns one expiry into N sequential token rotations and invites rate-limiting + races.
 - **`acquire_refresh_lock` timeout is 30s — do not lower it.** The foreground app and background `SyncWorker` are separate processes sharing one rotating refresh token via the `token_refresh.lock` file. `AuthFlow::refresh_token()` has no internal timeout; a legitimate refresh under degraded network easily exceeds 5s. Failing open early causes a genuine `invalid_grant` → `restore_session()` wipes tokens (correct behavior for a dead session, catastrophic for a live one).
@@ -123,6 +147,8 @@ Two drivers, one execution path. Keep it that way:
 **Frontend (Svelte 5 / TS):** runes (`$state`/`$derived`/`$effect`), no legacy reactive `let`. API via `#lib/api.ts`, try/catch with string errors. `Promise.allSettled()` for parallel fetches. Dutch user-facing text. Sanitize remote HTML at the boundary (`sanitize.ts`, DOMPurify); every `{@html}` gets already-safe markup. Tauri events (`auth-callback`/`auth-success`/`auth-error`) listened in `$effect` with cleanup. Keep `src-tauri/src/ai/grade_calc.rs` in sync with `src/lib/grades/predictor.ts` (Rust port). AI tools + system prompt come from `shared/ai-spec/` (`tools.json`, `prompt.nl.md`) — never hand-edit defs or prompt text in `web-ai-tools.ts`/`ai.ts`/`tools.rs`/`ai_client.rs`; `pnpm test` runs `ai-parity.test.ts` which fails on drift. AI mirrors: `ai-budget.ts` ↔ `ai/budget.rs` (same caps), `ai-time.ts` ↔ `ai/time.rs` (Amsterdam), web loop (`ai-loop.ts`) ↔ desktop loop (`commands/ai.rs`, 8 rounds both); notes `ai_notes.json` ↔ `friday-ai-notes` IDB; chats live in `friday-ai-chats` IDB on both builds (cleared on logout); diagnostics ring buffer (50, no content/keys) via `ai-diagnostics.ts` ↔ `get/clear_ai_diagnostics`. Desktop streams via provider `chat_stream` and emits `ai-activity` events the UI renders live; web streams via `aiProxyStreamChat` SSE with plain-JSON fallback.
 
 **Backend (Rust):** `#[tauri::command]`, `State<'_, SharedClient>`, `Result<T, String>`, `.map_err(|e| e.to_string())?`. Lock via `.lock().await`. Serde `PascalCase` renames; `*Response { Items: Vec<T> }` wrappers. `MagisterClient::new()` has a 30s timeout — reuse it, don't build ad-hoc clients.
+
+**MCP & time:** tool definitions stay in `shared/ai-spec/tools.json` (+ `prompt.nl.md`/`router.json`); the hand-mirrored table in `mcp/tools.rs` has a Rust parity test and must stay in sync (names, packs, scopes, write flags). MCP/AI dates are Europe/Amsterdam: naive input = Amsterdam wall-clock, `Z`/offset = instant, output `yyyy-MM-dd` + ISO with offset and `meta.tz`/`meta.now`; DST gap/overlap gives a Dutch error. `mcp_server.rs` loopback default, LAN mode only private peers + local Host + no Origin + token ≥32 chars + throttle. Grade-returning tools go through `filter_hidden_grades` / `grade-reveal.ts` fail-closed. Never use `toISOString().slice(0,10)` for local dates: use `src/lib/local-date.ts` (guard test `no-utc-date-slice.test.ts`).
 
 **Web/API:** `web-api` stays stateless (no DB, no sessions, per-request Bearer). CORS `ALLOWED_ORIGINS` unset = permissive is intentional. Keep `/health` (JSON) and `/ping` (2-byte `OK` for size-limited uptime monitors).
 
@@ -164,7 +190,7 @@ Plugins (`.opencode/plugins/`, auto-loaded hooks, no prompt incantation needed):
 ## 10. AI architecture (profiles, packs, router, loop)
 
 - **Profiles** live in `shared/ai-spec/profiles.json`: `lite` (Groq/8B, 4k input target, 2k history, 1.5k result / 6k turn caps, 1024 max tokens), `standard` (10k target, 8k history, 4k/16k, 2048), `full` (today's 24k history, 6k/24k, 8192). `ai-profile.ts` ↔ `ai/profile.rs`; auto picks lite for Groq and `(1b|3b|7b|8b|mini|small|flash-lite|gemma)` models; the user can override in Settings → AI-modus.
-- **Tool packs**: every tool in `tools.json` carries a `pack` (`core`, `calendar`, `homework`, `tests`, `grades`, `messages`, `plan`, `notes`, `reminders`, `info`). `shared/ai-spec/router.json` holds the Dutch keyword rules; `ai-router.ts` ↔ `ai/router.rs` select packs deterministically (no LLM call), always keep `core`, and trim whole packs to the profile's tool cap. Update both sides and `router-cases.json` when adding a tool.
+- **Tool packs**: every tool in `tools.json` carries a `pack` (`core`, `calendar`, `homework`, `tests`, `grades`, `messages`, `plan`, `notes`, `reminders`, `info`, `search`). `shared/ai-spec/router.json` holds the Dutch keyword rules; `ai-router.ts` ↔ `ai/router.rs` select packs deterministically (no LLM call), always keep `core`, and trim whole packs to the profile's tool cap. Update both sides and `router-cases.json` when adding a tool. The `search` pack holds the completeness tools (calendar/grades/messages/everything search, day/week overview, upcoming tests, unfinished homework, subjects/teachers) so weak models don't get every schema on each request; MCP exposes all packs.
 - **Prompt** `prompt.nl.md` is CORE + optional `PACK_*` sections. `full` keeps the `{{TOOL_LIST}}` block; `packs`/`core` rely on tool schemas and send only the selected packs (`core` = plan + tests). `ai-spec.ts` ↔ `ai/spec.rs` render the same section order.
 - **Budgets**: `ai-budget.ts` ↔ `ai/budget.rs` take per-profile result/turn caps; `fitHistoryForRequest` uses the profile history budget; lite summarizes dropped turns deterministically (no extra LLM call).
 - **Loop checks** (`ai-loop.ts` ↔ `commands/ai.rs`): no-tool replies are verified before accepting "done" — promises or missing write actions trigger up to two nudges; false write claims are replaced with "Er is nog niets gewijzigd."; identical calls reuse the cached result; profiles set max rounds (12/12, lite 8). Argument repair (`ai-args.ts` ↔ `ai/args.rs`) runs before dispatch: scalar coercion, Dutch dates/times, fuzzy tool names (distance ≤ 2).

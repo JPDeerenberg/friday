@@ -13,12 +13,19 @@ import type { MagisterMethod, SessionTokens } from "./backend.ts";
 import type { TierA } from "./web-tier-b.ts";
 import {
   addDays,
+  attachMeta,
   currentTimeJson,
   diffDays,
   getContextWindow,
   isValidDateStr,
+  magisterTimeToAmsterdamIso,
+  nowAmsterdam,
+  startOfWeek,
   todayAmsterdam,
+  toAmsterdamIso,
+  toAmsterdamWall,
 } from "./ai-time.ts";
+import PACKAGE_JSON from "../../package.json" with { type: "json" };
 import {
   webAppendNote,
   webEditNote,
@@ -259,6 +266,13 @@ export interface PendingAction {
   start?: string;
   einde?: string;
   omschrijving?: string;
+  id?: number;
+  ids?: number[];
+  events?: Array<Record<string, unknown>>;
+  changes?: Record<string, unknown>;
+  snapshot?: Record<string, unknown>;
+  undo_action?: string;
+  count?: number | null;
   // Raw staged args for replay on confirm.
   args: Record<string, unknown>;
   created_at: number;
@@ -518,10 +532,12 @@ export interface WebToolContext {
   be: TierA;
   tokens: SessionTokens;
   personId: number;
+  /** Test/override hook; defaults to the opened set in grade-reveal localStorage. */
+  openedGradeIds?: number[];
 }
 
 function ok(tool: string, data: unknown): WebToolResult {
-  return { tool, success: true, data, error: null };
+  return { tool, success: true, data: attachMeta(data), error: null };
 }
 
 function fail(tool: string, error: unknown): WebToolResult {
@@ -542,9 +558,21 @@ function itemsOf(data: unknown): unknown[] {
   return [];
 }
 
-/** Hidden cross-device sync chunks must never reach the model. */
+/** Hidden cross-device sync chunks must never reach the model or be edited. */
+function isHiddenSyncEvent(item: unknown): boolean {
+  const r = asRecord(item) ?? {};
+  const oms =
+    typeof r["Omschrijving"] === "string"
+      ? (r["Omschrijving"] as string).trim()
+      : "";
+  if (oms.toLowerCase() === "friday sync") return true;
+  const inhoud =
+    typeof r["Inhoud"] === "string" ? (r["Inhoud"] as string).trim() : "";
+  return inhoud.startsWith("FSY2") || inhoud.startsWith("FSYIDX1|");
+}
+
 function isHiddenSync(item: unknown): boolean {
-  return (asRecord(item) ?? {})["Omschrijving"] === SYNC_DESCRIPTION;
+  return isHiddenSyncEvent(item);
 }
 
 async function get(
@@ -806,6 +834,11 @@ function cut200(s: string): string {
  * dropped; teacher names stay redacted; the long homework text (`Inhoud`)
  * lives behind get_calendar_event_detail.
  */
+function normalizeMagisterEventTime(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  return magisterTimeToAmsterdamIso(raw) ?? raw;
+}
+
 export function slimCalendarEvent(item: unknown): Record<string, unknown> {
   const r = asRecord(item) ?? {};
   const out: Record<string, unknown> = {};
@@ -814,9 +847,12 @@ export function slimCalendarEvent(item: unknown): Record<string, unknown> {
     out[k] = v;
   };
   set("id", r["Id"] ?? null);
-  const start = typeof r["Start"] === "string" ? (r["Start"] as string) : "";
-  const einde = typeof r["Einde"] === "string" ? (r["Einde"] as string) : "";
-  if (/^\d{4}-\d{2}-\d{2}/.test(start)) set("date", start.slice(0, 10));
+  const start = normalizeMagisterEventTime(r["Start"]);
+  const einde = normalizeMagisterEventTime(r["Einde"]);
+  if (/^\d{4}-\d{2}-\d{2}/.test(start)) {
+    const date = start.slice(0, 10);
+    if (isValidDateStr(date)) set("date", date);
+  }
   set("start", start || null);
   set("end", einde || null);
   const vakken = r["Vakken"];
@@ -858,6 +894,1340 @@ export function slimCalendarEvent(item: unknown): Record<string, unknown> {
   return out;
 }
 
+// ─── Personal calendar writes (M-3, mirrors Rust ai/tools.rs) ───────────────
+
+export const CALENDAR_BULK_DELETE_MAX = 50;
+export const CALENDAR_UNDO_LIMIT = 10;
+
+interface CalendarSnapshot {
+  id: number | null;
+  rawStart: string;
+  rawEinde: string;
+  start: string;
+  einde: string;
+  duurtHeleDag: boolean;
+  omschrijving: string;
+  lokatie: string | null;
+  inhoud: string | null;
+}
+
+interface WebCalendarUndoEntry {
+  action: "delete" | "update";
+  snapshots?: CalendarSnapshot[];
+  id?: number;
+  before?: Record<string, unknown>;
+}
+
+const calendarUndoStore = new Map<number, WebCalendarUndoEntry[]>();
+
+/** Test hook: clear the in-memory calendar undo stack. */
+export function __clearCalendarUndoForTests(personId?: number): void {
+  if (personId === undefined) calendarUndoStore.clear();
+  else calendarUndoStore.delete(personId);
+}
+
+function pushCalendarUndo(personId: number, entry: WebCalendarUndoEntry): void {
+  const list = calendarUndoStore.get(personId) ?? [];
+  list.push(entry);
+  while (list.length > CALENDAR_UNDO_LIMIT) list.shift();
+  calendarUndoStore.set(personId, list);
+}
+
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function argInt(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return Math.trunc(v);
+  if (typeof v === "string" && /^-?\d+$/.test(v.trim()))
+    return Number(v.trim());
+  return null;
+}
+
+function calendarArgId(args: Record<string, unknown>): number | null {
+  const id = argInt(args["id"]);
+  return id !== null && id > 0 ? id : null;
+}
+
+function parseCalendarIds(args: Record<string, unknown>): number[] {
+  const arr = args["ids"];
+  if (!Array.isArray(arr)) {
+    throw new Error("ids is verplicht (lijst van agenda-item ID's).");
+  }
+  if (arr.length === 0) {
+    throw new Error("Geen geldige agenda-item ID's opgegeven.");
+  }
+  const out: number[] = [];
+  for (const v of arr) {
+    const id = argInt(v);
+    if (id === null) {
+      throw new Error("Ongeldige ID in ids (verwacht gehele getallen).");
+    }
+    if (id <= 0) throw new Error(`Ongeldig agenda-item ID: ${id}.`);
+    if (!out.includes(id)) out.push(id);
+  }
+  if (out.length > CALENDAR_BULK_DELETE_MAX) {
+    throw new Error(
+      `Te veel agenda-items in één keer (max ${CALENDAR_BULK_DELETE_MAX}).`,
+    );
+  }
+  return out;
+}
+
+function confirmFlag(args: Record<string, unknown>): boolean {
+  const v = args["confirm"];
+  return v === true || (typeof v === "string" && v.toLowerCase() === "true");
+}
+
+function calendarSnapshotFromRaw(
+  raw: Record<string, unknown>,
+): CalendarSnapshot {
+  const rawStart =
+    typeof raw["Start"] === "string" ? (raw["Start"] as string) : "";
+  const rawEinde =
+    typeof raw["Einde"] === "string" ? (raw["Einde"] as string) : "";
+  const optStr = (key: string): string | null => {
+    const v = raw[key];
+    return typeof v === "string" && v.trim() ? v.trim() : null;
+  };
+  const rawId = raw["Id"];
+  return {
+    id: typeof rawId === "number" ? rawId : null,
+    rawStart,
+    rawEinde,
+    start: normalizeMagisterEventTime(rawStart),
+    einde: normalizeMagisterEventTime(rawEinde),
+    duurtHeleDag: raw["DuurtHeleDag"] === true,
+    omschrijving:
+      typeof raw["Omschrijving"] === "string"
+        ? (raw["Omschrijving"] as string).trim()
+        : "",
+    lokatie: optStr("Lokatie"),
+    inhoud: optStr("Inhoud"),
+  };
+}
+
+function snapshotJson(s: CalendarSnapshot): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    id: s.id,
+    start: s.start,
+    einde: s.einde,
+    duurt_hele_dag: s.duurtHeleDag,
+    omschrijving: s.omschrijving,
+  };
+  if (s.lokatie) out["lokatie"] = s.lokatie;
+  if (s.inhoud) out["inhoud"] = s.inhoud;
+  return out;
+}
+
+function snapshotCreateBody(s: CalendarSnapshot): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    Start: s.rawStart.trim() ? s.rawStart : s.start,
+    Einde: s.rawEinde.trim() ? s.rawEinde : s.einde,
+    DuurtHeleDag: s.duurtHeleDag,
+    Omschrijving: s.omschrijving,
+    Type: 1,
+    Status: 2,
+    InfoType: s.inhoud ? 6 : 0,
+  };
+  if (s.lokatie) body["Lokatie"] = s.lokatie;
+  if (s.inhoud) body["Inhoud"] = s.inhoud;
+  return body;
+}
+
+function guardPersonalEventForWrite(
+  raw: Record<string, unknown>,
+  action: string,
+): void {
+  if (isHiddenSyncEvent(raw)) {
+    throw new Error(
+      "De verborgen synchronisatie-afspraak (Friday Sync) kan niet via de AI worden gewijzigd of verwijderd.",
+    );
+  }
+  const eventType =
+    typeof raw["Type"] === "number" ? (raw["Type"] as number) : 0;
+  if (eventType !== 1) {
+    const kind =
+      eventType === 13
+        ? "een les"
+        : eventType === 2 || eventType === 3
+          ? "een schoolafspraak"
+          : "geen persoonlijke afspraak";
+    throw new Error(
+      `Alleen eigen persoonlijke agenda-afspraken (Type 1) kunnen worden ${action}; dit is ${kind} (Type ${eventType}). Lessen en schoolafspraken zijn niet bewerkbaar via de AI.`,
+    );
+  }
+}
+
+function normalizeCalendarUpdateArgs(
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  const id = calendarArgId(args);
+  if (!id) throw new Error("Geef een geldig agenda-item ID op.");
+  const patch: Record<string, unknown> = { id };
+  let fields = 0;
+  for (const key of ["start", "einde"]) {
+    if (key in args && args[key] != null) {
+      const s =
+        typeof args[key] === "string" ? (args[key] as string).trim() : "";
+      if (!s) throw new Error(`${key} mag niet leeg zijn.`);
+      patch[key] = toAmsterdamIso(s);
+      fields += 1;
+    }
+  }
+  if ("omschrijving" in args && args["omschrijving"] != null) {
+    const s =
+      typeof args["omschrijving"] === "string"
+        ? (args["omschrijving"] as string).trim()
+        : "";
+    if (!s) throw new Error("Omschrijving mag niet leeg zijn.");
+    patch["omschrijving"] = s;
+    fields += 1;
+  }
+  if ("lokatie" in args && args["lokatie"] != null) {
+    const s =
+      typeof args["lokatie"] === "string"
+        ? (args["lokatie"] as string).trim()
+        : "";
+    patch["lokatie"] = s;
+    fields += 1;
+  }
+  if ("inhoud" in args && args["inhoud"] != null) {
+    const s =
+      typeof args["inhoud"] === "string"
+        ? (args["inhoud"] as string).trim()
+        : "";
+    patch["inhoud"] = s;
+    fields += 1;
+  }
+  if ("duurt_hele_dag" in args && args["duurt_hele_dag"] != null) {
+    if (typeof args["duurt_hele_dag"] !== "boolean") {
+      throw new Error("duurt_hele_dag moet true of false zijn.");
+    }
+    patch["duurt_hele_dag"] = args["duurt_hele_dag"];
+    fields += 1;
+  }
+  if (fields === 0) {
+    throw new Error(
+      "Geef minstens één veld op om te wijzigen (start, einde, omschrijving, lokatie, inhoud of duurt_hele_dag).",
+    );
+  }
+  return patch;
+}
+
+function applyCalendarPatch(
+  raw: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const obj: Record<string, unknown> = { ...raw };
+  if (typeof patch["start"] === "string") obj["Start"] = patch["start"];
+  if (typeof patch["einde"] === "string") obj["Einde"] = patch["einde"];
+  if (typeof patch["omschrijving"] === "string") {
+    obj["Omschrijving"] = patch["omschrijving"];
+  }
+  if (typeof patch["duurt_hele_dag"] === "boolean") {
+    obj["DuurtHeleDag"] = patch["duurt_hele_dag"];
+  }
+  if (typeof patch["lokatie"] === "string") {
+    const l = (patch["lokatie"] as string).trim();
+    if (l) obj["Lokatie"] = l;
+    else delete obj["Lokatie"];
+  }
+  if (typeof patch["inhoud"] === "string") {
+    const i = (patch["inhoud"] as string).trim();
+    if (i) {
+      obj["Inhoud"] = i;
+      obj["InfoType"] = 6;
+    } else {
+      delete obj["Inhoud"];
+      obj["InfoType"] = 0;
+    }
+  } else {
+    const inhoud =
+      typeof obj["Inhoud"] === "string" ? (obj["Inhoud"] as string).trim() : "";
+    if (
+      inhoud &&
+      (typeof obj["InfoType"] !== "number" || obj["InfoType"] === 0)
+    ) {
+      obj["InfoType"] = 6;
+    }
+  }
+  const start = Date.parse(normalizeMagisterEventTime(obj["Start"]));
+  const einde = Date.parse(normalizeMagisterEventTime(obj["Einde"]));
+  if (!Number.isNaN(start) && !Number.isNaN(einde) && einde <= start) {
+    throw new Error("Einde moet na start liggen.");
+  }
+  return obj;
+}
+
+async function fetchCalendarEventRaw(
+  ctx: WebToolContext,
+  id: number,
+): Promise<Record<string, unknown>> {
+  try {
+    const data = await get(
+      ctx.be,
+      ctx.tokens,
+      `personen/${ctx.personId}/afspraken/${id}`,
+    );
+    const r = asRecord(data);
+    if (!r) throw new Error(`Agenda-item ${id} niet gevonden.`);
+    return r;
+  } catch (e) {
+    const msg = errText(e);
+    if (msg.includes(`Agenda-item ${id} niet gevonden`)) throw e;
+    if (/404|not found/i.test(msg)) {
+      throw new Error(`Agenda-item ${id} niet gevonden.`);
+    }
+    throw new Error(`Kon agenda-item ${id} niet ophalen: ${msg}`);
+  }
+}
+
+async function collectCalendarDeleteTargets(
+  ctx: WebToolContext,
+  ids: number[],
+): Promise<Array<{ id: number; snapshot: CalendarSnapshot }>> {
+  const out: Array<{ id: number; snapshot: CalendarSnapshot }> = [];
+  for (const id of ids) {
+    const raw = await fetchCalendarEventRaw(ctx, id);
+    try {
+      guardPersonalEventForWrite(raw, "verwijderd");
+    } catch (e) {
+      throw new Error(`Agenda-item ${id}: ${errText(e)}`);
+    }
+    out.push({ id, snapshot: calendarSnapshotFromRaw(raw) });
+  }
+  return out;
+}
+
+async function webCalendarUpdateDirect(
+  ctx: WebToolContext,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const patch = normalizeCalendarUpdateArgs(args);
+  const id = patch["id"] as number;
+  const raw = await fetchCalendarEventRaw(ctx, id);
+  guardPersonalEventForWrite(raw, "gewijzigd");
+  const updated = applyCalendarPatch(raw, patch);
+  const before = calendarSnapshotFromRaw(raw);
+  await ctx.be.magister(
+    ctx.tokens,
+    "PUT",
+    `personen/${ctx.personId}/afspraken/${id}`,
+    updated,
+  );
+  pushCalendarUndo(ctx.personId, { action: "update", id, before: raw });
+  const after = calendarSnapshotFromRaw(updated);
+  return {
+    status: "gewijzigd",
+    id,
+    omschrijving: after.omschrijving,
+    start: after.start,
+    einde: after.einde,
+    snapshot: snapshotJson(before),
+  };
+}
+
+async function webCalendarDeleteDirect(
+  ctx: WebToolContext,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const id = calendarArgId(args);
+  if (!id) throw new Error("Geef een geldig agenda-item ID op.");
+  const raw = await fetchCalendarEventRaw(ctx, id);
+  guardPersonalEventForWrite(raw, "verwijderd");
+  const snapshot = calendarSnapshotFromRaw(raw);
+  await ctx.be.magister(
+    ctx.tokens,
+    "DELETE",
+    `personen/${ctx.personId}/afspraken/${id}`,
+  );
+  pushCalendarUndo(ctx.personId, {
+    action: "delete",
+    snapshots: [snapshot],
+  });
+  return {
+    status: "verwijderd",
+    id,
+    snapshot: snapshotJson(snapshot),
+    message:
+      "De afspraak is verwijderd. Gebruik undo_last_calendar_change om dit ongedaan te maken.",
+  };
+}
+
+async function webCalendarBulkDeleteDirect(
+  ctx: WebToolContext,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const ids = parseCalendarIds(args);
+  const confirm = confirmFlag(args);
+  const targets = await collectCalendarDeleteTargets(ctx, ids);
+  const events = targets.map((t) => snapshotJson(t.snapshot));
+  if (!confirm) {
+    return {
+      status: "preview",
+      count: events.length,
+      events,
+      requires_confirmation: true,
+      message:
+        "Er is nog niets verwijderd. Laat de gebruiker dit bevestigen en roep delete_calendar_events opnieuw aan met confirm=true.",
+    };
+  }
+  const deleted: CalendarSnapshot[] = [];
+  for (const t of targets) {
+    try {
+      await ctx.be.magister(
+        ctx.tokens,
+        "DELETE",
+        `personen/${ctx.personId}/afspraken/${t.id}`,
+      );
+      deleted.push(t.snapshot);
+    } catch (e) {
+      if (deleted.length > 0) {
+        pushCalendarUndo(ctx.personId, {
+          action: "delete",
+          snapshots: deleted,
+        });
+      }
+      throw new Error(
+        `Verwijderen gestopt bij agenda-item ${t.id} (${deleted.length} verwijderd): ${errText(e)}`,
+      );
+    }
+  }
+  pushCalendarUndo(ctx.personId, { action: "delete", snapshots: deleted });
+  return {
+    status: "verwijderd",
+    count: deleted.length,
+    snapshots: deleted.map(snapshotJson),
+    message:
+      "De afspraken zijn verwijderd. Gebruik undo_last_calendar_change om dit ongedaan te maken.",
+  };
+}
+
+async function webCalendarUndoDirect(
+  ctx: WebToolContext,
+): Promise<Record<string, unknown>> {
+  const list = calendarUndoStore.get(ctx.personId);
+  const entry = list?.pop();
+  if (!entry) throw new Error("Niets om ongedaan te maken.");
+  if (entry.action === "delete") {
+    const remaining = [...(entry.snapshots ?? [])];
+    const recreated: Array<Record<string, unknown>> = [];
+    while (remaining.length > 0) {
+      const snap = remaining[0];
+      try {
+        await ctx.be.magister(
+          ctx.tokens,
+          "POST",
+          `personen/${ctx.personId}/afspraken`,
+          snapshotCreateBody(snap),
+        );
+        recreated.push(snapshotJson(snap));
+        remaining.shift();
+      } catch (e) {
+        if (remaining.length > 0) {
+          pushCalendarUndo(ctx.personId, {
+            action: "delete",
+            snapshots: remaining,
+          });
+        }
+        throw new Error(`Ongedaan maken mislukt: ${errText(e)}`);
+      }
+    }
+    return {
+      status: "ongedaan_gemaakt",
+      action: "delete",
+      count: recreated.length,
+      recreated,
+      message:
+        "De verwijderde afspraak is opnieuw aangemaakt met dezelfde gegevens.",
+    };
+  }
+  const id = entry.id ?? 0;
+  const current = await fetchCalendarEventRaw(ctx, id).catch((e) => {
+    throw new Error(`Kon agenda-item ${id} niet ophalen: ${errText(e)}`);
+  });
+  guardPersonalEventForWrite(current, "gewijzigd");
+  const before = entry.before ?? {};
+  await ctx.be.magister(
+    ctx.tokens,
+    "PUT",
+    `personen/${ctx.personId}/afspraken/${id}`,
+    before,
+  );
+  const snapshot = calendarSnapshotFromRaw(before);
+  return {
+    status: "ongedaan_gemaakt",
+    action: "update",
+    id,
+    omschrijving: snapshot.omschrijving,
+    snapshot: snapshotJson(snapshot),
+  };
+}
+
+function serverLimits(): Record<string, unknown> {
+  return {
+    max_body_bytes: 1024 * 1024,
+    calendar_max_span_days: CALENDAR_MAX_SPAN_DAYS,
+    default_limit: CALENDAR_DEFAULT_LIMIT,
+    max_limit: CALENDAR_MAX_LIMIT,
+    auth_fail_limit_per_min: 10,
+    auth_block_secs: 60,
+    max_concurrent_connections: 16,
+    header_timeout_secs: 5,
+  };
+}
+
+function personFromProfile(
+  personId: number,
+  profile: Record<string, unknown> | null,
+): Record<string, unknown> {
+  let name: string | null = null;
+  if (profile) {
+    const first = String(
+      profile["Roepnaam"] ?? profile["Voorletter"] ?? "",
+    ).trim();
+    const last = String(
+      profile["Achternaam"] ?? profile["OfficieleAchternaam"] ?? "",
+    ).trim();
+    const full = `${first} ${last}`.trim();
+    name = full || null;
+  }
+  let cls: string | null = null;
+  if (profile) {
+    const g = profile["Groep"];
+    if (typeof g === "string" && g.trim()) cls = g.trim();
+    else if (g && typeof g === "object" && !Array.isArray(g)) {
+      const gr = g as Record<string, unknown>;
+      const val = gr["Naam"] ?? gr["Omschrijving"];
+      if (typeof val === "string" && val.trim()) cls = val.trim();
+    }
+  }
+  return { id: personId, name, class: cls };
+}
+
+function pickCurrentSchoolyear(data: unknown, today: string): unknown {
+  const arr = Array.isArray(data)
+    ? data
+    : (() => {
+        const r = asRecord(data);
+        if (!r) return null;
+        if (Array.isArray(r["Items"])) return r["Items"] as unknown[];
+        if (Array.isArray(r["items"])) return r["items"] as unknown[];
+        return null;
+      })();
+  if (!arr || arr.length === 0) return null;
+  const fields = (
+    item: unknown,
+  ): {
+    id: unknown;
+    naam: unknown;
+    van: unknown;
+    tot: unknown;
+    actief: boolean | null;
+  } => {
+    const r = asRecord(item) ?? {};
+    const studie = asRecord(r["Studie"] ?? r["studie"]);
+    const id = r["Id"] ?? r["id"] ?? null;
+    const naam =
+      r["Naam"] ??
+      r["naam"] ??
+      studie?.["Code"] ??
+      studie?.["Omschrijving"] ??
+      null;
+    const van = r["Van"] ?? r["van"] ?? r["Begin"] ?? r["begin"] ?? null;
+    const tot = r["Tot"] ?? r["tot"] ?? r["Einde"] ?? r["einde"] ?? null;
+    const actiefRaw = r["IsActief"] ?? r["is_actief"];
+    const actief = typeof actiefRaw === "boolean" ? actiefRaw : null;
+    return { id, naam, van, tot, actief };
+  };
+  const isCurrent = (item: unknown): boolean => {
+    const f = fields(item);
+    if (f.actief === true) return true;
+    const van = typeof f.van === "string" ? f.van.slice(0, 10) : "";
+    const tot = typeof f.tot === "string" ? f.tot.slice(0, 10) : "";
+    return !!van && !!tot && van <= today && today <= tot;
+  };
+  const pick = arr.find(isCurrent) ?? arr[0];
+  const f = fields(pick);
+  return { id: f.id, naam: f.naam, van: f.van, tot: f.tot };
+}
+
+// ─── M-4 completeness, search and convenience helpers ───────────────────────
+
+const SEARCH_STOPWORDS = new Set([
+  "de",
+  "het",
+  "een",
+  "en",
+  "van",
+  "op",
+  "in",
+  "is",
+  "dat",
+  "die",
+  "voor",
+  "met",
+  "mijn",
+  "wat",
+  "waar",
+  "wanneer",
+  "hoe",
+  "ik",
+  "je",
+  "te",
+  "er",
+  "zijn",
+  "niet",
+  "maar",
+  "of",
+  "aan",
+  "als",
+  "bij",
+  "om",
+  "uit",
+  "heeft",
+  "heb",
+  "was",
+  "worden",
+  "dit",
+  "deze",
+  "naar",
+  "over",
+  "nog",
+  "wel",
+  "geen",
+  "kan",
+  "moet",
+  "wie",
+  "welk",
+  "welke",
+  "the",
+  "a",
+  "an",
+  "to",
+  "on",
+  "for",
+  "and",
+  "or",
+  "are",
+  "were",
+]);
+
+/** Lowercase + strip diacritics (search normalisation). */
+export function foldSearchText(s: string): string {
+  return s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+export function searchTokens(query: string): string[] {
+  return foldSearchText(query)
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((t) => t.length > 0 && !SEARCH_STOPWORDS.has(t));
+}
+
+function withinOneEdit(a: string, b: string): boolean {
+  const ac = Array.from(a);
+  const bc = Array.from(b);
+  if (Math.abs(ac.length - bc.length) > 1) return false;
+  if (ac.length === bc.length) {
+    const diffs: number[] = [];
+    for (let i = 0; i < ac.length; i++) if (ac[i] !== bc[i]) diffs.push(i);
+    if (diffs.length <= 1) return true;
+    if (diffs.length === 2 && diffs[1] === diffs[0] + 1) {
+      const i = diffs[0];
+      return ac[i] === bc[i + 1] && ac[i + 1] === bc[i];
+    }
+    return false;
+  }
+  const [short, long] = ac.length < bc.length ? [ac, bc] : [bc, ac];
+  let i = 0;
+  let j = 0;
+  let skipped = 0;
+  while (i < short.length && j < long.length) {
+    if (short[i] === long[j]) {
+      i += 1;
+      j += 1;
+    } else {
+      skipped += 1;
+      if (skipped > 1) return false;
+      j += 1;
+    }
+  }
+  return true;
+}
+
+function wordMatchQuality(token: string, folded: string): number | null {
+  const words = folded.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  if (words.length === 0) return null;
+  if (words.some((w) => w === token)) return 1.0;
+  if (words.some((w) => w.startsWith(token) && w.length > token.length))
+    return 0.8;
+  if (folded.includes(token)) return 0.6;
+  if (
+    Array.from(token).length >= 5 &&
+    words.some((w) => withinOneEdit(token, w))
+  )
+    return 0.5;
+  return null;
+}
+
+/** exact word (1.0) > prefix (0.8) > substring (0.6) > one typo (0.5). */
+export function scoreSearchDocument(
+  query: string,
+  text: string,
+): number | null {
+  const tokens = searchTokens(query);
+  if (tokens.length === 0) return query.trim() === "" ? 1.0 : null;
+  const folded = foldSearchText(text);
+  let sum = 0;
+  for (const token of tokens) {
+    const q = wordMatchQuality(token, folded);
+    if (q == null) return null;
+    sum += q;
+  }
+  return Math.round((sum / tokens.length) * 1000) / 1000;
+}
+
+export function makeSearchSnippet(text: string, query: string): string {
+  const clean = text.split(/\s+/).filter(Boolean).join(" ");
+  if (!clean) return "";
+  const orig = Array.from(clean);
+  if (orig.length <= 160) return clean;
+  const foldedChars = Array.from(foldSearchText(clean));
+  let pos: number | null = null;
+  for (const token of searchTokens(query)) {
+    const tc = Array.from(token);
+    if (tc.length === 0 || tc.length > foldedChars.length) continue;
+    for (let i = 0; i <= foldedChars.length - tc.length; i++) {
+      let match = true;
+      for (let k = 0; k < tc.length; k++) {
+        if (foldedChars[i + k] !== tc[k]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        pos = pos == null ? i : Math.min(pos, i);
+        break;
+      }
+    }
+  }
+  const start = pos == null ? 0 : Math.max(0, pos - 50);
+  const end = Math.min(orig.length, start + 160);
+  return `${start > 0 ? "…" : ""}${orig.slice(start, end).join("")}${end < orig.length ? "…" : ""}`;
+}
+
+function datePrefix(s: unknown): string {
+  if (typeof s !== "string") return "";
+  const d = s.slice(0, 10);
+  return isValidDateStr(d) ? d : "";
+}
+
+function schoolyearNormalize(
+  item: unknown,
+  today: string,
+): Record<string, unknown> {
+  const r = asRecord(item) ?? {};
+  const studie = asRecord(r["Studie"] ?? r["studie"]);
+  const start = datePrefix(r["Begin"] ?? r["begin"] ?? r["Van"] ?? r["van"]);
+  const einde = datePrefix(r["Einde"] ?? r["einde"] ?? r["Tot"] ?? r["tot"]);
+  const actiefRaw = r["IsActief"] ?? r["is_actief"];
+  const actief = typeof actiefRaw === "boolean" ? actiefRaw : null;
+  const isCurrent =
+    actief === true || (!!start && !!einde && start <= today && today <= einde);
+  return {
+    id: r["Id"] ?? r["id"] ?? null,
+    naam:
+      r["Naam"] ??
+      r["naam"] ??
+      studie?.["Code"] ??
+      studie?.["Omschrijving"] ??
+      null,
+    start: start || null,
+    einde: einde || null,
+    is_current: isCurrent,
+  };
+}
+
+async function fetchSchoolyearsNormalized(
+  ctx: WebToolContext,
+  startArg = "",
+  endArg = "",
+): Promise<Record<string, unknown>[]> {
+  const today = todayAmsterdam();
+  const start = isValidDateStr(startArg) ? startArg : "2013-01-01";
+  const end = isValidDateStr(endArg) ? endArg : today;
+  const data = await get(
+    ctx.be,
+    ctx.tokens,
+    `leerlingen/${ctx.personId}/aanmeldingen?begin=${start}&einde=${end}`,
+  );
+  return itemsOf(data).map((item) => schoolyearNormalize(item, today));
+}
+
+async function resolveSchoolyearRange(
+  ctx: WebToolContext,
+  schoolyearId: number,
+): Promise<{
+  start: string;
+  end: string;
+  year: Record<string, unknown>;
+} | null> {
+  const list = await fetchSchoolyearsNormalized(ctx);
+  const found = list.find((y) => Number(y["id"]) === schoolyearId);
+  if (!found) return null;
+  const start = typeof found["start"] === "string" ? found["start"] : "";
+  const end = typeof found["einde"] === "string" ? found["einde"] : "";
+  if (!start || !end) return null;
+  return { start, end, year: found };
+}
+
+function schoolyearUnavailableHint(): string {
+  return "Dit schooljaar is niet beschikbaar bij jouw school.";
+}
+
+function chunkDateRanges(start: string, end: string): Array<[string, string]> {
+  if (!isValidDateStr(start) || !isValidDateStr(end)) {
+    throw new Error(
+      `Ongeldige datum (verwacht yyyy-MM-dd): '${start}' t/m '${end}'.`,
+    );
+  }
+  if (end < start) {
+    throw new Error(
+      `Einddatum ${end} ligt voor startdatum ${start}. Wissel ze om.`,
+    );
+  }
+  const out: Array<[string, string]> = [];
+  let cur = start;
+  for (;;) {
+    const maxEnd = addDays(cur, CALENDAR_MAX_SPAN_DAYS);
+    const chunkEnd = maxEnd > end ? end : maxEnd;
+    out.push([cur, chunkEnd]);
+    if (chunkEnd === end) break;
+    cur = addDays(chunkEnd, 1);
+  }
+  return out;
+}
+
+interface CalendarFetchResult {
+  items: Record<string, unknown>[];
+  chunks: number;
+  errors: string[];
+}
+
+const calendarChunkCaches = new WeakMap<
+  object,
+  Map<string, { at: number; items: Record<string, unknown>[] }>
+>();
+const CALENDAR_CACHE_TTL_MS = 300_000;
+
+function calendarCacheFor(
+  be: object,
+): Map<string, { at: number; items: Record<string, unknown>[] }> {
+  let cache = calendarChunkCaches.get(be);
+  if (!cache) {
+    cache = new Map();
+    calendarChunkCaches.set(be, cache);
+  }
+  return cache;
+}
+
+async function fetchCalendarChunks(
+  ctx: WebToolContext,
+  start: string,
+  end: string,
+): Promise<CalendarFetchResult> {
+  const chunks = chunkDateRanges(start, end);
+  const items: Record<string, unknown>[] = [];
+  const errors: string[] = [];
+  const cache = calendarCacheFor(ctx.be);
+  for (let bi = 0; bi < chunks.length; bi += 3) {
+    const batch = chunks.slice(bi, bi + 3);
+    const results = await Promise.all(
+      batch.map(async ([cs, ce]) => {
+        const key = `${ctx.personId}:${cs}:${ce}`;
+        const cached = cache.get(key);
+        if (cached && Date.now() - cached.at < CALENDAR_CACHE_TTL_MS) {
+          return { ok: true as const, items: cached.items };
+        }
+        try {
+          const data = await get(
+            ctx.be,
+            ctx.tokens,
+            `personen/${ctx.personId}/afspraken?tot=${ce}&van=${cs}`,
+          );
+          const fetched = itemsOf(data)
+            .filter((item) => !isHiddenSync(item))
+            .map((item) => asRecord(item) ?? {});
+          cache.set(key, { at: Date.now(), items: fetched });
+          return { ok: true as const, items: fetched };
+        } catch (e) {
+          return { ok: false as const, error: `${cs}..${ce}: ${errText(e)}` };
+        }
+      }),
+    );
+    for (const r of results) {
+      if (r.ok) items.push(...r.items);
+      else errors.push(r.error);
+    }
+    if (bi + 3 < chunks.length) {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+  }
+  const seen = new Set<unknown>();
+  const deduped = items.filter((item) => {
+    const id = item["Id"];
+    if (id == null) return true;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+  return { items: deduped, chunks: chunks.length, errors };
+}
+
+function rawCalendarFields(raw: Record<string, unknown>): {
+  vak: string;
+  lokaal: string;
+  docentRaw: string;
+  docentRedacted: string;
+} {
+  const vakken = Array.isArray(raw["Vakken"]) ? raw["Vakken"] : [];
+  const firstVak = asRecord(vakken[0]);
+  const lokalen = Array.isArray(raw["Lokalen"]) ? raw["Lokalen"] : [];
+  const firstLokaal = asRecord(lokalen[0]);
+  const docenten = Array.isArray(raw["Docenten"]) ? raw["Docenten"] : [];
+  const vak = asStr(firstVak?.["Naam"]) ?? "";
+  const lokaal = asStr(firstLokaal?.["Naam"]) ?? asStr(raw["Lokatie"]) ?? "";
+  const docentRaw = docenten
+    .map((d) => asStr(asRecord(d)?.["Naam"]) ?? "")
+    .filter(Boolean)
+    .join(", ");
+  const firstDoc = asRecord(docenten[0]);
+  const docentRedacted = firstDoc
+    ? (asStr(redactDocent(firstDoc)["naam"]) ?? "")
+    : "";
+  return { vak, lokaal, docentRaw, docentRedacted };
+}
+
+function rawCalendarDoc(raw: Record<string, unknown>): string {
+  const f = rawCalendarFields(raw);
+  return [
+    asStr(raw["Omschrijving"]) ?? "",
+    asStr(raw["Inhoud"]) ?? "",
+    asStr(raw["Opmerking"]) ?? "",
+    asStr(raw["Aantekening"]) ?? "",
+    f.vak,
+    f.lokaal,
+    f.docentRedacted,
+  ]
+    .filter((s) => s.trim().length > 0)
+    .join(" ");
+}
+
+function rawCalendarDate(raw: Record<string, unknown>): string {
+  const start = asStr(raw["Start"]) ?? "";
+  const iso = normalizeMagisterEventTime(start);
+  return datePrefix(iso);
+}
+
+function gradeIdOf(item: Record<string, unknown>): number | null {
+  for (const key of ["CijferId", "cijfer_id", "CijferID", "id", "Id"]) {
+    const v = item[key];
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string" && /^\d+$/.test(v.trim()))
+      return Number(v.trim());
+  }
+  return null;
+}
+
+function simplifyGradeItem(
+  item: Record<string, unknown>,
+  vakOverride?: string,
+): Record<string, unknown> {
+  const vakObj = asRecord(item["Vak"]);
+  const kolom = asRecord(item["CijferKolom"]);
+  const dv = item["Docent"];
+  let docent: unknown = null;
+  if (typeof dv === "string") docent = redactTeacherNameStr(dv);
+  else if (asRecord(dv)) docent = redactDocent(dv)["naam"] ?? null;
+  return {
+    id: gradeIdOf(item),
+    vak:
+      (vakOverride && vakOverride.trim() ? vakOverride : null) ??
+      asStr(vakObj?.["Omschrijving"]) ??
+      asStr(vakObj?.["Afkorting"]) ??
+      (typeof item["Vak"] === "string" ? (item["Vak"] as string) : null),
+    cijfer: item["CijferStr"] ?? null,
+    datum: item["DatumIngevoerd"] ?? null,
+    weging:
+      item["Weging"] ??
+      (kolom && typeof kolom === "object" ? kolom["Weging"] : null) ??
+      null,
+    docent,
+    titel:
+      kolom?.["Titel"] ??
+      kolom?.["KolomNaam"] ??
+      kolom?.["KolomOmschrijving"] ??
+      null,
+    telt_mee: item["TeltMee"] ?? null,
+  };
+}
+
+function openedGradeIds(ctx: WebToolContext): Set<number> {
+  if (ctx.openedGradeIds) {
+    return new Set(ctx.openedGradeIds.filter((n) => Number.isFinite(n)));
+  }
+  const out = new Set<number>();
+  try {
+    if (typeof localStorage === "undefined") return out;
+    const raw = localStorage.getItem("friday_grade_reveal_v2");
+    const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+    if (Array.isArray(parsed?.["opened"])) {
+      for (const id of parsed["opened"] as unknown[]) {
+        if (typeof id === "number" && Number.isFinite(id)) out.add(id);
+      }
+      return out;
+    }
+    const legacyRaw = localStorage.getItem("friday_grade_reveal");
+    const legacy = legacyRaw
+      ? (JSON.parse(legacyRaw) as Record<string, unknown>)
+      : null;
+    if (Array.isArray(legacy?.["opened"])) {
+      for (const id of legacy["opened"] as unknown[]) {
+        if (typeof id === "number" && Number.isFinite(id)) out.add(id);
+      }
+    }
+  } catch {
+    /* corrupt state: fail closed (empty set) */
+  }
+  return out;
+}
+
+function filterGradeItems(
+  ctx: WebToolContext,
+  items: Record<string, unknown>[],
+): { kept: Record<string, unknown>[]; dropped: number } {
+  const opened = openedGradeIds(ctx);
+  const kept = items.filter((item) => {
+    const id = gradeIdOf(item);
+    return id != null && opened.has(id);
+  });
+  return { kept, dropped: items.length - kept.length };
+}
+
+async function fetchLatestGrades(
+  ctx: WebToolContext,
+  top: number,
+  skip: number,
+): Promise<Record<string, unknown>[]> {
+  const data = await get(
+    ctx.be,
+    ctx.tokens,
+    `personen/${ctx.personId}/cijfers/laatste?top=${top}&skip=${skip}`,
+  );
+  return itemsOf(data).map((item) => simplifyGradeItem(asRecord(item) ?? {}));
+}
+
+async function fetchGradesForSchoolyear(
+  ctx: WebToolContext,
+  schoolyearId: number,
+  peildatum: string,
+): Promise<Record<string, unknown>[]> {
+  const data = (await get(
+    ctx.be,
+    ctx.tokens,
+    `personen/${ctx.personId}/aanmeldingen/${schoolyearId}/cijfers/cijferoverzichtvooraanmelding?actievePerioden=false&alleenBerekendeKolommen=false&alleenPTAKolommen=false&peildatum=${peildatum}`,
+  )) as Record<string, unknown>;
+  const vakken =
+    data["CijferVakken"] ??
+    asRecord(data["CijferOverzicht"])?.["CijferVakken"] ??
+    [];
+  const out: Record<string, unknown>[] = [];
+  if (Array.isArray(vakken) && vakken.length > 0) {
+    for (const vakRaw of vakken) {
+      const vak = asRecord(vakRaw) ?? {};
+      const vv = asRecord(vak["Vak"]) ?? {};
+      const naam = asStr(vv["Omschrijving"]) ?? asStr(vv["Afkorting"]) ?? "";
+      const cijfers = Array.isArray(vak["Cijfers"]) ? vak["Cijfers"] : [];
+      for (const c of cijfers) {
+        out.push(simplifyGradeItem(asRecord(c) ?? {}, naam));
+      }
+    }
+  } else {
+    for (const item of itemsOf(data)) {
+      out.push(simplifyGradeItem(asRecord(item) ?? {}));
+    }
+  }
+  return out;
+}
+
+function simplifyAssignment(
+  item: Record<string, unknown>,
+): Record<string, unknown> {
+  const bijlagen = Array.isArray(item["Bijlagen"])
+    ? (item["Bijlagen"] as unknown[])
+        .map((a) => asStr(asRecord(a)?.["Naam"]))
+        .filter((n): n is string => !!n)
+    : [];
+  return {
+    id: item["Id"] ?? null,
+    titel: item["Titel"] ?? null,
+    vak: item["Vak"] ?? null,
+    inleveren_voor: item["InleverenVoor"] ?? null,
+    ingeleverd_op: item["IngeleverdOp"] ?? null,
+    afgesloten: item["Afgesloten"] ?? null,
+    omschrijving: item["Omschrijving"] ?? null,
+    type: item["Type"] ?? null,
+    bijlagen,
+  };
+}
+
+async function fetchAssignmentsRange(
+  ctx: WebToolContext,
+  start: string,
+  end: string,
+): Promise<Record<string, unknown>[]> {
+  const all: Record<string, unknown>[] = [];
+  const seen = new Set<number>();
+  for (let page = 0; page < 40; page++) {
+    const data = await get(
+      ctx.be,
+      ctx.tokens,
+      `personen/${ctx.personId}/opdrachten?startdatum=${datePrefix(start)}&einddatum=${datePrefix(end)}&top=50&skip=${page * 50}`,
+    );
+    const rawItems = itemsOf(data);
+    let added = 0;
+    for (const raw of rawItems) {
+      const r = asRecord(raw) ?? {};
+      const id = typeof r["Id"] === "number" ? (r["Id"] as number) : null;
+      if (id == null || !seen.has(id)) {
+        if (id != null) seen.add(id);
+        all.push(simplifyAssignment(r));
+        added += 1;
+      }
+    }
+    if (rawItems.length < 50 || added === 0) break;
+  }
+  return all;
+}
+
+async function fetchMessagesForSearch(
+  ctx: WebToolContext,
+  folderArg: string | undefined,
+  top: number,
+  trefwoorden: string | undefined,
+): Promise<{ items: Record<string, unknown>[]; folder: string }> {
+  const foldersData = await get(ctx.be, ctx.tokens, "berichten/mappen/alle");
+  const folders = itemsOf(foldersData).map((f) => asRecord(f) ?? {});
+  if (folders.length === 0) throw new Error("Geen mappen gevonden.");
+  const wanted = (folderArg ?? "").trim();
+  const folder =
+    (wanted
+      ? folders.find(
+          (f) =>
+            (asStr(f["Naam"]) ?? asStr(f["naam"]) ?? "").toLowerCase() ===
+            wanted.toLowerCase(),
+        )
+      : null) ?? folders[0];
+  const folderName = asStr(folder["Naam"]) ?? asStr(folder["naam"]) ?? "";
+  const links = Array.isArray(folder["Links"]) ? folder["Links"] : [];
+  const firstLink = asRecord(links[0]);
+  let link =
+    asStr(firstLink?.["Href"]) ??
+    asStr(firstLink?.["href"]) ??
+    asStr(asRecord(asRecord(folder["links"])?.["berichten"])?.["href"]) ??
+    asStr(asRecord(asRecord(folder["Links"])?.["berichten"])?.["href"]) ??
+    "";
+  if (!link) {
+    const fid = Number(folder["Id"] ?? folder["id"] ?? 0);
+    if (fid) link = `berichten/mappen/${fid}/berichten`;
+  }
+  if (!link) throw new Error("Geen berichtenlink gevonden.");
+  link = link.replace(/^\/api\//, "").replace(/^\//, "");
+  let path = `${link}/berichten?top=${top}&skip=0`;
+  if (trefwoorden && trefwoorden.trim()) {
+    path += `&trefwoorden=${encodeURIComponent(trefwoorden.trim())}`;
+  }
+  const msgs = await get(ctx.be, ctx.tokens, path);
+  const items = itemsOf(msgs).map((raw) => {
+    const r = asRecord(raw) ?? {};
+    const afz = asRecord(r["Afzender"] ?? r["afzender"]);
+    return {
+      id: r["Id"] ?? r["id"] ?? null,
+      onderwerp: r["Onderwerp"] ?? r["onderwerp"] ?? null,
+      afzender: afz?.["Naam"] ?? afz?.["naam"] ?? null,
+      datum:
+        r["DatumVerzonden"] ?? r["verzondenOp"] ?? r["VerzondenOp"] ?? null,
+      gelezen: r["IsGelezen"] ?? r["isGelezen"] ?? null,
+      prioriteit: r["Prioriteit"] ?? r["heeftPrioriteit"] ?? null,
+    };
+  });
+  return { items, folder: folderName };
+}
+
+function pushSearchHit(
+  hits: Array<Record<string, unknown>>,
+  kind: string,
+  id: unknown,
+  date: string,
+  title: string,
+  snippet: string,
+  score: number,
+): void {
+  hits.push({
+    kind,
+    id: id ?? null,
+    date: date || null,
+    title,
+    snippet,
+    score: Math.round(score * 1000) / 1000,
+  });
+}
+
+function paginateHits(
+  hits: Array<Record<string, unknown>>,
+  offset: number,
+  limit: number,
+): {
+  page: Array<Record<string, unknown>>;
+  total: number;
+  truncated: boolean;
+  nextOffset: number | null;
+} {
+  hits.sort((a, b) => {
+    const sa = Number(a["score"] ?? 0);
+    const sb = Number(b["score"] ?? 0);
+    if (sb !== sa) return sb - sa;
+    return String(b["date"] ?? "").localeCompare(String(a["date"] ?? ""));
+  });
+  const total = hits.length;
+  const lim = Math.max(1, Math.min(100, limit));
+  const page = hits.slice(offset, offset + lim);
+  const truncated = offset + page.length < total;
+  return {
+    page,
+    total,
+    truncated,
+    nextOffset: truncated ? offset + page.length : null,
+  };
+}
+
+function teacherAliasesFromLocalStorage(): Record<string, string> {
+  try {
+    if (typeof localStorage === "undefined") return {};
+    const raw = localStorage.getItem("user_settings");
+    const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+    const aliases = parsed?.["teacherAliases"];
+    if (!aliases || typeof aliases !== "object" || Array.isArray(aliases))
+      return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(aliases as Record<string, unknown>)) {
+      const key = teacherKey(k);
+      if (typeof v === "string" && v.trim() && key) out[key] = v.trim();
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function teacherKey(name: string): string {
+  return name
+    .replace(/\s*\([^)]*\)/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+async function fetchTeachersWeb(
+  ctx: WebToolContext,
+): Promise<Array<Record<string, unknown>>> {
+  const today = todayAmsterdam();
+  const win = getContextWindow(today);
+  const cal = await fetchCalendarChunks(ctx, win.start, win.end);
+  const aliases = teacherAliasesFromLocalStorage();
+  const seen = new Map<string, Record<string, unknown>>();
+  const add = (d: Record<string, unknown>) => {
+    const rawName = asStr(d["Naam"]) ?? "";
+    const redacted = redactDocent(d);
+    const code = asStr(redacted["code"]);
+    const alias = aliases[teacherKey(rawName)];
+    const naam = alias ?? asStr(redacted["naam"]) ?? "";
+    if (!naam) return;
+    const id = d["Id"] ?? null;
+    const key =
+      id != null ? `id:${String(id)}` : `naam:${foldSearchText(naam)}`;
+    if (!seen.has(key)) {
+      seen.set(key, { id, naam, code: code ?? null, editable: !!alias });
+    }
+  };
+  for (const ev of cal.items) {
+    if (Array.isArray(ev["Docenten"])) {
+      for (const d of ev["Docenten"] as unknown[]) {
+        const rec = asRecord(d);
+        if (rec) add(rec);
+      }
+    }
+  }
+  try {
+    const data = await get(
+      ctx.be,
+      ctx.tokens,
+      `personen/${ctx.personId}/opdrachten?startdatum=${win.start}&einddatum=${win.end}&top=50&skip=0`,
+    );
+    for (const item of itemsOf(data)) {
+      const r = asRecord(item) ?? {};
+      if (Array.isArray(r["Docenten"])) {
+        for (const d of r["Docenten"] as unknown[]) {
+          const rec = asRecord(d);
+          if (rec) add(rec);
+        }
+      }
+    }
+  } catch {
+    /* partial result is fine */
+  }
+  return Array.from(seen.values()).sort((a, b) =>
+    String(a["naam"] ?? "").localeCompare(String(b["naam"] ?? ""), "nl", {
+      sensitivity: "base",
+    }),
+  );
+}
+
+function notesSnapshotDate(snapshot: Record<string, unknown>): string {
+  return datePrefix(snapshot["updated_at"]);
+}
+
+function slotIso(s: Record<string, unknown>): Record<string, unknown> {
+  const start = asStr(s["start"]) ?? "";
+  const end = asStr(s["end"]) ?? "";
+  return {
+    start: start ? toAmsterdamIso(start) : null,
+    end: end ? toAmsterdamIso(end) : null,
+    minutes: s["minutes"] ?? null,
+    date: s["date"] ?? datePrefix(start),
+  };
+}
+
+async function daySlotsWeb(
+  ctx: WebToolContext,
+  date: string,
+  lessons: PlanLesson[],
+  checked: boolean,
+): Promise<Array<Record<string, unknown>>> {
+  try {
+    const result = await getFreeSlots(date, date, 0, lessons, checked);
+    return result.slots.map((s) =>
+      slotIso(s as unknown as Record<string, unknown>),
+    );
+  } catch {
+    return [];
+  }
+}
+
 /** Main dispatch — mirrors Rust `execute_tool` arm for arm. */
 export async function executeWebTool(
   ctx: WebToolContext,
@@ -886,25 +2256,62 @@ export async function executeWebTool(
         const endArg = strArg(args, "end").slice(0, 10);
         const offset = intArg(args, "offset", 0);
         const limit = intArg(args, "limit", CALENDAR_DEFAULT_LIMIT);
-        let range: CalendarRange;
+        const schoolyearId = intArg(args, "schoolyear_id", 0);
+        const today = todayAmsterdam();
+        const win = getContextWindow(today);
+        let fetchStart: string;
+        let fetchEnd: string;
+        let requested: Record<string, unknown>;
+        let clamped = false;
+        let schoolyearUsed: number | null = null;
+        if (schoolyearId) {
+          const resolved = await resolveSchoolyearRange(ctx, schoolyearId);
+          if (!resolved) {
+            return ok(toolName, {
+              items: [],
+              count: 0,
+              days: [],
+              meta: {
+                requested: null,
+                effective: null,
+                clamped: false,
+                returned: 0,
+                total: 0,
+                truncated: false,
+                next_offset: null,
+                window_default: win,
+                schoolyear_id: schoolyearId,
+              },
+              hint: `${schoolyearUnavailableHint()} Probeer een ander schooljaar.`,
+            });
+          }
+          fetchStart = resolved.start;
+          fetchEnd = resolved.end;
+          requested = { start: resolved.start, end: resolved.end };
+          schoolyearUsed = schoolyearId;
+        } else {
+          let range: CalendarRange;
+          try {
+            range = resolveCalendarRange(startArg, endArg, today);
+          } catch (e) {
+            return fail(toolName, e);
+          }
+          fetchStart = range.start;
+          fetchEnd = range.effectiveEnd;
+          requested = { start: range.start, end: range.end };
+          clamped = range.clamped;
+        }
+        let fetch: CalendarFetchResult;
         try {
-          range = resolveCalendarRange(startArg, endArg, todayAmsterdam());
+          fetch = await fetchCalendarChunks(ctx, fetchStart, fetchEnd);
         } catch (e) {
           return fail(toolName, e);
         }
-        const data = await get(
-          ctx.be,
-          ctx.tokens,
-          `personen/${pid}/afspraken?tot=${range.effectiveEnd}&van=${range.start}`,
-        );
-        const sorted = itemsOf(data)
-          .filter((item) => !isHiddenSync(item))
-          .map(slimCalendarEvent)
-          .sort((a, b) => {
-            const sa = `${a["start"] ?? ""}`;
-            const sb = `${b["start"] ?? ""}`;
-            return sa < sb ? -1 : sa > sb ? 1 : 0;
-          });
+        const sorted = fetch.items.map(slimCalendarEvent).sort((a, b) => {
+          const sa = String(a["start"] ?? "");
+          const sb = String(b["start"] ?? "");
+          return sa < sb ? -1 : sa > sb ? 1 : 0;
+        });
         const { page, truncated, nextOffset } = paginateItems(
           sorted,
           offset,
@@ -918,21 +2325,32 @@ export async function executeWebTool(
           if (last && last.date === d) last.count += 1;
           else days.push({ date: d, count: 1 });
         }
-        return ok(toolName, {
+        const meta: Record<string, unknown> = {
+          requested,
+          effective: { start: fetchStart, end: fetchEnd },
+          clamped,
+          returned: page.length,
+          total: sorted.length,
+          truncated,
+          next_offset: nextOffset,
+          window_default: win,
+          chunks: fetch.chunks,
+        };
+        if (schoolyearUsed != null) meta["schoolyear_id"] = schoolyearUsed;
+        if (fetch.errors.length > 0) meta["chunk_errors"] = fetch.errors;
+        const out: Record<string, unknown> = {
           items: page,
           count: page.length,
           days,
-          meta: {
-            requested: { start: range.start, end: range.end },
-            effective: { start: range.start, end: range.effectiveEnd },
-            clamped: range.clamped,
-            returned: page.length,
-            total: sorted.length,
-            truncated,
-            next_offset: nextOffset,
-            window_default: range.windowDefault,
-          },
-        });
+          meta,
+        };
+        if (page.length === 0) {
+          out["hint"] =
+            schoolyearUsed != null
+              ? "Geen agenda-items in dit schooljaar. Dit schooljaar is mogelijk niet beschikbaar bij jouw school; probeer een ruimer datumbereik / ander schooljaar."
+              : "Geen agenda-items gevonden; probeer een ruimer datumbereik / ander schooljaar.";
+        }
+        return ok(toolName, out);
       }
 
       case "get_calendar_event_detail": {
@@ -963,11 +2381,14 @@ export async function executeWebTool(
         const docenten = r["Docenten"];
         const inhoud =
           typeof r["Inhoud"] === "string" ? (r["Inhoud"] as string) : "";
+        const startNorm = normalizeMagisterEventTime(r["Start"]) || null;
+        const endNorm = normalizeMagisterEventTime(r["Einde"]) || null;
+        const startDate = startNorm?.slice(0, 10);
         return ok(toolName, {
           id: r["Id"] ?? null,
-          date: dateArg,
-          start: r["Start"] ?? null,
-          end: r["Einde"] ?? null,
+          date: startDate && isValidDateStr(startDate) ? startDate : dateArg,
+          start: startNorm,
+          end: endNorm,
           vak: Array.isArray(r["Vakken"])
             ? (asRecord(r["Vakken"][0])?.["Naam"] ?? null)
             : null,
@@ -988,37 +2409,97 @@ export async function executeWebTool(
       }
 
       case "get_grades": {
-        const top = Math.min(intArg(args, "top", 10), 20);
-        const data = await get(
-          ctx.be,
-          ctx.tokens,
-          `personen/${pid}/cijfers/laatste?top=${top}&skip=0`,
-        );
-        const simplified = itemsOf(data).map((item) => {
-          const r = asRecord(item) ?? {};
-          const dv = r["Docent"];
-          let docent: unknown = null;
-          if (typeof dv === "string") docent = redactTeacherNameStr(dv);
-          else if (asRecord(dv))
-            docent = (redactDocent(dv)["naam"] ?? null) as unknown;
-          const kolom = asRecord(r["CijferKolom"]) ?? {};
-          const vak = asRecord(r["Vak"]) ?? {};
-          return {
-            id: r["Id"] ?? null,
-            vak: vak["Omschrijving"] ?? null,
-            cijfer: r["CijferStr"] ?? null,
-            datum: r["DatumIngevoerd"] ?? null,
-            weging: kolom["Weging"] ?? null,
-            docent,
-            titel: kolom["Titel"] ?? null,
-          };
+        const top = Math.max(1, Math.min(100, intArg(args, "top", 10)));
+        const skip = Math.max(0, intArg(args, "skip", 0));
+        const schoolyearId = intArg(args, "schoolyear_id", 0);
+        const vakFilter = strArg(args, "vak").trim();
+        const sinceRaw = strArg(args, "since").trim();
+        const since = sinceRaw ? datePrefix(sinceRaw) : "";
+        if (sinceRaw && !since) {
+          return fail(
+            toolName,
+            `Ongeldige datum '${sinceRaw}' (verwacht yyyy-MM-dd).`,
+          );
+        }
+        const today = todayAmsterdam();
+        let source = "recent";
+        let peildatum: string | null = null;
+        let raw: Record<string, unknown>[] = [];
+        if (schoolyearId) {
+          const resolved = await resolveSchoolyearRange(ctx, schoolyearId);
+          if (!resolved) {
+            return ok(toolName, {
+              items: [],
+              count: 0,
+              total: 0,
+              truncated: false,
+              next_offset: null,
+              meta: {
+                source: "schoolyear",
+                schoolyear_id: schoolyearId,
+                returned: 0,
+                total: 0,
+                truncated: false,
+                next_offset: null,
+              },
+              hint: `${schoolyearUnavailableHint()} Probeer een ander schooljaar.`,
+            });
+          }
+          source = "schoolyear";
+          peildatum = today <= resolved.end ? today : resolved.end;
+          raw = await fetchGradesForSchoolyear(ctx, schoolyearId, peildatum);
+        } else {
+          raw = await fetchLatestGrades(ctx, 100, 0);
+        }
+        const { kept, dropped } = filterGradeItems(ctx, raw);
+        const filtered = kept.filter((g) => {
+          if (vakFilter) {
+            const vak = String(g["vak"] ?? "");
+            if (!foldSearchText(vak).includes(foldSearchText(vakFilter)))
+              return false;
+          }
+          if (since) {
+            const d = datePrefix(g["datum"]);
+            if (!d || d < since) return false;
+          }
+          return true;
         });
-        // Magister exposes no list total here; total == returned (bound by top).
-        return ok(toolName, {
-          items: simplified,
-          count: simplified.length,
-          total: simplified.length,
-        });
+        if (source === "schoolyear") {
+          filtered.sort((a, b) =>
+            String(b["datum"] ?? "").localeCompare(String(a["datum"] ?? "")),
+          );
+        }
+        const total = filtered.length;
+        const page = filtered.slice(skip, skip + top);
+        const truncated = skip + page.length < total;
+        const nextOffset = truncated ? skip + page.length : null;
+        const meta: Record<string, unknown> = {
+          source,
+          returned: page.length,
+          total,
+          truncated,
+          next_offset: nextOffset,
+          hidden_filtered: dropped,
+        };
+        if (schoolyearId) meta["schoolyear_id"] = schoolyearId;
+        if (peildatum) meta["peildatum"] = peildatum;
+        const out: Record<string, unknown> = {
+          items: page,
+          count: page.length,
+          total,
+          truncated,
+          next_offset: nextOffset,
+          meta,
+        };
+        if (page.length === 0) {
+          out["hint"] =
+            dropped > 0
+              ? "Geen zichtbare cijfers: verborgen cijfers worden niet getoond."
+              : schoolyearId
+                ? "Geen cijfers in dit schooljaar. Dit schooljaar is mogelijk niet beschikbaar bij jouw school; probeer een ruimer datumbereik / ander schooljaar."
+                : "Geen cijfers gevonden; probeer een ruimer datumbereik / ander schooljaar.";
+        }
+        return ok(toolName, out);
       }
 
       case "get_full_grade_overview": {
@@ -1034,25 +2515,33 @@ export async function executeWebTool(
           data["CijferVakken"] ??
           asRecord(data["CijferOverzicht"])?.["CijferVakken"] ??
           [];
+        const opened = openedGradeIds(ctx);
         const simplified = (Array.isArray(rawVakken) ? rawVakken : []).map(
           (vak) => {
             const v = asRecord(vak) ?? {};
             const vv = asRecord(v["Vak"]) ?? {};
             const cijfers = (
               Array.isArray(v["Cijfers"]) ? (v["Cijfers"] as unknown[]) : []
-            ).map((c) => {
-              const cc = asRecord(c) ?? {};
-              const ck = asRecord(cc["CijferKolom"]) ?? {};
-              return {
-                cijfer: cc["CijferStr"] ?? null,
-                datum: cc["DatumIngevoerd"] ?? null,
-                weging: cc["Weging"] ?? null,
-                titel: ck["Titel"] ?? null,
-              };
-            });
+            )
+              .filter((c) => {
+                const id = gradeIdOf(asRecord(c) ?? {});
+                return id != null && opened.has(id);
+              })
+              .map((c) => {
+                const cc = asRecord(c) ?? {};
+                const ck = asRecord(cc["CijferKolom"]) ?? {};
+                return {
+                  id: gradeIdOf(cc),
+                  cijfer: cc["CijferStr"] ?? null,
+                  datum: cc["DatumIngevoerd"] ?? null,
+                  weging: cc["Weging"] ?? null,
+                  titel: ck["Titel"] ?? null,
+                };
+              });
             return {
               vak: vv["Omschrijving"] ?? vv["Afkorting"] ?? null,
-              gemiddelde: v["Gemiddelde"] ?? null,
+              // Average is derived from possibly hidden grades: fail-closed.
+              gemiddelde: null,
               cijfers,
             };
           },
@@ -1065,54 +2554,78 @@ export async function executeWebTool(
       }
 
       case "get_schoolyears": {
-        const today = todayAmsterdam();
-        const data = await get(
-          ctx.be,
-          ctx.tokens,
-          `leerlingen/${pid}/aanmeldingen?begin=2013-01-01&einde=${today}`,
+        const items = await fetchSchoolyearsNormalized(
+          ctx,
+          strArg(args, "start"),
+          strArg(args, "end"),
         );
-        const simplified = itemsOf(data).map((item) => {
-          const r = asRecord(item) ?? {};
-          return {
-            id: r["Id"] ?? null,
-            naam: r["Naam"] ?? null,
-            van: r["Van"] ?? null,
-            tot: r["Tot"] ?? null,
-            is_actief: r["IsActief"] ?? null,
-          };
-        });
-        return ok(toolName, { items: simplified, count: simplified.length });
+        const out: Record<string, unknown> = {
+          items,
+          count: items.length,
+          meta: { count: items.length },
+        };
+        if (items.length === 0) {
+          out["hint"] =
+            "Geen schooljaren gevonden; probeer een ruimer datumbereik / ander schooljaar.";
+        }
+        return ok(toolName, out);
       }
 
       case "get_assignments": {
-        const start = strArg(args, "start");
-        const end = strArg(args, "end");
-        const data = await get(
-          ctx.be,
-          ctx.tokens,
-          `personen/${pid}/opdrachten?van=${start}&tot=${end}`,
-        );
-        const simplified = itemsOf(data).map((item) => {
-          const r = asRecord(item) ?? {};
-          // Attachment names only (no contents): awareness without cost.
-          const bijlagen = Array.isArray(r["Bijlagen"])
-            ? (r["Bijlagen"] as unknown[])
-                .map((a) => (asRecord(a) ?? {})["Naam"])
-                .filter((n): n is string => typeof n === "string" && !!n)
-            : [];
-          return {
-            id: r["Id"] ?? null,
-            titel: r["Titel"] ?? null,
-            vak: r["Vak"] ?? null,
-            inleveren_voor: r["InleverenVoor"] ?? null,
-            ingeleverd_op: r["IngeleverdOp"] ?? null,
-            afgesloten: r["Afgesloten"] ?? null,
-            omschrijving: r["Omschrijving"] ?? null,
-            type: r["Type"] ?? null,
-            bijlagen,
-          };
-        });
-        return ok(toolName, { items: simplified, count: simplified.length });
+        const today = todayAmsterdam();
+        const win = getContextWindow(today);
+        const schoolyearId = intArg(args, "schoolyear_id", 0);
+        let start: string;
+        let end: string;
+        let source = "range";
+        if (schoolyearId) {
+          const resolved = await resolveSchoolyearRange(ctx, schoolyearId);
+          if (!resolved) {
+            return ok(toolName, {
+              items: [],
+              count: 0,
+              meta: { source: "schoolyear", schoolyear_id: schoolyearId },
+              hint: `${schoolyearUnavailableHint()} Probeer een ander schooljaar.`,
+            });
+          }
+          start = resolved.start;
+          end = resolved.end;
+          source = "schoolyear";
+        } else {
+          const s = strArg(args, "start").trim();
+          const e = strArg(args, "end").trim();
+          start = s ? datePrefix(s) : win.start;
+          end = e ? datePrefix(e) : win.end;
+          if (!isValidDateStr(start) || !isValidDateStr(end)) {
+            return fail(
+              toolName,
+              `Ongeldige datum (verwacht yyyy-MM-dd): '${s}' t/m '${e}'.`,
+            );
+          }
+          if (end < start) {
+            return fail(
+              toolName,
+              `Einddatum ${end} ligt voor startdatum ${start}. Wissel ze om.`,
+            );
+          }
+        }
+        const items = await fetchAssignmentsRange(ctx, start, end);
+        const meta: Record<string, unknown> = {
+          source,
+          range: { start, end },
+        };
+        if (schoolyearId) meta["schoolyear_id"] = schoolyearId;
+        const out: Record<string, unknown> = {
+          items,
+          count: items.length,
+          meta,
+        };
+        if (items.length === 0) {
+          out["hint"] = schoolyearId
+            ? "Geen opdrachten in dit schooljaar. Dit schooljaar is mogelijk niet beschikbaar bij jouw school; probeer een ruimer datumbereik / ander schooljaar."
+            : "Geen opdrachten gevonden; probeer een ruimer datumbereik / ander schooljaar.";
+        }
+        return ok(toolName, out);
       }
 
       case "get_assignment_detail": {
@@ -1300,15 +2813,60 @@ export async function executeWebTool(
       }
 
       case "get_absences": {
-        const start = strArg(args, "start");
-        const end = strArg(args, "end");
+        const today = todayAmsterdam();
+        const win = getContextWindow(today);
+        const schoolyearId = intArg(args, "schoolyear_id", 0);
+        let start: string;
+        let end: string;
+        if (schoolyearId) {
+          const resolved = await resolveSchoolyearRange(ctx, schoolyearId);
+          if (!resolved) {
+            return ok(toolName, {
+              items: [],
+              count: 0,
+              meta: { source: "schoolyear", schoolyear_id: schoolyearId },
+              hint: `${schoolyearUnavailableHint()} Probeer een ander schooljaar.`,
+            });
+          }
+          start = resolved.start;
+          end = resolved.end;
+        } else {
+          const s = strArg(args, "start").trim();
+          const e = strArg(args, "end").trim();
+          start = s ? datePrefix(s) : win.start;
+          end = e ? datePrefix(e) : win.end;
+          if (!isValidDateStr(start) || !isValidDateStr(end)) {
+            return fail(
+              toolName,
+              `Ongeldige datum (verwacht yyyy-MM-dd): '${s}' t/m '${e}'.`,
+            );
+          }
+          if (end < start) {
+            return fail(
+              toolName,
+              `Einddatum ${end} ligt voor startdatum ${start}. Wissel ze om.`,
+            );
+          }
+        }
         const data = await get(
           ctx.be,
           ctx.tokens,
           `personen/${pid}/absenties?tot=${end}&van=${start}`,
         );
-        const arr = itemsOf(data);
-        return ok(toolName, { items: arr, count: arr.length });
+        const items = itemsOf(data);
+        const meta: Record<string, unknown> = { range: { start, end } };
+        if (schoolyearId) meta["schoolyear_id"] = schoolyearId;
+        const out: Record<string, unknown> = {
+          items,
+          count: items.length,
+          meta,
+        };
+        if (items.length === 0) {
+          out["hint"] = schoolyearId
+            ? "Geen absenties in dit schooljaar. Dit schooljaar is mogelijk niet beschikbaar bij jouw school; probeer een ruimer datumbereik / ander schooljaar."
+            : "Geen absenties gevonden; probeer een ruimer datumbereik / ander schooljaar.";
+        }
+        return ok(toolName, out);
       }
 
       case "get_studiewijzers": {
@@ -1430,8 +2988,1223 @@ export async function executeWebTool(
         return ok(toolName, out);
       }
 
+      case "search_calendar": {
+        const query = strArg(args, "query").trim();
+        const vakF = strArg(args, "vak").trim();
+        const docentF = strArg(args, "docent").trim();
+        const lokaalF = strArg(args, "lokaal").trim();
+        const onlyTests = args["only_tests"] === true;
+        const onlyHomework = args["only_homework"] === true;
+        const limit = Math.max(1, Math.min(100, intArg(args, "limit", 20)));
+        const offset = Math.max(0, intArg(args, "offset", 0));
+        const today = todayAmsterdam();
+        const win = getContextWindow(today);
+        const schoolyearId = intArg(args, "schoolyear_id", 0);
+        let start = win.start;
+        let end = win.end;
+        if (schoolyearId) {
+          const resolved = await resolveSchoolyearRange(ctx, schoolyearId);
+          if (!resolved) {
+            return ok(toolName, {
+              hits: [],
+              count: 0,
+              total: 0,
+              truncated: false,
+              next_offset: null,
+              searched: {
+                query,
+                range: { start: null, end: null, schoolyear_id: schoolyearId },
+                sources: [
+                  {
+                    name: "calendar",
+                    status: "skipped",
+                    covered: false,
+                    items: 0,
+                    matched: 0,
+                    reason: schoolyearUnavailableHint(),
+                  },
+                ],
+                skipped: [
+                  { source: "calendar", reason: schoolyearUnavailableHint() },
+                ],
+              },
+              hint: `${schoolyearUnavailableHint()} Probeer een ander schooljaar.`,
+              meta: { range: { start: null, end: null } },
+            });
+          }
+          start = resolved.start;
+          end = resolved.end;
+        } else {
+          const s = strArg(args, "start").trim();
+          const e = strArg(args, "end").trim();
+          start = s ? datePrefix(s) : win.start;
+          end = e ? datePrefix(e) : win.end;
+          if (!isValidDateStr(start) || !isValidDateStr(end))
+            return fail(toolName, "Ongeldige datum (verwacht yyyy-MM-dd).");
+          if (end < start)
+            return fail(
+              toolName,
+              "Einddatum ligt voor startdatum. Wissel ze om.",
+            );
+        }
+        const fetch = await fetchCalendarChunks(ctx, start, end);
+        const hits: Array<Record<string, unknown>> = [];
+        for (const raw of fetch.items) {
+          const f = rawCalendarFields(raw);
+          if (vakF && !foldSearchText(f.vak).includes(foldSearchText(vakF)))
+            continue;
+          if (
+            lokaalF &&
+            !foldSearchText(f.lokaal).includes(foldSearchText(lokaalF))
+          )
+            continue;
+          if (docentF) {
+            const q = foldSearchText(docentF);
+            if (
+              !foldSearchText(f.docentRaw).includes(q) &&
+              !foldSearchText(f.docentRedacted).includes(q)
+            )
+              continue;
+          }
+          const detection = detectTest({
+            Type: typeof raw["Type"] === "number" ? (raw["Type"] as number) : 0,
+            InfoType:
+              typeof raw["InfoType"] === "number"
+                ? (raw["InfoType"] as number)
+                : 0,
+            Opmerking: asStr(raw["Opmerking"]),
+            Aantekening: asStr(raw["Aantekening"]),
+            Inhoud: asStr(raw["Inhoud"]),
+            Omschrijving: asStr(raw["Omschrijving"]),
+          });
+          const infoType =
+            typeof raw["InfoType"] === "number"
+              ? (raw["InfoType"] as number)
+              : 0;
+          const inhoud = asStr(raw["Inhoud"]) ?? "";
+          const isHw =
+            infoType === 1 || (inhoud.trim().length > 0 && !detection.isTest);
+          if (onlyTests && !detection.isTest) continue;
+          if (onlyHomework && !isHw) continue;
+          const score = scoreSearchDocument(query, rawCalendarDoc(raw));
+          if (score == null) continue;
+          const oms = asStr(raw["Omschrijving"]) ?? "";
+          const title = oms.trim() || f.vak || "Agenda";
+          const snippetSrc =
+            inhoud.trim() ||
+            asStr(raw["Opmerking"]) ||
+            asStr(raw["Aantekening"]) ||
+            oms;
+          pushSearchHit(
+            hits,
+            "calendar",
+            raw["Id"],
+            rawCalendarDate(raw),
+            title,
+            makeSearchSnippet(snippetSrc, query),
+            score,
+          );
+        }
+        const { page, total, truncated, nextOffset } = paginateHits(
+          hits,
+          offset,
+          limit,
+        );
+        const out: Record<string, unknown> = {
+          hits: page,
+          count: page.length,
+          total,
+          truncated,
+          next_offset: nextOffset,
+          searched: {
+            query,
+            range: { start, end, schoolyear_id: schoolyearId || null },
+            sources: [
+              {
+                name: "calendar",
+                status: total === 0 ? "empty" : "ok",
+                covered: true,
+                items: fetch.items.length,
+                matched: total,
+                chunks: fetch.chunks,
+              },
+            ],
+            skipped: [],
+          },
+          meta: { range: { start, end }, chunks: fetch.chunks },
+        };
+        if (page.length === 0) {
+          out["hint"] = schoolyearId
+            ? "Geen agenda-items gevonden in dit schooljaar. Dit schooljaar is mogelijk niet beschikbaar bij jouw school; probeer een ruimer datumbereik / ander schooljaar."
+            : "Geen agenda-items gevonden; probeer een ruimer datumbereik / ander schooljaar.";
+        }
+        return ok(toolName, out);
+      }
+
+      case "search_grades": {
+        const vakF = strArg(args, "vak").trim();
+        const query = strArg(args, "query").trim();
+        const allYears = args["all_years"] === true;
+        const schoolyearId = intArg(args, "schoolyear_id", 0);
+        const minG =
+          typeof args["min"] === "number" ? (args["min"] as number) : null;
+        const maxG =
+          typeof args["max"] === "number" ? (args["max"] as number) : null;
+        const sinceRaw = strArg(args, "since").trim();
+        const since = sinceRaw ? datePrefix(sinceRaw) : "";
+        if (sinceRaw && !since)
+          return fail(
+            toolName,
+            `Ongeldige datum '${sinceRaw}' (verwacht yyyy-MM-dd).`,
+          );
+        const limit = Math.max(1, Math.min(100, intArg(args, "limit", 20)));
+        const offset = Math.max(0, intArg(args, "offset", 0));
+        const today = todayAmsterdam();
+        const years: Array<{ id: number; start: string; end: string }> = [];
+        if (schoolyearId) {
+          const resolved = await resolveSchoolyearRange(ctx, schoolyearId);
+          if (!resolved) {
+            return ok(toolName, {
+              hits: [],
+              count: 0,
+              total: 0,
+              truncated: false,
+              next_offset: null,
+              searched: {
+                query,
+                range: {
+                  schoolyear_id: schoolyearId,
+                  all_years: allYears,
+                  years: [],
+                },
+                sources: [
+                  {
+                    name: "grades",
+                    status: "skipped",
+                    covered: false,
+                    items: 0,
+                    matched: 0,
+                    reason: schoolyearUnavailableHint(),
+                  },
+                ],
+                skipped: [
+                  { source: "grades", reason: schoolyearUnavailableHint() },
+                ],
+              },
+              hint: `${schoolyearUnavailableHint()} Probeer een ander schooljaar.`,
+              meta: { hidden_filtered: 0 },
+            });
+          }
+          years.push({
+            id: schoolyearId,
+            start: resolved.start,
+            end: resolved.end,
+          });
+        } else if (allYears) {
+          const list = await fetchSchoolyearsNormalized(ctx);
+          for (const y of list) {
+            const id = Number(y["id"] ?? 0);
+            const s = String(y["start"] ?? "");
+            const e = String(y["einde"] ?? "");
+            if (id && s && e) years.push({ id, start: s, end: e });
+          }
+        } else {
+          const list = await fetchSchoolyearsNormalized(ctx).catch(() => []);
+          const cur =
+            list.find((y) => y["is_current"] === true) ?? list[0] ?? null;
+          if (cur) {
+            const id = Number(cur["id"] ?? 0);
+            const s = String(cur["start"] ?? "");
+            const e = String(cur["einde"] ?? "");
+            if (id && s && e) years.push({ id, start: s, end: e });
+          }
+        }
+        let source = allYears ? "all_years" : "schoolyear";
+        let raw: Record<string, unknown>[] = [];
+        if (years.length === 0) {
+          source = "recent";
+          raw = await fetchLatestGrades(ctx, 100, 0);
+        } else {
+          for (const y of years) {
+            const peildatum = today <= y.end ? today : y.end;
+            raw.push(...(await fetchGradesForSchoolyear(ctx, y.id, peildatum)));
+          }
+        }
+        const { kept, dropped } = filterGradeItems(ctx, raw);
+        const hits: Array<Record<string, unknown>> = [];
+        for (const g of kept) {
+          const vak = String(g["vak"] ?? "");
+          const titel = String(g["titel"] ?? "");
+          const cijferStr = String(g["cijfer"] ?? "");
+          const datum = datePrefix(g["datum"]);
+          if (vakF && !foldSearchText(vak).includes(foldSearchText(vakF)))
+            continue;
+          if (since && (!datum || datum < since)) continue;
+          if (minG != null || maxG != null) {
+            const val = parseDutchGrade(cijferStr);
+            if (val == null) continue;
+            if (minG != null && val < minG) continue;
+            if (maxG != null && val > maxG) continue;
+          }
+          const doc = `${vak} ${titel} ${String(g["docent"] ?? "")}`;
+          const score = scoreSearchDocument(query, doc);
+          if (score == null) continue;
+          const title = vak ? `${vak}: ${cijferStr}` : `Cijfer ${cijferStr}`;
+          const snippet = makeSearchSnippet(
+            [vak, titel].filter(Boolean).join(" · "),
+            query,
+          );
+          pushSearchHit(hits, "grade", g["id"], datum, title, snippet, score);
+        }
+        const { page, total, truncated, nextOffset } = paginateHits(
+          hits,
+          offset,
+          limit,
+        );
+        const out: Record<string, unknown> = {
+          hits: page,
+          count: page.length,
+          total,
+          truncated,
+          next_offset: nextOffset,
+          searched: {
+            query,
+            range: {
+              schoolyear_id: schoolyearId || null,
+              all_years: allYears,
+              years,
+            },
+            sources: [
+              {
+                name: "grades",
+                status: total === 0 ? "empty" : "ok",
+                covered: true,
+                items: total + dropped,
+                matched: total,
+                hidden_filtered: dropped,
+                source,
+              },
+            ],
+            skipped: [],
+          },
+          meta: { hidden_filtered: dropped, source },
+        };
+        if (page.length === 0) {
+          out["hint"] =
+            dropped > 0
+              ? "Geen zichtbare cijfers: verborgen cijfers worden niet getoond."
+              : schoolyearId || allYears || years.length > 0
+                ? "Geen cijfers gevonden in dit schooljaar. Dit schooljaar is mogelijk niet beschikbaar bij jouw school; probeer een ruimer datumbereik / ander schooljaar."
+                : "Geen cijfers gevonden; probeer een ruimer datumbereik / ander schooljaar.";
+        }
+        return ok(toolName, out);
+      }
+
+      case "search_messages": {
+        const query = strArg(args, "query").trim();
+        if (!query) return fail(toolName, "query is verplicht.");
+        const folder = strArg(args, "folder").trim() || undefined;
+        const from = datePrefix(strArg(args, "from"));
+        const to = datePrefix(strArg(args, "to"));
+        const limit = Math.max(1, Math.min(100, intArg(args, "limit", 20)));
+        const offset = Math.max(0, intArg(args, "offset", 0));
+        const { items, folder: folderName } = await fetchMessagesForSearch(
+          ctx,
+          folder,
+          100,
+          query,
+        );
+        const hits: Array<Record<string, unknown>> = [];
+        for (const m of items) {
+          const d = datePrefix(m["datum"]);
+          if (from && (!d || d < from)) continue;
+          if (to && (!d || d > to)) continue;
+          const onderwerp = String(m["onderwerp"] ?? "");
+          const afzender = String(m["afzender"] ?? "");
+          const score =
+            scoreSearchDocument(query, `${onderwerp} ${afzender}`) ?? 0.5;
+          pushSearchHit(
+            hits,
+            "message",
+            m["id"],
+            d,
+            onderwerp.trim() || "(geen onderwerp)",
+            makeSearchSnippet(`Van: ${afzender}`, query),
+            score,
+          );
+        }
+        const { page, total, truncated, nextOffset } = paginateHits(
+          hits,
+          offset,
+          limit,
+        );
+        const out: Record<string, unknown> = {
+          hits: page,
+          count: page.length,
+          total,
+          truncated,
+          next_offset: nextOffset,
+          searched: {
+            query,
+            folder: folderName,
+            from: from || null,
+            to: to || null,
+            sources: [
+              {
+                name: "messages",
+                status: total === 0 ? "empty" : "ok",
+                covered: true,
+                server_side_search: true,
+                param: "trefwoorden",
+                top: 100,
+                items: items.length,
+                matched: total,
+                note: "Magister zoekt server-side via trefwoorden; resultaten zijn de 100 meest recente treffers in deze map.",
+              },
+            ],
+            skipped: [],
+          },
+          meta: { folder: folderName },
+        };
+        if (page.length === 0) {
+          out["hint"] =
+            "Geen berichten gevonden; probeer een ruimer datumbereik / ander schooljaar of een andere map.";
+        }
+        return ok(toolName, out);
+      }
+
+      case "search_everything": {
+        const query = strArg(args, "query").trim();
+        if (!query) return fail(toolName, "query is verplicht.");
+        const allSources = [
+          "calendar",
+          "assignments",
+          "grades",
+          "messages",
+          "notes",
+          "studiewijzers",
+          "bronnen",
+          "leermiddelen",
+        ];
+        const requested = Array.isArray(args["scopes"])
+          ? (args["scopes"] as unknown[])
+              .filter((s): s is string => typeof s === "string")
+              .filter((s) => allSources.includes(s))
+          : allSources;
+        const limit = Math.max(1, Math.min(100, intArg(args, "limit", 20)));
+        const offset = Math.max(0, intArg(args, "offset", 0));
+        const today = todayAmsterdam();
+        const win = getContextWindow(today);
+        const schoolyearId = intArg(args, "schoolyear_id", 0);
+        const startArg = strArg(args, "start").trim();
+        const endArg = strArg(args, "end").trim();
+        let rangeStart = win.start;
+        let rangeEnd = win.end;
+        let rangeLabel = "3-weken-venster";
+        let rangeSid: number | null = null;
+        let schoolyearUnavailable = false;
+        if (schoolyearId) {
+          const resolved = await resolveSchoolyearRange(ctx, schoolyearId);
+          if (!resolved) {
+            schoolyearUnavailable = true;
+            rangeLabel = "schoolyear_unavailable";
+          } else {
+            rangeStart = resolved.start;
+            rangeEnd = resolved.end;
+            rangeSid = schoolyearId;
+            rangeLabel = "schoolyear";
+          }
+        } else if (startArg || endArg) {
+          const s = startArg ? datePrefix(startArg) : win.start;
+          const e = endArg ? datePrefix(endArg) : win.end;
+          if (!isValidDateStr(s) || !isValidDateStr(e) || e < s)
+            return fail(
+              toolName,
+              "Ongeldig datumbereik (verwacht yyyy-MM-dd, eind >= start).",
+            );
+          rangeStart = s;
+          rangeEnd = e;
+          rangeLabel = "explicit";
+        } else {
+          const list = await fetchSchoolyearsNormalized(ctx).catch(() => []);
+          const cur = list.find((y) => y["is_current"] === true);
+          if (cur) {
+            const s = String(cur["start"] ?? "");
+            const e = String(cur["einde"] ?? "");
+            if (s && e) {
+              rangeStart = s;
+              rangeEnd = e;
+              rangeSid = Number(cur["id"] ?? 0) || null;
+              rangeLabel = "current_schoolyear";
+            }
+          }
+        }
+        const hits: Array<Record<string, unknown>> = [];
+        const sources: Array<Record<string, unknown>> = [];
+        const skipped: Array<Record<string, unknown>> = [];
+        const addSource = (
+          name: string,
+          status: string,
+          items: number,
+          matched: number,
+          extra: Record<string, unknown> = {},
+        ) => {
+          sources.push({
+            name,
+            status,
+            covered: status !== "skipped" && status !== "error",
+            items,
+            matched,
+            ...extra,
+          });
+        };
+        for (const src of requested) {
+          if (
+            schoolyearUnavailable &&
+            ["calendar", "assignments", "grades"].includes(src)
+          ) {
+            const reason = schoolyearUnavailableHint();
+            skipped.push({ source: src, reason });
+            addSource(src, "skipped", 0, 0, { reason });
+            continue;
+          }
+          try {
+            if (src === "calendar") {
+              const fetch = await fetchCalendarChunks(
+                ctx,
+                rangeStart,
+                rangeEnd,
+              );
+              const before = hits.length;
+              for (const raw of fetch.items) {
+                const score = scoreSearchDocument(query, rawCalendarDoc(raw));
+                if (score == null) continue;
+                const f = rawCalendarFields(raw);
+                const oms = asStr(raw["Omschrijving"]) ?? "";
+                const title = oms.trim() || f.vak || "Agenda";
+                const inhoud = asStr(raw["Inhoud"]) ?? "";
+                pushSearchHit(
+                  hits,
+                  "calendar",
+                  raw["Id"],
+                  rawCalendarDate(raw),
+                  title,
+                  makeSearchSnippet(inhoud.trim() ? inhoud : oms, query),
+                  score,
+                );
+              }
+              const matched = hits.length - before;
+              addSource(
+                "calendar",
+                matched === 0 ? "empty" : "ok",
+                fetch.items.length,
+                matched,
+                { chunks: fetch.chunks },
+              );
+            } else if (src === "assignments") {
+              const items = await fetchAssignmentsRange(
+                ctx,
+                rangeStart,
+                rangeEnd,
+              );
+              const before = hits.length;
+              for (const a of items) {
+                const doc = `${String(a["titel"] ?? "")} ${String(a["vak"] ?? "")} ${String(a["omschrijving"] ?? "")}`;
+                const score = scoreSearchDocument(query, doc);
+                if (score == null) continue;
+                const title = String(a["titel"] ?? "Opdracht");
+                pushSearchHit(
+                  hits,
+                  "assignment",
+                  a["id"],
+                  datePrefix(a["inleveren_voor"]),
+                  title,
+                  makeSearchSnippet(String(a["omschrijving"] ?? title), query),
+                  score,
+                );
+              }
+              const matched = hits.length - before;
+              addSource(
+                "assignments",
+                matched === 0 ? "empty" : "ok",
+                items.length,
+                matched,
+              );
+            } else if (src === "grades") {
+              let raw: Record<string, unknown>[] = [];
+              let fetched = false;
+              if (rangeSid) {
+                const peildatum = today <= rangeEnd ? today : rangeEnd;
+                raw = await fetchGradesForSchoolyear(ctx, rangeSid, peildatum);
+                fetched = true;
+              }
+              if (!fetched) raw = await fetchLatestGrades(ctx, 100, 0);
+              const { kept, dropped } = filterGradeItems(ctx, raw);
+              const before = hits.length;
+              for (const g of kept) {
+                const vak = String(g["vak"] ?? "");
+                const titel = String(g["titel"] ?? "");
+                const datum = datePrefix(g["datum"]);
+                if (
+                  !["current_schoolyear", "schoolyear"].includes(rangeLabel) &&
+                  datum &&
+                  (datum < rangeStart || datum > rangeEnd)
+                )
+                  continue;
+                const score = scoreSearchDocument(query, `${vak} ${titel}`);
+                if (score == null) continue;
+                pushSearchHit(
+                  hits,
+                  "grade",
+                  g["id"],
+                  datum,
+                  `${vak}: ${String(g["cijfer"] ?? "")}`,
+                  makeSearchSnippet(`${vak} ${titel}`, query),
+                  score,
+                );
+              }
+              const matched = hits.length - before;
+              addSource(
+                "grades",
+                matched === 0 ? "empty" : "ok",
+                matched + dropped,
+                matched,
+                { hidden_filtered: dropped },
+              );
+            } else if (src === "messages") {
+              const { items, folder } = await fetchMessagesForSearch(
+                ctx,
+                undefined,
+                100,
+                query,
+              );
+              const before = hits.length;
+              for (const m of items) {
+                const onderwerp = String(m["onderwerp"] ?? "");
+                const afzender = String(m["afzender"] ?? "");
+                const score =
+                  scoreSearchDocument(query, `${onderwerp} ${afzender}`) ?? 0.5;
+                pushSearchHit(
+                  hits,
+                  "message",
+                  m["id"],
+                  datePrefix(m["datum"]),
+                  onderwerp.trim() || "(geen onderwerp)",
+                  makeSearchSnippet(`Van: ${afzender}`, query),
+                  score,
+                );
+              }
+              const matched = hits.length - before;
+              addSource(
+                "messages",
+                matched === 0 ? "empty" : "ok",
+                items.length,
+                matched,
+                {
+                  folder,
+                  server_side_search: true,
+                  param: "trefwoorden",
+                  top: 100,
+                },
+              );
+            } else if (src === "notes") {
+              let snapshot: Record<string, unknown> | null = null;
+              try {
+                snapshot = asRecord(await webReadNotes());
+              } catch {
+                snapshot = null;
+              }
+              const content = asStr(snapshot?.["content"]) ?? "";
+              if (!content.trim()) {
+                const reason =
+                  "notities zijn niet beschikbaar in deze omgeving";
+                skipped.push({ source: "notes", reason });
+                addSource("notes", "skipped", 0, 0, { reason });
+              } else {
+                const before = hits.length;
+                const notesDate = notesSnapshotDate(snapshot ?? {});
+                content.split("\n").forEach((lineRaw, idx) => {
+                  const line = lineRaw
+                    .trim()
+                    .replace(/^#+\s*/, "")
+                    .replace(/^-\s*/, "")
+                    .trim();
+                  if (!line) return;
+                  const score = scoreSearchDocument(query, line);
+                  if (score == null) return;
+                  pushSearchHit(
+                    hits,
+                    "note",
+                    `note:${idx}`,
+                    notesDate,
+                    Array.from(line).slice(0, 60).join(""),
+                    makeSearchSnippet(line, query),
+                    score,
+                  );
+                });
+                const matched = hits.length - before;
+                addSource("notes", matched === 0 ? "empty" : "ok", 1, matched);
+              }
+            } else if (src === "studiewijzers") {
+              const data = await get(
+                ctx.be,
+                ctx.tokens,
+                `leerlingen/${pid}/studiewijzers?peildatum=${today}`,
+              );
+              const items = itemsOf(data).map((i) => asRecord(i) ?? {});
+              const before = hits.length;
+              for (const it of items) {
+                const title = String(it["Titel"] ?? it["Naam"] ?? "");
+                const doc = `${title} ${String(it["Omschrijving"] ?? "")}`;
+                const score = scoreSearchDocument(query, doc);
+                if (score == null) continue;
+                pushSearchHit(
+                  hits,
+                  "studiewijzer",
+                  it["Id"],
+                  datePrefix(it["Van"]),
+                  title,
+                  makeSearchSnippet(doc, query),
+                  score,
+                );
+              }
+              const matched = hits.length - before;
+              addSource(
+                "studiewijzers",
+                matched === 0 ? "empty" : "ok",
+                items.length,
+                matched,
+              );
+            } else if (src === "bronnen") {
+              const data = await get(
+                ctx.be,
+                ctx.tokens,
+                `personen/${pid}/bronnen?soort=0`,
+              );
+              const items = itemsOf(data).map((i) => asRecord(i) ?? {});
+              const before = hits.length;
+              for (const it of items) {
+                const title = String(it["Naam"] ?? "");
+                const doc = `${title} ${String(it["Url"] ?? it["ContentType"] ?? "")}`;
+                const score = scoreSearchDocument(query, doc);
+                if (score == null) continue;
+                pushSearchHit(
+                  hits,
+                  "bron",
+                  it["Id"],
+                  datePrefix(it["Datum"]),
+                  title,
+                  makeSearchSnippet(doc, query),
+                  score,
+                );
+              }
+              const matched = hits.length - before;
+              addSource(
+                "bronnen",
+                matched === 0 ? "empty" : "ok",
+                items.length,
+                matched,
+              );
+            } else if (src === "leermiddelen") {
+              const data = await get(
+                ctx.be,
+                ctx.tokens,
+                `personen/${pid}/lesmateriaal`,
+              );
+              const items = itemsOf(data).map((i) => asRecord(i) ?? {});
+              const before = hits.length;
+              for (const it of items) {
+                const title = String(it["Titel"] ?? "");
+                const vakObj = asRecord(it["Vak"]);
+                const vak = String(
+                  vakObj?.["Omschrijving"] ?? it["VakNaam"] ?? "",
+                );
+                const doc = `${title} ${vak}`;
+                const score = scoreSearchDocument(query, doc);
+                if (score == null) continue;
+                pushSearchHit(
+                  hits,
+                  "leermiddel",
+                  it["Id"],
+                  "",
+                  title,
+                  makeSearchSnippet(doc, query),
+                  score,
+                );
+              }
+              const matched = hits.length - before;
+              addSource(
+                "leermiddelen",
+                matched === 0 ? "empty" : "ok",
+                items.length,
+                matched,
+              );
+            }
+          } catch (e) {
+            const reason = errText(e);
+            skipped.push({ source: src, reason });
+            addSource(src, "error", 0, 0, { reason });
+          }
+        }
+        const { page, total, truncated, nextOffset } = paginateHits(
+          hits,
+          offset,
+          limit,
+        );
+        const out: Record<string, unknown> = {
+          hits: page,
+          count: page.length,
+          total,
+          truncated,
+          next_offset: nextOffset,
+          searched: {
+            query,
+            range: {
+              start: rangeStart,
+              end: rangeEnd,
+              schoolyear_id: schoolyearId || null,
+              label: rangeLabel,
+            },
+            sources,
+            skipped,
+          },
+          meta: {
+            range: { start: rangeStart, end: rangeEnd },
+            range_label: rangeLabel,
+          },
+        };
+        if (page.length === 0) {
+          out["hint"] = schoolyearUnavailable
+            ? `Geen resultaten gevonden. ${schoolyearUnavailableHint()} Probeer een ruimer datumbereik / ander schooljaar.`
+            : skipped.length > 0
+              ? "Geen resultaten in de doorzochte bronnen. Sommige bronnen zijn overgeslagen (zie searched.skipped); probeer een ruimer datumbereik / ander schooljaar."
+              : "Geen resultaten gevonden; probeer een ruimer datumbereik / ander schooljaar.";
+        }
+        return ok(toolName, out);
+      }
+
+      case "get_day_overview": {
+        const dateRaw = strArg(args, "date").trim();
+        const date = dateRaw ? datePrefix(dateRaw) : todayAmsterdam();
+        if (!date)
+          return fail(
+            toolName,
+            `Ongeldige datum '${dateRaw}' (verwacht yyyy-MM-dd).`,
+          );
+        const fetch = await fetchCalendarChunks(ctx, date, date);
+        const dayItems = fetch.items.filter(
+          (raw) => rawCalendarDate(raw) === date,
+        );
+        const lessons = dayItems.map(slimCalendarEvent);
+        lessons.sort((a, b) =>
+          String(a["start"] ?? "").localeCompare(String(b["start"] ?? "")),
+        );
+        const tests = lessons.filter((l) => l["is_test"] === true);
+        const homework: Array<Record<string, unknown>> = [];
+        const assignments = await fetchAssignmentsRange(ctx, date, date).catch(
+          () => [],
+        );
+        for (const a of assignments) {
+          if (datePrefix(a["inleveren_voor"]) === date) homework.push(a);
+        }
+        for (const raw of dayItems) {
+          const infoType =
+            typeof raw["InfoType"] === "number"
+              ? (raw["InfoType"] as number)
+              : 0;
+          const afgerond = raw["Afgerond"] === true;
+          const detection = detectTest({
+            Type: typeof raw["Type"] === "number" ? (raw["Type"] as number) : 0,
+            InfoType: infoType,
+            Opmerking: asStr(raw["Opmerking"]),
+            Aantekening: asStr(raw["Aantekening"]),
+            Inhoud: asStr(raw["Inhoud"]),
+            Omschrijving: asStr(raw["Omschrijving"]),
+          });
+          if (infoType === 1 && !afgerond && !detection.isTest) {
+            const f = rawCalendarFields(raw);
+            homework.push({
+              source: "calendar",
+              id: raw["Id"] ?? null,
+              vak: f.vak || null,
+              omschrijving: raw["Inhoud"] ?? raw["Omschrijving"] ?? null,
+              date,
+              docent: f.docentRedacted || null,
+            });
+          }
+        }
+        let planBlocks: Array<Record<string, unknown>> = [];
+        try {
+          const items = await getAiSchedule(
+            `${date}T00:00:00`,
+            `${date}T23:59:59`,
+          );
+          planBlocks = items
+            .filter((it) => {
+              const s = it.start.slice(0, 10);
+              const e = it.end.slice(0, 10);
+              return s <= date && date <= e;
+            })
+            .map((it) => it as unknown as Record<string, unknown>);
+        } catch {
+          planBlocks = [];
+        }
+        const { lessons: planLessons, checked } = await fetchPlanLessons(
+          ctx,
+          date,
+          date,
+        );
+        const freeSlots = await daySlotsWeb(ctx, date, planLessons, checked);
+        const out: Record<string, unknown> = {
+          date,
+          lessons,
+          homework,
+          tests,
+          plan_blocks: planBlocks,
+          free_slots: freeSlots,
+          counts: {
+            lessons: lessons.length,
+            homework: homework.length,
+            tests: tests.length,
+            plan_blocks: planBlocks.length,
+            free_slots: freeSlots.length,
+          },
+          meta: { date },
+        };
+        if (
+          lessons.length === 0 &&
+          homework.length === 0 &&
+          planBlocks.length === 0
+        ) {
+          out["hint"] =
+            "Geen items op deze dag; probeer een ruimer datumbereik / ander schooljaar.";
+        }
+        return ok(toolName, out);
+      }
+
+      case "get_week_overview": {
+        const arg = strArg(args, "week_start").trim();
+        const weekStart = arg ? datePrefix(arg) : startOfWeek(todayAmsterdam());
+        if (!weekStart)
+          return fail(
+            toolName,
+            `Ongeldige datum '${arg}' (verwacht yyyy-MM-dd).`,
+          );
+        const weekEnd = addDays(weekStart, 6);
+        const fetch = await fetchCalendarChunks(ctx, weekStart, weekEnd);
+        const lessonsSlim = fetch.items.map(slimCalendarEvent);
+        const assignments = await fetchAssignmentsRange(
+          ctx,
+          weekStart,
+          weekEnd,
+        ).catch(() => []);
+        let planItems: AiScheduleItem[] = [];
+        try {
+          planItems = await getAiSchedule(
+            `${weekStart}T00:00:00`,
+            `${weekEnd}T23:59:59`,
+          );
+        } catch {
+          planItems = [];
+        }
+        const days: Array<Record<string, unknown>> = [];
+        let totalItems = 0;
+        for (let i = 0; i < 7; i++) {
+          const day = addDays(weekStart, i);
+          const lessons = lessonsSlim.filter((l) => l["date"] === day);
+          const tests = lessons.filter((l) => l["is_test"] === true);
+          const homework = assignments.filter(
+            (h) => datePrefix(h["inleveren_voor"]) === day,
+          );
+          const planBlocks = planItems
+            .filter(
+              (it) =>
+                it.start.slice(0, 10) <= day && day <= it.end.slice(0, 10),
+            )
+            .map((it) => it as unknown as Record<string, unknown>);
+          const { lessons: planLessons, checked } = await fetchPlanLessons(
+            ctx,
+            day,
+            day,
+          );
+          const freeSlots = await daySlotsWeb(ctx, day, planLessons, checked);
+          totalItems +=
+            lessons.length + homework.length + tests.length + planBlocks.length;
+          days.push({
+            date: day,
+            lessons,
+            homework,
+            tests,
+            plan_blocks: planBlocks,
+            free_slots: freeSlots,
+          });
+        }
+        const out: Record<string, unknown> = {
+          week_start: weekStart,
+          week_end: weekEnd,
+          days,
+          meta: { week_start: weekStart, week_end: weekEnd },
+        };
+        if (totalItems === 0) {
+          out["hint"] =
+            "Geen items in deze week; probeer een ruimer datumbereik / ander schooljaar.";
+        }
+        return ok(toolName, out);
+      }
+
+      case "find_upcoming_tests": {
+        const weeks = Math.max(1, Math.min(26, intArg(args, "weeks", 6)));
+        const today = todayAmsterdam();
+        const end = addDays(today, weeks * 7);
+        const fetch = await fetchCalendarChunks(ctx, today, end);
+        const items: Array<Record<string, unknown>> = [];
+        for (const raw of fetch.items) {
+          const status =
+            typeof raw["Status"] === "number" ? (raw["Status"] as number) : 0;
+          if (status === 4 || status === 5) continue;
+          const infoType =
+            typeof raw["InfoType"] === "number"
+              ? (raw["InfoType"] as number)
+              : 0;
+          const detection = detectTest({
+            Type: typeof raw["Type"] === "number" ? (raw["Type"] as number) : 0,
+            InfoType: infoType,
+            Opmerking: asStr(raw["Opmerking"]),
+            Aantekening: asStr(raw["Aantekening"]),
+            Inhoud: asStr(raw["Inhoud"]),
+            Omschrijving: asStr(raw["Omschrijving"]),
+          });
+          if (!detection.isTest) continue;
+          const iso = normalizeMagisterEventTime(asStr(raw["Start"]) ?? "");
+          const testDate = datePrefix(iso);
+          if (!testDate || testDate < today || testDate > end) continue;
+          const f = rawCalendarFields(raw);
+          items.push({
+            id: raw["Id"] ?? null,
+            date: datePrefix(iso) || null,
+            start: iso || null,
+            vak: f.vak || null,
+            omschrijving: raw["Omschrijving"] ?? null,
+            opmerking: raw["Opmerking"] ?? null,
+            aantekening: raw["Aantekening"] ?? null,
+            info_type: raw["InfoType"] ?? null,
+            confidence: detection.confidence,
+            source: detection.source,
+            hint: detection.hint,
+            docent: f.docentRedacted || null,
+          });
+        }
+        items.sort((a, b) =>
+          String(a["start"] ?? "").localeCompare(String(b["start"] ?? "")),
+        );
+        const out: Record<string, unknown> = {
+          items,
+          count: items.length,
+          meta: { weeks, start: today, end, tests: items.length },
+        };
+        if (items.length === 0) {
+          out["hint"] =
+            `Geen toetsen gevonden in de komende ${weeks} weken; probeer een ruimer datumbereik / ander schooljaar.`;
+        }
+        return ok(toolName, out);
+      }
+
+      case "get_unfinished_homework": {
+        const today = todayAmsterdam();
+        const start = addDays(today, -14);
+        const end = addDays(today, 42);
+        const assignments = await fetchAssignmentsRange(ctx, start, end).catch(
+          () => [],
+        );
+        const items: Array<Record<string, unknown>> = [];
+        for (const a of assignments) {
+          const closed = a["afgesloten"] === true;
+          const submitted = !!String(a["ingeleverd_op"] ?? "").trim();
+          const due = datePrefix(a["inleveren_voor"]);
+          const inRange = !due || (due >= start && due <= end);
+          if (!closed && !submitted && inRange)
+            items.push({ ...a, source: "assignment" });
+        }
+        try {
+          const fetch = await fetchCalendarChunks(ctx, start, end);
+          for (const raw of fetch.items) {
+            const infoType =
+              typeof raw["InfoType"] === "number"
+                ? (raw["InfoType"] as number)
+                : 0;
+            if (infoType !== 1) continue;
+            if (raw["Afgerond"] === true) continue;
+            const detection = detectTest({
+              Type:
+                typeof raw["Type"] === "number" ? (raw["Type"] as number) : 0,
+              InfoType: infoType,
+              Opmerking: asStr(raw["Opmerking"]),
+              Aantekening: asStr(raw["Aantekening"]),
+              Inhoud: asStr(raw["Inhoud"]),
+              Omschrijving: asStr(raw["Omschrijving"]),
+            });
+            if (detection.isTest) continue;
+            const evDate = rawCalendarDate(raw);
+            if (evDate && (evDate < start || evDate > end)) continue;
+            const f = rawCalendarFields(raw);
+            items.push({
+              source: "calendar",
+              id: raw["Id"] ?? null,
+              titel: raw["Omschrijving"] ?? null,
+              vak: f.vak || null,
+              date: rawCalendarDate(raw) || null,
+              start: normalizeMagisterEventTime(asStr(raw["Start"]) ?? ""),
+              omschrijving: raw["Inhoud"] ?? null,
+              docent: f.docentRedacted || null,
+            });
+          }
+        } catch {
+          /* partial result is fine */
+        }
+        const out: Record<string, unknown> = {
+          items,
+          count: items.length,
+          meta: { range: { start, end } },
+        };
+        if (items.length === 0) {
+          out["hint"] =
+            "Geen openstaand huiswerk gevonden; probeer een ruimer datumbereik / ander schooljaar.";
+        }
+        return ok(toolName, out);
+      }
+
+      case "list_subjects": {
+        const today = todayAmsterdam();
+        const years = await fetchSchoolyearsNormalized(ctx).catch(() => []);
+        const current =
+          years.find((y) => y["is_current"] === true) ?? years[0] ?? null;
+        const seen = new Map<string, Record<string, unknown>>();
+        if (current) {
+          const id = Number(current["id"] ?? 0);
+          if (id) {
+            const einde = String(current["einde"] ?? "");
+            const peildatum = today <= einde && einde ? today : einde || today;
+            try {
+              const data = (await get(
+                ctx.be,
+                ctx.tokens,
+                `personen/${pid}/aanmeldingen/${id}/cijfers/cijferoverzichtvooraanmelding?actievePerioden=false&alleenBerekendeKolommen=false&alleenPTAKolommen=false&peildatum=${peildatum}`,
+              )) as Record<string, unknown>;
+              const vakkenRaw =
+                data["CijferVakken"] ??
+                asRecord(data["CijferOverzicht"])?.["CijferVakken"] ??
+                [];
+              for (const vRaw of Array.isArray(vakkenRaw) ? vakkenRaw : []) {
+                const v = asRecord(vRaw) ?? {};
+                const vak = asRecord(v["Vak"]) ?? {};
+                const naam = String(vak["Omschrijving"] ?? "").trim();
+                const afk = String(vak["Afkorting"] ?? "").trim();
+                if (!naam && !afk) continue;
+                const key = foldSearchText(naam || afk);
+                if (!seen.has(key))
+                  seen.set(key, {
+                    id: vak["Id"] ?? null,
+                    naam: naam || afk,
+                    afkorting: afk || null,
+                  });
+              }
+            } catch {
+              /* fall through to recent grades */
+            }
+          }
+        }
+        if (seen.size === 0) {
+          const grades = await fetchLatestGrades(ctx, 100, 0).catch(() => []);
+          for (const g of grades) {
+            const naam = String(g["vak"] ?? "").trim();
+            if (!naam) continue;
+            const key = foldSearchText(naam);
+            if (!seen.has(key))
+              seen.set(key, { id: null, naam, afkorting: null });
+          }
+        }
+        const items = Array.from(seen.values()).sort((a, b) =>
+          String(a["naam"] ?? "").localeCompare(String(b["naam"] ?? ""), "nl", {
+            sensitivity: "base",
+          }),
+        );
+        const out: Record<string, unknown> = {
+          items,
+          count: items.length,
+          schoolyear_id: current?.["id"] ?? null,
+          meta: { schoolyear_id: current?.["id"] ?? null },
+        };
+        if (items.length === 0) {
+          out["hint"] = "Geen vakken gevonden; probeer een ander schooljaar.";
+        }
+        return ok(toolName, out);
+      }
+
+      case "list_teachers": {
+        const teachers = await fetchTeachersWeb(ctx);
+        const out: Record<string, unknown> = {
+          items: teachers,
+          count: teachers.length,
+          meta: { range: "3-weken-venster" },
+        };
+        if (teachers.length === 0) {
+          out["hint"] = "Geen docenten gevonden; probeer het later opnieuw.";
+        }
+        return ok(toolName, out);
+      }
+
       case "get_current_time": {
         return ok(toolName, currentTimeJson());
+      }
+
+      case "get_server_info": {
+        const now = nowAmsterdam();
+        const version = PACKAGE_JSON.version as string;
+        let person: Record<string, unknown> = {
+          id: pid,
+          name: null,
+          class: null,
+        };
+        try {
+          const profile = await get(ctx.be, ctx.tokens, `personen/${pid}`);
+          person = personFromProfile(pid, asRecord(profile));
+        } catch {
+          /* best-effort */
+        }
+        const today = todayAmsterdam();
+        let currentSchoolyear: unknown = null;
+        try {
+          const data = await get(
+            ctx.be,
+            ctx.tokens,
+            `leerlingen/${pid}/aanmeldingen?begin=2013-01-01&einde=${today}`,
+          );
+          currentSchoolyear = pickCurrentSchoolyear(data, today);
+        } catch {
+          /* best-effort */
+        }
+        return ok(toolName, {
+          app_version: version,
+          tz: now.tz,
+          now: now.iso,
+          utc_offset: now.utcOffset,
+          person,
+          current_schoolyear: currentSchoolyear,
+          scopes_granted: [
+            "agenda",
+            "huiswerk",
+            "cijfers",
+            "berichten",
+            "plan",
+            "todos",
+            "notities",
+            "xp",
+            "info",
+          ],
+          write_enabled: true,
+          tool_count: WEB_TOOL_DEFS.length,
+          limits: serverLimits(),
+        });
       }
 
       case "read_notes": {
@@ -1515,6 +4288,8 @@ export async function executeWebTool(
               const docenten = r["Docenten"];
               return {
                 ...r,
+                Start: normalizeMagisterEventTime(r["Start"]) || r["Start"],
+                Einde: normalizeMagisterEventTime(r["Einde"]) || r["Einde"],
                 Docenten: Array.isArray(docenten)
                   ? redactDocentenArray(docenten)
                   : [],
@@ -1529,8 +4304,12 @@ export async function executeWebTool(
             ctx.tokens,
             `personen/${pid}/cijfers/laatste?top=5&skip=0`,
           );
-          summary["recente_cijfers"] = itemsOf(grades).map((item) => {
-            const r = { ...(asRecord(item) ?? {}) };
+          const filtered = filterGradeItems(
+            ctx,
+            itemsOf(grades).map((item) => asRecord(item) ?? {}),
+          ).kept;
+          summary["recente_cijfers"] = filtered.map((item) => {
+            const r = { ...item };
             if (typeof r["Docent"] === "string")
               r["Docent"] = redactTeacherNameStr(r["Docent"] as string);
             return r;
@@ -1876,13 +4655,25 @@ export async function executeWebTool(
       }
 
       case "create_calendar_event": {
-        const start = strArg(args, "start");
-        const einde = strArg(args, "einde");
+        const startRaw = strArg(args, "start");
+        const eindeRaw = strArg(args, "einde");
         const omschrijving = strArg(args, "omschrijving");
-        if (!start || !einde || !omschrijving) {
+        if (!startRaw || !eindeRaw || !omschrijving) {
           return fail(toolName, "Start, einde en omschrijving zijn verplicht.");
         }
-        const action_id = stageAction("create_calendar_event", args);
+        let start: string;
+        let einde: string;
+        try {
+          start = toAmsterdamIso(startRaw);
+          einde = toAmsterdamIso(eindeRaw);
+        } catch (e) {
+          return fail(toolName, e);
+        }
+        const action_id = stageAction("create_calendar_event", {
+          ...args,
+          start,
+          einde,
+        });
         return ok(toolName, {
           status: "pending_user_confirmation",
           action_id,
@@ -1892,6 +4683,114 @@ export async function executeWebTool(
           omschrijving,
           message:
             "De agenda-afspraak is klaargezet en wacht op bevestiging door de gebruiker. Er is nog NIETS aangemaakt. Vertel de gebruiker dat er bevestiging nodig is.",
+        });
+      }
+
+      case "update_calendar_event": {
+        try {
+          const patch = normalizeCalendarUpdateArgs(args);
+          const id = patch["id"] as number;
+          const raw = await fetchCalendarEventRaw(ctx, id);
+          guardPersonalEventForWrite(raw, "gewijzigd");
+          const updated = applyCalendarPatch(raw, patch);
+          const before = calendarSnapshotFromRaw(raw);
+          const after = calendarSnapshotFromRaw(updated);
+          const action_id = stageAction("update_calendar_event", patch);
+          return ok(toolName, {
+            status: "pending_user_confirmation",
+            action_id,
+            action_type: "update_calendar_event",
+            id,
+            omschrijving: after.omschrijving,
+            start: after.start,
+            einde: after.einde,
+            changes: patch,
+            snapshot: snapshotJson(before),
+            message: `De wijziging van agenda-afspraak '${after.omschrijving}' is klaargezet en wacht op bevestiging door de gebruiker. Er is nog NIETS gewijzigd. Vertel de gebruiker dat er bevestiging nodig is.`,
+          });
+        } catch (e) {
+          return fail(toolName, e);
+        }
+      }
+
+      case "delete_calendar_event": {
+        try {
+          const id = calendarArgId(args);
+          if (!id) return fail(toolName, "Geef een geldig agenda-item ID op.");
+          const raw = await fetchCalendarEventRaw(ctx, id);
+          guardPersonalEventForWrite(raw, "verwijderd");
+          const snapshot = calendarSnapshotFromRaw(raw);
+          const action_id = stageAction("delete_calendar_event", { id });
+          return ok(toolName, {
+            status: "pending_user_confirmation",
+            action_id,
+            action_type: "delete_calendar_event",
+            id,
+            snapshot: snapshotJson(snapshot),
+            message: `Het verwijderen van agenda-afspraak '${snapshot.omschrijving}' is klaargezet en wacht op bevestiging door de gebruiker. Er is nog NIETS verwijderd. Vertel de gebruiker dat er bevestiging nodig is.`,
+          });
+        } catch (e) {
+          return fail(toolName, e);
+        }
+      }
+
+      case "delete_calendar_events": {
+        try {
+          const ids = parseCalendarIds(args);
+          const confirm = confirmFlag(args);
+          const targets = await collectCalendarDeleteTargets(ctx, ids);
+          const events = targets.map((t) => snapshotJson(t.snapshot));
+          if (!confirm) {
+            return ok(toolName, {
+              status: "preview",
+              count: events.length,
+              events,
+              requires_confirmation: true,
+              message:
+                "Er is nog niets verwijderd. Laat de gebruiker dit bevestigen en roep delete_calendar_events opnieuw aan met confirm=true.",
+            });
+          }
+          const action_id = stageAction("delete_calendar_events", {
+            ids,
+            confirm: true,
+          });
+          return ok(toolName, {
+            status: "pending_user_confirmation",
+            action_id,
+            action_type: "delete_calendar_events",
+            ids,
+            count: events.length,
+            events,
+            message: `Het verwijderen van ${events.length} agenda-afspraak(en) is klaargezet en wacht op bevestiging door de gebruiker. Er is nog NIETS verwijderd. Vertel de gebruiker dat er bevestiging nodig is.`,
+          });
+        } catch (e) {
+          return fail(toolName, e);
+        }
+      }
+
+      case "undo_last_calendar_change": {
+        const list = calendarUndoStore.get(ctx.personId);
+        const entry = list?.[list.length - 1];
+        if (!entry) return fail(toolName, "Niets om ongedaan te maken.");
+        const undo_action = entry.action;
+        const count =
+          entry.action === "delete" ? (entry.snapshots?.length ?? 0) : null;
+        const omschrijving =
+          entry.action === "delete"
+            ? (entry.snapshots?.[0]?.omschrijving ?? null)
+            : typeof entry.before?.["Omschrijving"] === "string"
+              ? (entry.before["Omschrijving"] as string)
+              : null;
+        const action_id = stageAction("undo_last_calendar_change", {});
+        return ok(toolName, {
+          status: "pending_user_confirmation",
+          action_id,
+          action_type: "undo_last_calendar_change",
+          undo_action,
+          count,
+          omschrijving,
+          message:
+            "Het ongedaan maken van de laatste agendawijziging is klaargezet en wacht op bevestiging door de gebruiker. Er is nog NIETS hersteld. Vertel de gebruiker dat er bevestiging nodig is.",
         });
       }
 
@@ -1973,10 +4872,18 @@ export async function executeWebTool(
           "free_time",
           "sleep",
         ];
+        let startWall: string;
+        let endWall: string;
+        try {
+          startWall = toAmsterdamWall(strArg(args, "start"));
+          endWall = toAmsterdamWall(strArg(args, "end"));
+        } catch (e) {
+          return fail(toolName, e);
+        }
         const { lessons, checked } = await fetchPlanLessons(
           ctx,
-          strArg(args, "start"),
-          strArg(args, "end"),
+          startWall,
+          endWall,
         );
         try {
           const created = await aiCreatePlanItem(
@@ -1986,8 +4893,8 @@ export async function executeWebTool(
               item_type: (validTypes.includes(itemType)
                 ? itemType
                 : "custom") as AiScheduleItem["item_type"],
-              start: strArg(args, "start"),
-              end: strArg(args, "end"),
+              start: startWall,
+              end: endWall,
               urgency: intArg(args, "urgency", 3),
               related_assignment_id:
                 intArg(args, "related_assignment_id", 0) || undefined,
@@ -2048,8 +4955,16 @@ export async function executeWebTool(
         ) {
           patched.item_type = newType as AiScheduleItem["item_type"];
         }
-        maybeStr("start");
-        maybeStr("end");
+        for (const k of ["start", "end"] as const) {
+          const v = strArg(args, k);
+          if (v) {
+            try {
+              patched[k] = toAmsterdamWall(v);
+            } catch (e) {
+              return fail(toolName, e);
+            }
+          }
+        }
         if (typeof args["urgency"] === "number")
           patched.urgency = intArg(args, "urgency", 3);
         if (typeof args["estimated_minutes"] === "number") {
@@ -2122,9 +5037,15 @@ export async function executeWebTool(
 
       case "move_ai_schedule_item": {
         const id = strArg(args, "id");
-        const newStart = strArg(args, "new_start");
-        if (!id || !newStart)
+        const newStartRaw = strArg(args, "new_start");
+        if (!id || !newStartRaw)
           return fail(toolName, "ID en new_start zijn verplicht.");
+        let newStart: string;
+        try {
+          newStart = toAmsterdamWall(newStartRaw);
+        } catch (e) {
+          return fail(toolName, e);
+        }
         const { lessons, checked } = await fetchPlanLessons(
           ctx,
           newStart,
@@ -2179,16 +5100,19 @@ export async function executeWebTool(
           (end || date || undefined) ?? undefined,
         );
         try {
-          return ok(
-            toolName,
-            await getFreeSlots(
-              date,
-              end,
-              Math.max(0, minMinutes),
-              lessons,
-              checked,
-            ),
+          const result = await getFreeSlots(
+            date,
+            end,
+            Math.max(0, minMinutes),
+            lessons,
+            checked,
           );
+          const slots = result.slots.map((s) => ({
+            ...s,
+            start: toAmsterdamIso(s.start),
+            end: toAmsterdamIso(s.end),
+          }));
+          return ok(toolName, { ...result, slots });
         } catch (e) {
           return fail(toolName, e);
         }
@@ -2492,8 +5416,8 @@ export async function confirmWebPendingAction(
     }
 
     case "create_calendar_event": {
-      const start = strArg(args, "start");
-      const einde = strArg(args, "einde");
+      const start = toAmsterdamIso(strArg(args, "start"));
+      const einde = toAmsterdamIso(strArg(args, "einde"));
       const duurt_hele_dag = args["duurt_hele_dag"] === true;
       const omschrijving = strArg(args, "omschrijving").trim();
       const lokatie = strArg(args, "lokatie").trim() || null;
@@ -2519,6 +5443,18 @@ export async function confirmWebPendingAction(
       );
       return { status: "aangemaakt", omschrijving };
     }
+
+    case "update_calendar_event":
+      return webCalendarUpdateDirect(ctx, args);
+
+    case "delete_calendar_event":
+      return webCalendarDeleteDirect(ctx, args);
+
+    case "delete_calendar_events":
+      return webCalendarBulkDeleteDirect(ctx, { ...args, confirm: true });
+
+    case "undo_last_calendar_change":
+      return webCalendarUndoDirect(ctx);
 
     default:
       throw new Error(`Onbekend actietype: ${entry.action.action_type}`);

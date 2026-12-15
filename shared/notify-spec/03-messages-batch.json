@@ -1,0 +1,99 @@
+{
+  "name": "03-messages-batch",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 1,
+    "messages": [
+      {
+        "id": 1,
+        "onderwerp": "onderwerp 1",
+        "van": {
+          "voornaam": "Test",
+          "achternaam": "Sender"
+        },
+        "verzondenOp": "2026-12-06T10:00:00Z"
+      }
+    ],
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "messages": [
+      {
+        "id": 1,
+        "onderwerp": "onderwerp 1",
+        "van": {
+          "voornaam": "Test",
+          "achternaam": "Sender"
+        },
+        "verzondenOp": "2026-12-06T10:00:00Z"
+      },
+      {
+        "id": 2,
+        "onderwerp": "A",
+        "van": {
+          "voornaam": "Test",
+          "achternaam": "Sender"
+        },
+        "verzondenOp": "2026-12-06T10:00:00Z"
+      },
+      {
+        "id": 3,
+        "onderwerp": "B",
+        "van": {
+          "voornaam": "Test",
+          "achternaam": "Sender"
+        },
+        "verzondenOp": "2026-12-06T10:00:00Z"
+      }
+    ]
+  },
+  "options": {},
+  "expected": {
+    "events": [
+      {
+        "type": "message",
+        "page": "messages",
+        "id": "2",
+        "title": "2 nieuwe berichten",
+        "body": "Van: Test Sender en 1 andere(n)",
+        "relevance": 20
+      }
+    ],
+    "state": {
+      "version": 1,
+      "messages": [
+        {
+          "id": 1,
+          "onderwerp": "onderwerp 1",
+          "van": {
+            "voornaam": "Test",
+            "achternaam": "Sender"
+          },
+          "verzondenOp": "2026-12-06T10:00:00Z"
+        },
+        {
+          "id": 2,
+          "onderwerp": "A",
+          "van": {
+            "voornaam": "Test",
+            "achternaam": "Sender"
+          },
+          "verzondenOp": "2026-12-06T10:00:00Z"
+        },
+        {
+          "id": 3,
+          "onderwerp": "B",
+          "van": {
+            "voornaam": "Test",
+            "achternaam": "Sender"
+          },
+          "verzondenOp": "2026-12-06T10:00:00Z"
+        }
+      ],
+      "calendarSyncedAt": 1796554800000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

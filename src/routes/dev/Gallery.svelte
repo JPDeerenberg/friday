@@ -15,10 +15,12 @@
   import BottomNav from "#lib/components/BottomNav.svelte";
   import Card from "#lib/components/Card.svelte";
   import Chip from "#lib/components/Chip.svelte";
+  import Icon from "#lib/components/Icon.svelte";
   import IconButton from "#lib/components/IconButton.svelte";
   import LoadingIndicator from "#lib/components/LoadingIndicator.svelte";
   import NextLessonHero from "#lib/components/NextLessonHero.svelte";
   import Switch from "#lib/components/Switch.svelte";
+  import { SECTION_ICONS } from "#lib/icons.ts";
   import { prefersReducedMotion, setMotionMode } from "#lib/motion.ts";
   import type { MotionStyle } from "#lib/stores.ts";
   import type { CalendarEvent } from "#lib/types.ts";
@@ -236,15 +238,18 @@
           role="group"
           aria-label="Achtergrondmodus"
         >
-          <span class="w-16 shrink-0 text-label-small text-gray-500">Modus</span
-          >
+          <span class="w-16 shrink-0 text-label-small text-gray-500">
+            Modus
+          </span>
           {#each MODES as option (option.id)}
             <Chip
               variant="filter"
               selected={mode === option.id}
               onclick={() => (mode = option.id)}
-              class="min-h-[48px]">{option.label}</Chip
+              class="min-h-[48px]"
             >
+              {option.label}
+            </Chip>
           {/each}
         </div>
 
@@ -253,15 +258,18 @@
           role="group"
           aria-label="Thema"
         >
-          <span class="w-16 shrink-0 text-label-small text-gray-500">Thema</span
-          >
+          <span class="w-16 shrink-0 text-label-small text-gray-500">
+            Thema
+          </span>
           {#each THEMES as option (option.id)}
             <Chip
               variant="filter"
               selected={theme === option.id}
               onclick={() => (theme = option.id)}
-              class="min-h-[48px]">{option.label}</Chip
+              class="min-h-[48px]"
             >
+              {option.label}
+            </Chip>
           {/each}
           <label class="flex items-center gap-2 text-label-small text-gray-500">
             Eigen kleur
@@ -279,17 +287,19 @@
           role="group"
           aria-label="Animaties"
         >
-          <span class="w-16 shrink-0 text-label-small text-gray-500"
-            >Beweging</span
-          >
+          <span class="w-16 shrink-0 text-label-small text-gray-500">
+            Beweging
+          </span>
           {#each MOTIONS as option (option.id)}
             <Chip
               variant="filter"
               selected={effectiveMotion === option.id}
               disabled={reducedMotion}
               onclick={() => (motion = option.id)}
-              class="min-h-[48px]">{option.label}</Chip
+              class="min-h-[48px]"
             >
+              {option.label}
+            </Chip>
           {/each}
         </div>
         {#if reducedMotion}
@@ -350,9 +360,9 @@
         <div
           class="flex flex-wrap items-center gap-4 rounded-m3-lg border border-surface-800/60 bg-surface-900/40 p-3"
         >
-          <span class="w-20 shrink-0 text-label-large text-gray-300"
-            >{variant}</span
-          >
+          <span class="w-20 shrink-0 text-label-large text-gray-300">
+            {variant}
+          </span>
           {#each ICON_SIZES as size (size)}
             <IconButton {variant} {size} aria-label="{variant} {size}">
               {@render star(size)}
@@ -370,6 +380,24 @@
           </IconButton>
         </div>
       {/each}
+    </section>
+
+    <!-- Section icons -->
+    <section class="space-y-3">
+      {@render sectionTitle(
+        "Sectie-iconen",
+        "Alle iconen uit de Settings-sectieregistry op 16 px. Elke sectie heeft een uniek icoon.",
+      )}
+      <div
+        class="grid grid-cols-2 gap-2 rounded-m3-lg border border-surface-800/60 bg-surface-900/40 p-3 sm:grid-cols-4"
+      >
+        {#each Object.entries(SECTION_ICONS) as [id, name] (id)}
+          <div class="flex items-center gap-2 text-label-medium text-gray-300">
+            <Icon {name} size={16} />
+            <span class="truncate">{id}</span>
+          </div>
+        {/each}
+      </div>
     </section>
 
     <!-- Switches -->
@@ -415,9 +443,9 @@
       >
         {#each CHIP_VARIANTS as variant (variant)}
           <div class="flex flex-wrap items-center gap-2">
-            <span class="w-24 shrink-0 text-label-small text-gray-500"
-              >{variant}</span
-            >
+            <span class="w-24 shrink-0 text-label-small text-gray-500">
+              {variant}
+            </span>
             <Chip {variant}>Niet geselecteerd</Chip>
             {#if variant === "filter"}
               <Chip

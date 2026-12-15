@@ -42,6 +42,8 @@ function settings(
     nightSleepEnabled: false,
     nightSleepStartHour: 22,
     nightSleepEndHour: 7,
+    gradeReveal: true,
+    openedGradeIds: [],
     ...overrides,
   };
 }
@@ -80,6 +82,7 @@ interface Harness {
   getState: () => NotifyBaseline | null;
   setSettings: (next: NotifyEngineSettings) => void;
   setSaveFails: (fails: boolean) => void;
+  setServiceActive: (active: boolean) => void;
   sections: NotifySections;
 }
 
@@ -93,10 +96,12 @@ function harness(
     now?: () => number;
     log?: (message: string, error?: unknown) => void;
     saveFails?: boolean;
+    isServiceActive?: () => Promise<boolean> | boolean;
   } = {},
 ): Harness {
   let stored: NotifyBaseline | null = null;
   let saveFails = opts.saveFails ?? false;
+  let serviceActive = opts.isServiceActive;
   let current = initialSettings;
   const calls: NotifySectionName[] = [];
   const sleeps: number[] = [];
@@ -137,6 +142,7 @@ function harness(
       isLoggedIn: opts.isLoggedIn ?? (() => true),
       isOffline: opts.isOffline ?? (() => false),
       isAndroid: opts.isAndroid ?? (() => false),
+      isServiceActive: serviceActive ? () => serviceActive!() : undefined,
       now: opts.now ?? (() => NOW),
       sleep: async (ms) => {
         sleeps.push(ms);
@@ -163,6 +169,9 @@ function harness(
     },
     setSaveFails: (fails) => {
       saveFails = fails;
+    },
+    setServiceActive: (active) => {
+      serviceActive = () => active;
     },
   };
 }
@@ -331,6 +340,56 @@ test("the interval throttle applies unless force is set", async () => {
   assert.equal(h.calls.length, 4);
   await h.engine.tick(true);
   assert.equal(h.calls.length, 8);
+});
+
+test("a fresh desktop service heartbeat makes the TS engine stand down", async () => {
+  const h = harness(settings(), { isServiceActive: async () => true });
+  h.sections.messages = [message(1)];
+  const result = await h.engine.tick(true);
+  assert.equal(result.status, "skipped");
+  assert.equal(result.reason, "service");
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.getState(), null);
+
+  // Stale/absent heartbeat -> fallback engine polls again.
+  h.setServiceActive(false);
+  const resumed = await h.engine.tick(true);
+  assert.equal(resumed.status, "ok");
+  assert.equal(h.calls.length, 4);
+});
+
+test("engine never leaks an unopened grade value into the notification", async () => {
+  const sentinel = "SENTINEL-ENGINE-9,87";
+  const h = harness(settings({ gradeReveal: true, openedGradeIds: [] }));
+  h.sections.grades = [];
+  await h.engine.tick(true);
+  h.sections.grades = [
+    {
+      CijferId: 2,
+      CijferStr: sentinel,
+      CijferKolom: { KolomOmschrijving: "SENTINEL-KOLOM" },
+      Vak: { Omschrijving: "SENTINEL-VAK" },
+    },
+  ];
+  const hidden = await h.engine.tick(true);
+  assert.equal(hidden.shown, 1);
+  assert.equal(h.adapter.shown[0].body, "Open Friday om je cijfer te bekijken");
+  assert.ok(!JSON.stringify(h.adapter.shown[0]).includes(sentinel));
+  assert.ok(!JSON.stringify(h.getState()).includes(sentinel));
+
+  // Opening the grade allows the value and title in a later notification.
+  h.setSettings(settings({ gradeReveal: true, openedGradeIds: [3] }));
+  h.sections.grades = [
+    ...h.sections.grades,
+    {
+      CijferId: 3,
+      CijferStr: "8,8",
+      Vak: { Omschrijving: "Frans" },
+    },
+  ];
+  const revealed = await h.engine.tick(true);
+  assert.equal(revealed.shown, 1);
+  assert.equal(h.adapter.shown[1].body, "Frans: 8,8");
 });
 
 test("userSettings mapping clamps interval and hours", () => {

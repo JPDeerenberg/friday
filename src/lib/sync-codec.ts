@@ -1,8 +1,26 @@
 /** Encode/decode a sync document into small appointment-content chunks. */
 import { crc16 } from "./friends-share.ts";
-import { SYNC_FORMAT, type SyncChunk, type SyncDoc } from "./sync-types.ts";
+import {
+  SYNC_FORMAT,
+  type SyncChunk,
+  type SyncDoc,
+  type SyncEntry,
+} from "./sync-types.ts";
 
 export const CHUNK_PAYLOAD = 1200;
+/**
+ * Document size budget (S-6). Counted in actual encoded Inhoud characters
+ * (including chunk header, IV and AES-GCM ciphertext without base64 padding),
+ * not raw payload: encrypted chunks are larger than plain ones. At the old
+ * 1200-char payload a plain chunk is ~1240 chars and an encrypted chunk ~1700,
+ * so the same budget holds fewer encrypted chunks — intentionally.
+ */
+export const SYNC_SOFT_CHUNKS = 120;
+export const SYNC_HARD_CHUNKS = 160;
+export const SYNC_SOFT_BUDGET_CHARS = SYNC_SOFT_CHUNKS * CHUNK_PAYLOAD;
+export const SYNC_HARD_BUDGET_CHARS = SYNC_HARD_CHUNKS * CHUNK_PAYLOAD;
+/** Deflate bomb guard: no valid Friday sync document is larger than this JSON. */
+export const MAX_SYNC_JSON_CHARS = 4_000_000;
 const ENCRYPTED_PREFIX = `${SYNC_FORMAT}E`;
 const KDF_SALT = "friday-sync-v1";
 
@@ -224,6 +242,7 @@ export async function decodeSyncChunks(
   } else {
     jsonBytes = payload;
   }
+  if (jsonBytes.length > MAX_SYNC_JSON_CHARS) return null;
   if (crc16(jsonBytes) !== ordered[0].crc) return null;
   try {
     const doc = JSON.parse(new TextDecoder().decode(jsonBytes)) as SyncDoc;
@@ -232,6 +251,65 @@ export async function decodeSyncChunks(
   } catch {
     return null;
   }
+}
+
+export interface SyncBudgetReport {
+  chunks: number;
+  totalChars: number;
+  maxChunkChars: number;
+  softChunksExceeded: boolean;
+  softCharsExceeded: boolean;
+  hardChunksExceeded: boolean;
+  hardCharsExceeded: boolean;
+  softExceeded: boolean;
+  hardExceeded: boolean;
+}
+
+/** Measure the real encoded document (including encryption overhead). */
+export function measureSyncBudget(chunks: readonly string[]): SyncBudgetReport {
+  let totalChars = 0;
+  let maxChunkChars = 0;
+  for (const chunk of chunks) {
+    totalChars += chunk.length;
+    if (chunk.length > maxChunkChars) maxChunkChars = chunk.length;
+  }
+  const softChunksExceeded = chunks.length > SYNC_SOFT_CHUNKS;
+  const softCharsExceeded = totalChars > SYNC_SOFT_BUDGET_CHARS;
+  const hardChunksExceeded = chunks.length > SYNC_HARD_CHUNKS;
+  const hardCharsExceeded = totalChars > SYNC_HARD_BUDGET_CHARS;
+  return {
+    chunks: chunks.length,
+    totalChars,
+    maxChunkChars,
+    softChunksExceeded,
+    softCharsExceeded,
+    hardChunksExceeded,
+    hardCharsExceeded,
+    softExceeded: softChunksExceeded || softCharsExceeded,
+    hardExceeded: hardChunksExceeded || hardCharsExceeded,
+  };
+}
+
+/** Human-readable biggest entries for the Dutch over-budget error. */
+export function describeLargestSyncEntries(
+  entries: readonly SyncEntry[],
+  limit = 3,
+): string {
+  const sized = entries
+    .map((entry) => {
+      let chars = 0;
+      try {
+        chars = JSON.stringify(entry.value ?? null).length;
+      } catch {
+        chars = 0;
+      }
+      return { key: entry.key, category: entry.category, chars };
+    })
+    .sort((a, b) => b.chars - a.chars || (a.key < b.key ? -1 : 1))
+    .slice(0, Math.max(0, limit));
+  return sized
+    .map((entry) => `${entry.category}:${entry.key} (${entry.chars} tekens)`)
+    .join(", ");
 }
 
 /** Stable, fast hash for detecting local changes. */

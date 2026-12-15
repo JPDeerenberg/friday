@@ -69,6 +69,7 @@
   import AIAssistant from "#lib/components/AIAssistant.svelte";
   import Onboarding from "#lib/components/Onboarding.svelte";
   import WhatsNewSheet from "#lib/components/WhatsNewSheet.svelte";
+  import UpdateDialog from "#lib/components/UpdateDialog.svelte";
   import { offerFriendLink, pendingFriendLink } from "#lib/friends-store.ts";
   import { scheduleAutoSync, stopAutoSync } from "#lib/sync-service.ts";
   import {
@@ -298,6 +299,7 @@
     const token =
       typeof $userSettings.mcpToken === "string" ? $userSettings.mcpToken : "";
     const allowWrite = $userSettings.mcpAllowWrite === true;
+    const lanAccess = $userSettings.mcpLanAccess === true;
     const pid = $personId ?? 0;
     const opened = $gradeRevealState?.opened ?? [];
     if (!enabled) {
@@ -307,6 +309,7 @@
         allowWrite: false,
         personId: pid,
         openedGradeIds: opened,
+        lanAccess,
       }).catch(() => {});
       return;
     }
@@ -317,6 +320,7 @@
       allowWrite,
       personId: pid,
       openedGradeIds: opened,
+      lanAccess,
     }).catch((e) => console.warn("[MCP] server config failed", e));
   });
 
@@ -1657,6 +1661,7 @@
     {#if $isLoggedIn && !demo}
       <Onboarding />
       <WhatsNewSheet />
+      <UpdateDialog />
     {/if}
 
     <!-- ====== MOBILE: Fixed bottom tab bar ====== -->

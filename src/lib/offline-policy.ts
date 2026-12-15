@@ -5,6 +5,7 @@
  * Puur en zonder IndexedDB, zodat het los te testen is. De opslagmodule
  * (`offline.ts`) re-exporteert de constanten die aanroepers al kenden.
  */
+import { addDays, localDateKey } from "./local-date.ts";
 
 /** Agenda: 4 weken terug, 8 weken vooruit. */
 export const CALENDAR_DAYS_BACK = 28;
@@ -79,17 +80,13 @@ export function isConnectivityFailure(error: unknown): boolean {
 
 /** Vandaag als YYYY-MM-DD (zelfde notatie als `formatDate` in api.ts). */
 export function todayIso(now = new Date()): string {
-  return now.toISOString().slice(0, 10);
+  return localDateKey(now);
 }
 
 /** Verschoven kalenderdag (YYYY-MM-DD), tijdzoneneutraal via UTC. */
 export function shiftDay(day: string, days: number): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
-  if (!m) return day;
-  const dt = new Date(
-    Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days),
-  );
-  return dt.toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return day;
+  return addDays(day, days);
 }
 
 /** Bewaarvenster voor de agenda (start- en einddag). */

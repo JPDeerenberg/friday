@@ -6,19 +6,26 @@
  * filtered out of every agenda view. Nothing is sent to a Friday server.
  *
  * Merge model: one entry per logical value (`settings.startPage`,
- * `plan.<itemId>`, `friends.state`, ...) with a logical revision and a
- * last-writer-wins timestamp. Deletions become tombstones. This survives
+ * `plan.<itemId>`, `friends.state`, ...) with a logical revision, a hybrid
+ * logical clock (S-2, so device clock skew cannot decide conflicts) and a
+ * last-writer-wins timestamp. Deletions become persistent tombstones that are
+ * re-emitted until a push succeeds and GC'd after 90 days. This survives
  * offline edits on two devices without a server clock.
  *
  * Quests/XP is the one exception to whole-blob LWW: alongside the legacy
  * `quests.state` blob, each device syncs its own append-only ledger segment
- * as `xp.ledger.<deviceId>` (see quests-store.ts). Segments merge by union,
- * and the locally derived wallet always wins over the blob's `xp` field
- * after a pull. Peers without ledger segments (old versions) still sync via
- * the blob alone, and a ledger-aware device re-derives its wallet locally
- * after applying such a blob. Segments are sent whole (no checkpoint
- * collapse in v1), so a very long-lived device segment grows the sync
- * document — see the collect site for the size risk.
+ * as `xp.ledger.<deviceId>` (see quests-store.ts). Stocks use the same shape
+ * (`stocks.trades.<deviceId>`, see stocks-sync.ts). Segments merge by union,
+ * and the locally derived wallet always wins over the blob's `xp` field after
+ * a pull. Peers without ledger segments (old versions) still sync via the blob
+ * alone, and a ledger-aware device re-derives its wallet locally after
+ * applying such a blob.
+ *
+ * Failure semantics (S-6): remote entries are applied only after a successful
+ * push (for push/both) or pull, and meta/lastSyncAt are saved only after the
+ * whole round succeeded. A failed sync therefore never changes balances or
+ * local state. Errors are mapped to calm Dutch messages; auto-sync retries
+ * with exponential backoff + jitter.
  */
 import { get, writable } from "svelte/store";
 import {
@@ -27,18 +34,16 @@ import {
   getCalendarEvents,
 } from "./api.ts";
 import { getAiConfig, setAiConfig, type AiConfig } from "./ai.ts";
-import {
-  isServerStartingError,
-  SERVER_STARTING_MESSAGE,
-} from "./backend.ts";
 import { userSettings, letterScan } from "./stores.ts";
 import { friends } from "./friends-store.ts";
 import { sanitizeState } from "./friends-state.ts";
 import {
   deviceId as xpDeviceId,
+  markXpSyncCompleted,
   mergeRemoteLedger,
   quests,
   rederiveQuestXp,
+  trustedNowMs,
   xpLedger,
 } from "./quests-store.ts";
 import { sanitizeQuestState } from "./quests.ts";
@@ -69,15 +74,36 @@ import {
 } from "./ai-schedule.ts";
 import { loadCombinations, saveCombinations } from "./grades/combinations.ts";
 import {
+  getStockSyncEntries,
+  mergeRemoteStockEntries,
+} from "./stocks-store.ts";
+import {
   CHUNK_PAYLOAD,
+  describeLargestSyncEntries,
+  measureSyncBudget,
   decodeSyncChunks,
   deriveSyncKey,
   encodeSyncDoc,
   parseSyncChunk,
   stableHash,
+  SYNC_HARD_BUDGET_CHARS,
+  SYNC_HARD_CHUNKS,
 } from "./sync-codec.ts";
-import { entriesEqual, mergeEntries } from "./sync-merge.ts";
 import {
+  compactCalendarOverrides,
+  compactFriendsStateForSync,
+  compactPlanItemsForSync,
+  entriesEqual,
+  maxLogicalClock,
+  mergeEntries,
+  pruneDeletedEntries,
+  sanitizePlanSyncItem,
+  TOMBSTONE_RETENTION_MS,
+} from "./sync-merge.ts";
+import {
+  collectSyncedSettings,
+  filterSyncedSettingsPatch,
+  isSyncedSettingKey,
   mergeSyncCategories,
   SYNC_DB_KEY,
   SYNC_DESCRIPTION,
@@ -90,7 +116,9 @@ import {
   type SyncMeta,
   type SyncResult,
   type SyncSettings,
+  type SyncStatus,
 } from "./sync-types.ts";
+import { classifySyncError, nextBackoffDelayMs } from "./sync-health.ts";
 import type { Conversation, StoredMessage } from "./ai-chats.ts";
 import type { AiScheduleItem } from "./ai-schedule-types.ts";
 import type { CalendarEvent } from "./types.ts";
@@ -99,11 +127,9 @@ import type { QuestState } from "./quests.ts";
 import type { AiNotes } from "./ai-notes.ts";
 import type { GradeCombination } from "./grades/combinations.ts";
 
-const MAX_CHUNKS = 200;
+const MAX_CHUNKS = SYNC_HARD_CHUNKS;
 /** Chunk sizes tried in order; Magister may reject long `Inhoud` values. */
 const CHUNK_PAYLOAD_SIZES = [CHUNK_PAYLOAD, 800, 400, 200];
-/** Settings that describe this device only and must not travel between clients. */
-const LOCAL_SETTING_KEYS = new Set(["downloadDir"]);
 /** Local UI caches synced via the settings category (never via userSettings). */
 const LOCAL_UI_CACHE_KEYS: Array<{ syncKey: string; storageKey: string }> = [
   { syncKey: "ui.bronnenCurrent", storageKey: "bronnen_current_items" },
@@ -114,17 +140,28 @@ const LOCAL_UI_CACHE_KEYS: Array<{ syncKey: string; storageKey: string }> = [
 const MAX_UI_CACHE_CHARS = 12_000;
 const MAX_SYNC_CHAT_CONVERSATIONS = 25;
 const MAX_SYNC_CHAT_MESSAGES = 40;
-const MAX_SYNC_CHAT_CHARS = 60_000;
-/** Category defaults live in sync-types.ts (`DEFAULT_SYNC_CATEGORIES`). */
+/** Per-category cap (S-6): keep the sync document within Magister limits. */
+const MAX_SYNC_CHAT_CHARS = 20_000;
+/** Cross-tab singleflight lease (same localStorage across tabs). */
+const SYNC_LEASE_KEY = "friday_sync_lease_v1";
+const SYNC_LEASE_TTL_MS = 5 * 60_000;
+const SYNC_LEASE_RETRY_MS = 250;
+const SYNC_LEASE_WAIT_ATTEMPTS = 20;
 
-export const syncStatus = writable<{
-  state: "idle" | "syncing" | "ok" | "error";
-  message: string;
-  at: number | null;
-  lastResult: SyncResult | null;
-}>({ state: "idle", message: "", at: null, lastResult: null });
+export const syncStatus = writable<SyncStatus>({
+  state: "idle",
+  message: "",
+  at: null,
+  lastResult: null,
+  errorKind: null,
+  retryAt: null,
+  retryDelayMs: null,
+  consecutiveFailures: 0,
+});
 
 let running: Promise<SyncResult> | null = null;
+let runningPerson: number | null = null;
+let runningDirection: "both" | "push" | "pull" | null = null;
 let syncKey: CryptoKey | null = null;
 
 /** Unlock an encrypted remote document for this app session. */
@@ -155,10 +192,28 @@ function currentSchoolYear(now = new Date()): { year: number; date: string } {
 }
 
 function newDeviceId(): string {
-  return Array.from(crypto.getRandomValues(new Uint8Array(8)))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+  try {
+    const c = globalThis.crypto as Crypto | undefined;
+    if (c && typeof c.getRandomValues === "function") {
+      return Array.from(c.getRandomValues(new Uint8Array(8)))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
+  } catch {
+    // fall through
+  }
+  return `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
+
+/** One stable fallback device id per JS realm when localStorage is blocked. */
+let fallbackDeviceId: string | null = null;
+function stableFallbackDeviceId(): string {
+  if (!fallbackDeviceId) fallbackDeviceId = newDeviceId();
+  return fallbackDeviceId;
+}
+
+/** Per-realm owner id for the cross-tab sync lease (unique per tab). */
+const syncLeaseOwner = newDeviceId();
 
 export function loadSyncSettings(): SyncSettings {
   const school = currentSchoolYear();
@@ -166,7 +221,7 @@ export function loadSyncSettings(): SyncSettings {
     enabled: true,
     date: school.date,
     remoteDate: null,
-    deviceId: newDeviceId(),
+    deviceId: stableFallbackDeviceId(),
     encrypted: false,
     remoteEncrypted: false,
     categories: mergeSyncCategories(undefined),
@@ -286,6 +341,93 @@ function applyUiCache(storageKey: string, value: unknown): void {
   }
 }
 
+// -------------------------------------------------- cross-tab singleflight
+
+interface SyncLease {
+  owner: string;
+  expiresAt: number;
+}
+
+function readSyncLease(): SyncLease | null {
+  try {
+    const raw = localStorage.getItem(SYNC_LEASE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SyncLease>;
+    if (
+      typeof parsed.owner !== "string" ||
+      typeof parsed.expiresAt !== "number" ||
+      !Number.isFinite(parsed.expiresAt)
+    )
+      return null;
+    return { owner: parsed.owner, expiresAt: parsed.expiresAt };
+  } catch {
+    return null;
+  }
+}
+
+function tryAcquireSyncLease(): boolean {
+  try {
+    if (typeof localStorage === "undefined") return true;
+    const current = readSyncLease();
+    const now = Date.now();
+    if (
+      current &&
+      current.owner !== syncLeaseOwner &&
+      current.expiresAt > now
+    ) {
+      return false;
+    }
+    localStorage.setItem(
+      SYNC_LEASE_KEY,
+      JSON.stringify({
+        owner: syncLeaseOwner,
+        expiresAt: now + SYNC_LEASE_TTL_MS,
+      } satisfies SyncLease),
+    );
+    return readSyncLease()?.owner === syncLeaseOwner;
+  } catch {
+    // Storage blocked: fall back to the module-local singleflight only.
+    return true;
+  }
+}
+
+function touchSyncLease(): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const current = readSyncLease();
+    if (current && current.owner !== syncLeaseOwner) return;
+    localStorage.setItem(
+      SYNC_LEASE_KEY,
+      JSON.stringify({
+        owner: syncLeaseOwner,
+        expiresAt: Date.now() + SYNC_LEASE_TTL_MS,
+      } satisfies SyncLease),
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function releaseSyncLease(): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const current = readSyncLease();
+    if (current && current.owner === syncLeaseOwner) {
+      localStorage.removeItem(SYNC_LEASE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function acquireSyncLease(): Promise<boolean> {
+  for (let attempt = 0; attempt < SYNC_LEASE_WAIT_ATTEMPTS; attempt++) {
+    if (tryAcquireSyncLease()) return true;
+    await new Promise((resolve) => setTimeout(resolve, SYNC_LEASE_RETRY_MS));
+  }
+  return false;
+}
+
 interface ChatsPayload {
   conversations: Array<{
     conversation: Conversation;
@@ -318,11 +460,21 @@ async function collectLocal(
   settings: SyncSettings,
   meta: SyncMeta,
   firstSync: boolean,
-): Promise<{ entries: SyncEntry[]; meta: SyncMeta }> {
+  now: number,
+): Promise<{
+  entries: SyncEntry[];
+  meta: SyncMeta;
+  droppedPlanIds: string[];
+  pruneTodosRequested: boolean;
+}> {
   const nextMeta: SyncMeta = { ...meta };
   const entries: SyncEntry[] = [];
-  const now = Date.now();
   const device = settings.deviceId;
+  let clockFloor = maxLogicalClock(Object.values(nextMeta));
+  const allocateClock = (): number => {
+    clockFloor += 1;
+    return clockFloor;
+  };
 
   const add = (key: string, category: SyncCategory, value: unknown) => {
     if (!settings.categories[category].enabled) return;
@@ -330,19 +482,30 @@ async function collectLocal(
     const prev = nextMeta[key];
     let rev = prev?.rev ?? 0;
     let updatedAt = prev?.updatedAt ?? 0;
-    if (!prev || prev.hash !== hash) {
+    let clock = prev?.clock;
+    const changed = !prev || prev.hash !== hash || prev.deleted === true;
+    if (changed) {
       // A brand-new local entry on a device that has never synced must not
       // beat an existing remote document with default settings.
       rev = (prev?.rev ?? 0) + 1;
       updatedAt = firstSync && !prev ? 0 : now;
+      clock = allocateClock();
+    } else if (typeof clock !== "number") {
+      clock = allocateClock();
     }
-    nextMeta[key] = { rev, updatedAt, hash };
+    nextMeta[key] = {
+      rev,
+      updatedAt,
+      hash,
+      ...(clock != null ? { clock } : {}),
+    };
     entries.push({
       key,
       category,
       rev,
       updatedAt,
       device,
+      ...(clock != null ? { clock } : {}),
       value,
     });
   };
@@ -351,28 +514,79 @@ async function collectLocal(
     if (!settings.categories[category].enabled) return;
     const prev = nextMeta[key];
     if (!prev) return;
+    // Tombstone GC: after the retention window both local meta and remote
+    // entries are dropped (only after a full read of the remote doc).
+    if (prev.deleted) {
+      if (prev.updatedAt < now - TOMBSTONE_RETENTION_MS) {
+        delete nextMeta[key];
+        return;
+      }
+      // Re-emit the persisted tombstone until a push succeeds, even though
+      // meta was saved earlier: a failed push must never lose a delete.
+      entries.push({
+        key,
+        category,
+        rev: prev.rev,
+        updatedAt: prev.updatedAt,
+        device,
+        ...(prev.clock != null ? { clock: prev.clock } : {}),
+        deleted: true,
+      });
+      return;
+    }
     const rev = prev.rev + 1;
-    nextMeta[key] = { rev, updatedAt: now, hash: "" };
+    const updatedAt = now;
+    const clock = allocateClock();
+    nextMeta[key] = { rev, updatedAt, hash: "", deleted: true, clock };
     entries.push({
       key,
       category,
       rev,
-      updatedAt: now,
+      updatedAt,
       device,
+      clock,
       deleted: true,
     });
   };
 
-  const s = get(userSettings);
-  for (const [key, value] of Object.entries(s)) {
-    if (key === "aiSchedule" || LOCAL_SETTING_KEYS.has(key)) continue;
-    add(`settings.${key}`, "settings", value);
+  // Settings: explicit allow-list only (never mcp*, notify scheduler/tray
+  // prefs, widget prefs, secrets or device capabilities).
+  if (settings.categories.settings.enabled) {
+    const s = get(userSettings) as unknown as Record<string, unknown>;
+    const synced = collectSyncedSettings(s);
+    for (const [key, value] of Object.entries(synced)) {
+      add(`settings.${key}`, "settings", value);
+    }
+    for (const key of Object.keys(nextMeta)) {
+      if (!key.startsWith("settings.")) continue;
+      const settingKey = key.slice("settings.".length);
+      if (
+        !isSyncedSettingKey(settingKey) ||
+        !Object.prototype.hasOwnProperty.call(s, settingKey) ||
+        s[settingKey] === undefined
+      ) {
+        remove(key, "settings");
+      }
+    }
   }
 
+  const s = get(userSettings);
   add("plan.settings", "plan", s.aiSchedule);
-  const planItems = await getAllAiScheduleItems();
+  const rawPlanItems = await getAllAiScheduleItems();
+  const compactPlanItems = compactPlanItemsForSync(rawPlanItems, now);
+  const compactIds = new Set(compactPlanItems.map((item) => item.id));
+  // Deferred: only remove compacted local plan items after the sync round
+  // succeeds, so a failed sync never changes local state.
+  const droppedPlanIds = rawPlanItems
+    .filter((item) => !compactIds.has(item.id))
+    .map((item) => item.id);
   const planIds = new Set<string>();
-  for (const item of planItems) {
+  for (const raw of compactPlanItems) {
+    const item = sanitizePlanSyncItem(raw);
+    if (!item) {
+      console.warn("[sync] plan: ongeldig lokaal item overgeslagen", raw?.id);
+      continue;
+    }
     planIds.add(`plan.${item.id}`);
     add(`plan.${item.id}`, "plan", item);
   }
@@ -380,30 +594,32 @@ async function collectLocal(
     if (
       key.startsWith("plan.") &&
       key !== "plan.settings" &&
-      !planIds.has(key) &&
-      nextMeta[key].hash !== ""
+      !planIds.has(key)
     ) {
       remove(key, "plan");
     }
   }
 
-  add("friends.state", "friends", get(friends));
+  add(
+    "friends.state",
+    "friends",
+    compactFriendsStateForSync(get(friends)) ?? get(friends),
+  );
   add("quests.state", "quests", get(quests));
   if (settings.categories.quests.enabled) {
     // Own XP-ledger segment only (`xp.ledger.<ledgerDeviceId>`); other
     // devices' segments travel back via the merged remote document, never
-    // re-emitted from here. `add()` gives the segment the same rev/hash
-    // bookkeeping and first-sync guard (updatedAt 0 for a brand-new entry
-    // on a never-synced device) as every other entry. No checkpoint
-    // collapse in v1: the whole segment is re-sent whenever it changed,
-    // and `add()` suppresses the rev bump while it is unchanged. Size risk
-    // accepted for now — at ~200 chars/entry, ~800 entries already costs
-    // ~130 chunks of the 200-chunk document budget in writeRemoteDoc, so
-    // a heavy student's ledger can eventually crowd out other categories;
-    // a migration-kind checkpoint entry is the planned escape hatch.
+    // re-emitted from here.
     const xpSegment = segmentOf(get(xpLedger), xpDeviceId);
     if (xpSegment.length > 0) {
       add(`xp.ledger.${xpDeviceId}`, "quests", xpSegment);
+    }
+  }
+  if (settings.categories.stocks.enabled) {
+    // Own trade segment plus the deterministic legacy segment (X-4). Uses the
+    // XP-ledger device id as the segment owner, same as the ledger.
+    for (const entry of getStockSyncEntries(xpDeviceId)) {
+      add(entry.key, "stocks", entry.value);
     }
   }
   add("casino.state", "casino", get(casino));
@@ -412,14 +628,18 @@ async function collectLocal(
   add(
     "calendar.overrides",
     "calendar",
-    readJson<Record<string, string>>("calendar_overrides", {}),
+    compactCalendarOverrides(
+      readJson<Record<string, unknown>>("calendar_overrides", {}),
+    ),
   );
   add("grades.combinations", "grades", loadCombinations());
   // UI caches live in localStorage, not in userSettings, but they travel in
   // the settings category so they never need a separate Settings switch.
-  for (const { syncKey, storageKey } of LOCAL_UI_CACHE_KEYS) {
+  for (const { syncKey: key, storageKey } of LOCAL_UI_CACHE_KEYS) {
+    if (!settings.categories.settings.enabled) break;
     const value = readUiCache(storageKey);
-    if (value !== null) add(syncKey, "settings", value);
+    if (value !== null) add(key, "settings", value);
+    else if (nextMeta[key]) remove(key, "settings");
   }
 
   if (settings.categories.notes.enabled) {
@@ -444,34 +664,58 @@ async function collectLocal(
   if (settings.categories.chats.enabled) {
     add("chats.state", "chats", await collectChats());
   }
+  let pruneTodosRequested = false;
   if (settings.categories.todos.enabled) {
     const allTodos = await getAllTodosIncludingTombstones();
     const prunedTodos = pruneTombstones(allTodos, now);
     if (prunedTodos.length !== allTodos.length) {
-      await replaceTodosForSync(prunedTodos);
+      // Deferred until the sync round succeeds (see droppedPlanIds).
+      pruneTodosRequested = true;
     }
     for (const entry of todosToSyncEntries(prunedTodos, device)) {
       // Mirror add(): a brand-new local entry on a device that has never
       // synced must not beat an existing remote document.
       if (firstSync && !nextMeta[entry.key]) entry.updatedAt = 0;
+      const hash = entry.deleted ? "" : stableHash(entry.value);
+      const prev = nextMeta[entry.key];
+      let clock = prev?.clock;
+      if (
+        !prev ||
+        prev.deleted !== !!entry.deleted ||
+        prev.hash !== hash ||
+        prev.rev !== entry.rev ||
+        prev.updatedAt !== entry.updatedAt ||
+        typeof clock !== "number"
+      ) {
+        clock = allocateClock();
+      }
+      entry.clock = clock;
       nextMeta[entry.key] = {
         rev: entry.rev,
         updatedAt: entry.updatedAt,
-        hash: entry.deleted ? "" : stableHash(entry.value),
+        hash,
+        clock,
+        ...(entry.deleted ? { deleted: true } : {}),
       };
       entries.push(entry);
     }
   }
 
-  return { entries, meta: nextMeta };
+  return {
+    entries,
+    meta: nextMeta,
+    droppedPlanIds,
+    pruneTodosRequested,
+  };
 }
 
-async function applyEntries(
-  entries: SyncEntry[],
-): Promise<{ ledgerConflicts: number }> {
-  const settingsPatch: Record<string, unknown> = {};
+async function applyEntries(entries: SyncEntry[]): Promise<{
+  ledgerConflicts: number;
+  stockConflicts: number;
+  skippedPlan: number;
+}> {
   let planSettings: unknown = null;
-  let planChanged = false;
+  const settingsPatchRaw: Record<string, unknown> = {};
   let friendsState: FriendsState | null = null;
   let questState: QuestState | null = null;
   let casinoState: unknown = null;
@@ -480,10 +724,11 @@ async function applyEntries(
   let aiState: AiConfig | null = null;
   let notesState: AiNotes | null = null;
   let chatsState: ChatsPayload | null = null;
-  let calendar: Record<string, string> | null = null;
+  let calendar: Record<string, unknown> | null = null;
   let gradeCombos: GradeCombination[] | null = null;
-  const planItems = await getAllAiScheduleItems();
-  const planMap = new Map(planItems.map((i) => [i.id, i]));
+  const uiCaches: Array<{ storageKey: string; value: unknown }> = [];
+  let skippedPlan = 0;
+
   // runSync already drops disabled categories before calling applyEntries.
   const todoEntries = partitionTodoSyncEntries(entries);
   // XP ledger segments (`xp.ledger.<deviceId>`, quests category): gather the
@@ -493,40 +738,61 @@ async function applyEntries(
   // mergeRemoteLedger, so a malformed segment value cannot poison the store.
   const remoteLedgerEntries: LedgerEntry[] = [];
   let hasLedgerSegments = false;
+  const stockEntries: SyncEntry[] = [];
   let ledgerConflicts = 0;
+  let stockConflicts = 0;
+
+  const planEntries = entries.filter(
+    (entry) => entry.key.startsWith("plan.") && entry.key !== "plan.settings",
+  );
+  const planMap =
+    planEntries.length > 0
+      ? new Map((await getAllAiScheduleItems()).map((i) => [i.id, i]))
+      : null;
+  let planChanged = false;
+
   for (const entry of entries) {
     if (
-      entry.category !== "quests" ||
-      !entry.key.startsWith("xp.ledger.") ||
-      entry.deleted
+      entry.category === "quests" &&
+      entry.key.startsWith("xp.ledger.") &&
+      !entry.deleted
     ) {
-      continue;
+      hasLedgerSegments = true;
+      if (Array.isArray(entry.value)) {
+        remoteLedgerEntries.push(...(entry.value as LedgerEntry[]));
+      }
     }
-    hasLedgerSegments = true;
-    if (Array.isArray(entry.value)) {
-      remoteLedgerEntries.push(...(entry.value as LedgerEntry[]));
+    if (entry.category === "stocks" && !entry.deleted) {
+      stockEntries.push(entry);
     }
   }
 
   for (const entry of entries) {
     if (entry.deleted) {
       if (entry.key.startsWith("plan.") && entry.key !== "plan.settings") {
-        planMap.delete(entry.key.slice("plan.".length));
-        planChanged = true;
+        if (planMap) {
+          planMap.delete(entry.key.slice("plan.".length));
+          planChanged = true;
+        }
       }
       continue;
     }
     if (entry.key.startsWith("settings.")) {
       const key = entry.key.slice("settings.".length);
-      if (key !== "aiSchedule" && !LOCAL_SETTING_KEYS.has(key))
-        settingsPatch[key] = entry.value;
+      if (isSyncedSettingKey(key)) settingsPatchRaw[key] = entry.value;
     } else if (entry.key === "plan.settings") {
       planSettings = entry.value;
     } else if (entry.key.startsWith("plan.")) {
-      const item = entry.value as AiScheduleItem;
-      if (item && typeof item.id === "string") {
-        planMap.set(item.id, item);
+      const clean = sanitizePlanSyncItem(entry.value);
+      if (clean && planMap) {
+        planMap.set(clean.id, clean);
         planChanged = true;
+      } else if (!clean) {
+        skippedPlan += 1;
+        console.warn(
+          "[sync] plan: ongeldig extern item overgeslagen",
+          entry.key,
+        );
       }
     } else if (entry.key === "friends.state") {
       friendsState = entry.value as FriendsState;
@@ -545,17 +811,85 @@ async function applyEntries(
     } else if (entry.key === "chats.state") {
       chatsState = entry.value as ChatsPayload;
     } else if (entry.key === "calendar.overrides") {
-      calendar = entry.value as Record<string, string>;
+      calendar =
+        entry.value && typeof entry.value === "object"
+          ? (entry.value as Record<string, unknown>)
+          : null;
     } else if (entry.key === "grades.combinations") {
       gradeCombos = entry.value as GradeCombination[];
     } else {
       // Local UI caches (ui.bronnenCurrent, ui.bronnenPath, ui.gradesUi) are
       // written straight to localStorage; they are never part of userSettings.
       const uiCache = LOCAL_UI_CACHE_KEYS.find((c) => c.syncKey === entry.key);
-      if (uiCache) applyUiCache(uiCache.storageKey, entry.value);
+      if (uiCache)
+        uiCaches.push({ storageKey: uiCache.storageKey, value: entry.value });
     }
   }
 
+  // Prepare/sanitize all values before mutating anything, so a malformed
+  // remote value cannot throw halfway through the apply.
+  const settingsPatch = filterSyncedSettingsPatch(settingsPatchRaw);
+  const safeFriends = sanitizeState(friendsState);
+  const safeQuest = questState
+    ? sanitizeQuestState(questState, new Date(trustedNowMs()))
+    : null;
+  const safeCasino = casinoState ? sanitizeCasinoState(casinoState) : null;
+  const safeCards = sanitizeGradeRevealState(cardsState);
+  const safeLetterScan = Array.isArray(letterScanState)
+    ? letterScanState.filter(
+        (d): d is Record<string, unknown> =>
+          !!d && typeof d === "object" && typeof (d as any).token === "string",
+      )
+    : null;
+
+  let aiConfigApplied: {
+    base_url: string;
+    model: string;
+    enabled: boolean;
+    provider: AiConfig["provider"];
+    use_data_access: boolean;
+    ai_notes_ai_can_edit: boolean;
+    ai_notes_use_in_chats: boolean;
+  } | null = null;
+  if (aiState && typeof aiState.model === "string" && aiState.model) {
+    aiConfigApplied = {
+      base_url: aiState.base_url || "",
+      model: aiState.model,
+      enabled: aiState.enabled === true,
+      provider: aiState.provider,
+      use_data_access: aiState.use_data_access !== false,
+      ai_notes_ai_can_edit: aiState.ai_notes_ai_can_edit !== false,
+      ai_notes_use_in_chats: aiState.ai_notes_use_in_chats !== false,
+    };
+  }
+
+  let notesWrite: { content: string; revision: number } | null = null;
+  if (notesState && typeof notesState.content === "string") {
+    const current = await getNotes();
+    if (current.content !== notesState.content) {
+      notesWrite = { content: notesState.content, revision: current.revision };
+    }
+  }
+
+  let chatsToWrite: ChatsPayload["conversations"] = [];
+  if (chatsState && Array.isArray(chatsState.conversations)) {
+    const localConversations = await dbListConversations();
+    for (const { conversation, messages } of chatsState.conversations) {
+      if (!conversation || !Array.isArray(messages)) continue;
+      const local = localConversations.find((c) => c.id === conversation.id);
+      if (!local || local.updated_at <= conversation.updated_at) {
+        chatsToWrite.push({ conversation, messages });
+      }
+    }
+  }
+
+  const todoNext =
+    todoEntries.length > 0
+      ? applySyncEntriesToTodos(getTodosSnapshot(), todoEntries)
+      : null;
+  const planNext = planChanged && planMap ? [...planMap.values()] : null;
+
+  // Non-balance mutations first.
   if (Object.keys(settingsPatch).length > 0 || planSettings) {
     userSettings.update((s) => ({
       ...s,
@@ -565,10 +899,47 @@ async function applyEntries(
         : {}),
     }));
   }
-  if (planChanged) await replaceAiScheduleItems([...planMap.values()]);
-  const safeFriends = sanitizeState(friendsState);
+  if (planNext) await replaceAiScheduleItems(planNext);
   if (safeFriends) friends.set(safeFriends);
-  if (questState) quests.set(sanitizeQuestState(questState, new Date()));
+  if (safeCasino) casino.set(safeCasino);
+  if (safeCards) gradeRevealState.set(safeCards);
+  if (safeLetterScan) {
+    letterScan.set(safeLetterScan as any);
+    try {
+      localStorage.setItem("letter_grade_scan", JSON.stringify(safeLetterScan));
+    } catch {}
+  }
+  if (aiConfigApplied) {
+    // Never sync the API key: an empty key tells the store/backend to keep
+    // the key that already exists on this device.
+    await setAiConfig(
+      "",
+      aiConfigApplied.base_url,
+      aiConfigApplied.model,
+      aiConfigApplied.enabled,
+      aiConfigApplied.provider,
+      aiConfigApplied.use_data_access,
+      aiConfigApplied.ai_notes_ai_can_edit,
+      aiConfigApplied.ai_notes_use_in_chats,
+    );
+  }
+  if (notesWrite) {
+    await saveNotes(notesWrite.content, notesWrite.revision);
+  }
+  if (calendar) {
+    writeJson("calendar_overrides", compactCalendarOverrides(calendar));
+  }
+  if (gradeCombos) saveCombinations(gradeCombos);
+  for (const { conversation, messages } of chatsToWrite) {
+    await dbPutConversation(conversation);
+    for (const message of messages) await dbAddMessage(message);
+  }
+  if (todoNext) await replaceTodosForSync(todoNext);
+  for (const cache of uiCaches) applyUiCache(cache.storageKey, cache.value);
+
+  // Balance-affecting state last, synchronously, so an earlier I/O failure
+  // cannot leave a changed wallet / stock portfolio behind.
+  if (safeQuest) quests.set(safeQuest);
   if (hasLedgerSegments) {
     // Blob first, ledger second: mergeRemoteLedger publishes the union and
     // immediately re-derives state.xp, so the blob's (possibly stale) xp
@@ -588,64 +959,24 @@ async function applyEntries(
         "[sync] xp-ledger: keten niet bevestigd (entries zijn behouden)",
       );
     }
-  } else if (questState) {
+  } else if (safeQuest) {
     // Peer sent no segments (old version): the blob applied above, but the
     // wallet this device's own ledger already proves still wins locally.
     rederiveQuestXp();
   }
-  if (casinoState) casino.set(sanitizeCasinoState(casinoState));
-  const safeCards = sanitizeGradeRevealState(cardsState);
-  if (safeCards) gradeRevealState.set(safeCards);
-  if (Array.isArray(letterScanState)) {
-    const clean = letterScanState.filter(
-      (d): d is Record<string, unknown> =>
-        !!d && typeof d === "object" && typeof (d as any).token === "string",
-    );
-    letterScan.set(clean as any);
-    try {
-      localStorage.setItem("letter_grade_scan", JSON.stringify(clean));
-    } catch {}
-  }
-  if (aiState && typeof aiState.model === "string" && aiState.model) {
-    // Never sync the API key: an empty key tells the store/backend to keep
-    // the key that already exists on this device.
-    await setAiConfig(
-      "",
-      aiState.base_url || "",
-      aiState.model,
-      aiState.enabled === true,
-      aiState.provider,
-      aiState.use_data_access !== false,
-      aiState.ai_notes_ai_can_edit !== false,
-      aiState.ai_notes_use_in_chats !== false,
-    );
-  }
-  if (notesState && typeof notesState.content === "string") {
-    const current = await getNotes();
-    if (current.content !== notesState.content) {
-      await saveNotes(notesState.content, current.revision);
-    }
-  }
-  if (calendar) writeJson("calendar_overrides", calendar);
-  if (gradeCombos) saveCombinations(gradeCombos);
-  if (chatsState && Array.isArray(chatsState.conversations)) {
-    for (const { conversation, messages } of chatsState.conversations) {
-      if (!conversation || !Array.isArray(messages)) continue;
-      const local = (await dbListConversations()).find(
-        (c) => c.id === conversation.id,
+  if (stockEntries.length > 0) {
+    // Union-merge stock trade events by trade id; XP effects are already
+    // ledger entries (`stock:<tradeId>`), so replay never pays twice.
+    const mergedStocks = mergeRemoteStockEntries(stockEntries);
+    if (mergedStocks.conflicts.length > 0) {
+      console.warn(
+        "[sync] stocks: conflicten samengevoegd",
+        mergedStocks.conflicts.map((c) => c.id),
       );
-      if (!local || local.updated_at <= conversation.updated_at) {
-        await dbPutConversation(conversation);
-        for (const message of messages) await dbAddMessage(message);
-      }
+      stockConflicts += mergedStocks.conflicts.length;
     }
   }
-  if (todoEntries.length > 0) {
-    await replaceTodosForSync(
-      applySyncEntriesToTodos(getTodosSnapshot(), todoEntries),
-    );
-  }
-  return { ledgerConflicts };
+  return { ledgerConflicts, stockConflicts, skippedPlan };
 }
 
 function syncEventRange(date: string): { start: string; end: string } {
@@ -690,6 +1021,7 @@ function parseSyncIndex(value: string | null | undefined): SyncIndex | null {
 async function readSyncIndex(personId: number): Promise<{
   index: SyncIndex | null;
   events: CalendarEvent[];
+  prefetchedDate: string | null;
 }> {
   // Check the current school year first. In the common case the profile has
   // exactly one index and scanning three years on every sync would be wasteful.
@@ -706,10 +1038,10 @@ async function readSyncIndex(personId: number): Promise<{
       .filter((index): index is SyncIndex => index !== null);
     if (indexes.length > 0) {
       indexes.sort((a, b) => b.updatedAt - a.updatedAt);
-      return { index: indexes[0], events };
+      return { index: indexes[0], events, prefetchedDate: date };
     }
   }
-  return { index: null, events: [] };
+  return { index: null, events: [], prefetchedDate: null };
 }
 
 async function writeSyncIndex(
@@ -717,10 +1049,11 @@ async function writeSyncIndex(
   date: string,
   encrypted: boolean,
   previous: CalendarEvent[],
+  now: number,
 ): Promise<void> {
   const start = new Date(`${syncIndexDates()[0]}T03:30:00`);
   const end = new Date(start.getTime() + 60_000);
-  const inhoud = `${SYNC_INDEX_PREFIX}${date}|${Date.now()}|${encrypted ? 1 : 0}`;
+  const inhoud = `${SYNC_INDEX_PREFIX}${date}|${now}|${encrypted ? 1 : 0}`;
   await createCalendarEvent({
     personId,
     start: localIso(start),
@@ -765,20 +1098,11 @@ function selfUrlOf(event: CalendarEvent): string | null {
   );
 }
 
-async function readRemoteDoc(
-  personId: number,
-  settings: SyncSettings,
-): Promise<{ doc: SyncDoc | null; events: CalendarEvent[] }> {
-  const range = syncEventRange(settings.date);
-  const events = await getCalendarEvents(
-    personId,
-    range.start,
-    range.end,
-    true,
-    true,
-  );
-  // Index events share the title but are not sync chunks; never let the
-  // chunk cleanup below delete the discovery index.
+async function decodeRemoteEventSet(events: CalendarEvent[]): Promise<{
+  doc: SyncDoc | null;
+  syncEvents: CalendarEvent[];
+  failedEncrypted: boolean;
+}> {
   const syncEvents = events.filter(
     (event) => isSyncEvent(event) && !!parseSyncChunk(event.Inhoud ?? ""),
   );
@@ -807,12 +1131,36 @@ async function readRemoteDoc(
     if (!doc && complete && chunks.some((c) => c?.encrypted))
       failedEncrypted = true;
   }
-  if (failedEncrypted) {
-    throw new Error(
-      "Sync-wachtwoord onjuist of het versleutelde document is onvolledig. Er is niets overschreven.",
-    );
+  return { doc: best, syncEvents, failedEncrypted };
+}
+
+const WRONG_PASSWORD_ERROR =
+  "Sync-wachtwoord onjuist of het versleutelde document is onvolledig. Er is niets overschreven.";
+
+async function readRemoteDoc(
+  personId: number,
+  settings: SyncSettings,
+  prefetched?: { date: string; events: CalendarEvent[] } | null,
+): Promise<{ doc: SyncDoc | null; events: CalendarEvent[] }> {
+  // The index read often already returned the whole day's events because the
+  // backend truncates datetime queries to dates. Reuse that day when it is
+  // the remote document date (avoids the double full-day read of the audit).
+  if (prefetched && prefetched.date === settings.date) {
+    const attempt = await decodeRemoteEventSet(prefetched.events);
+    if (attempt.failedEncrypted) throw new Error(WRONG_PASSWORD_ERROR);
+    if (attempt.doc) return { doc: attempt.doc, events: attempt.syncEvents };
   }
-  return { doc: best, events: syncEvents };
+  const range = syncEventRange(settings.date);
+  const events = await getCalendarEvents(
+    personId,
+    range.start,
+    range.end,
+    true,
+    true,
+  );
+  const decoded = await decodeRemoteEventSet(events);
+  if (decoded.failedEncrypted) throw new Error(WRONG_PASSWORD_ERROR);
+  return { doc: decoded.doc, events: decoded.syncEvents };
 }
 
 /**
@@ -859,6 +1207,26 @@ async function deleteAttemptedChunks(
   }
 }
 
+/** Only retry with smaller chunks when Magister rejected the chunk length. */
+function isChunkSizeError(err: unknown): boolean {
+  if (!err) return false;
+  const status = (err as { status?: unknown }).status;
+  if (status === 413) return true;
+  const text = err instanceof Error ? err.message : String(err);
+  return /inhoud|te lang|too long|payload|request entity|max(?:imum)?\s*(?:length|size)|te groot|\b413\b/i.test(
+    text,
+  );
+}
+
+function overBudgetError(
+  chunks: string[],
+  totalChars: number,
+  entries: SyncEntry[],
+): string {
+  const largest = describeLargestSyncEntries(entries);
+  return `Sync-data is te groot (${chunks.length} blokken, ${totalChars} tekens; budget ${SYNC_HARD_BUDGET_CHARS}).${largest ? ` Grootste onderdelen: ${largest}.` : ""} Zet AI-gesprekken of notities uit.`;
+}
+
 async function writeRemoteDoc(
   personId: number,
   settings: SyncSettings,
@@ -880,14 +1248,21 @@ async function writeRemoteDoc(
       key,
       payloadSize,
     );
-    if (chunks.length > MAX_CHUNKS) {
-      throw new Error(
-        `Sync-data is te groot (${chunks.length} blokken van ${payloadSize} tekens, max ${MAX_CHUNKS}). Zet AI-gesprekken of notities uit.`,
+    // Preflight the ACTUAL encoded size (including encryption overhead)
+    // before creating any appointment. Over budget never deletes the old doc.
+    const budget = measureSyncBudget(chunks);
+    if (budget.hardExceeded || chunks.length > MAX_CHUNKS) {
+      throw new Error(overBudgetError(chunks, budget.totalChars, doc.entries));
+    }
+    if (budget.softExceeded) {
+      console.warn(
+        `[sync] document nadert het budget: ${chunks.length} blokken, ${budget.totalChars} tekens`,
       );
     }
     const created: string[] = [];
     try {
       for (let i = 0; i < chunks.length; i++) {
+        touchSyncLease();
         const start = new Date(base.getTime() + i * 60_000);
         const end = new Date(start.getTime() + 60_000);
         await createCalendarEvent({
@@ -907,6 +1282,8 @@ async function writeRemoteDoc(
     } catch (err) {
       lastError = err;
       await deleteAttemptedChunks(personId, settings.date, created);
+      // Do not amplify 429/offline/auth failures with four re-encodes.
+      if (!isChunkSizeError(err)) throw err;
     }
   }
   if (lastError) throw lastError;
@@ -915,6 +1292,7 @@ async function writeRemoteDoc(
   // A failed delete leaves an older, complete document behind; readers pick
   // the newest complete document, so no data is lost.
   for (const event of existing) {
+    touchSyncLease();
     if (event.Inhoud && chunks.includes(event.Inhoud)) continue;
     const url = selfUrlOf(event);
     if (!url) continue;
@@ -927,20 +1305,41 @@ async function writeRemoteDoc(
   return chunks.length;
 }
 
-/** Pull remote changes, merge, apply and push the merged document. */
-export async function runSync(
+let consecutiveFailures = 0;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearRetryTimer(): void {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+}
+
+function scheduleRetry(personId: number, delayMs: number): void {
+  clearRetryTimer();
+  retryTimer = setTimeout(
+    () => {
+      retryTimer = null;
+      void autoSyncOnce(personId);
+    },
+    Math.max(0, delayMs),
+  );
+}
+
+async function executeSync(
   personId: number,
-  opts: { direction?: "both" | "push" | "pull" } = {},
+  direction: "both" | "push" | "pull",
 ): Promise<SyncResult> {
-  if (running) return running;
-  const direction = opts.direction ?? "both";
-  running = (async () => {
-    syncStatus.set({
-      state: "syncing",
-      message: "Synchroniseren…",
-      at: null,
-      lastResult: null,
-    });
+  syncStatus.set({
+    state: "syncing",
+    message: "Synchroniseren…",
+    at: null,
+    lastResult: null,
+    errorKind: null,
+    retryAt: null,
+    retryDelayMs: null,
+    consecutiveFailures,
+  });
+  let leaseHeld = false;
+  try {
     const settings = loadSyncSettings();
     if (!settings.enabled) throw new Error("Synchronisatie staat uit.");
     if (
@@ -951,8 +1350,18 @@ export async function runSync(
         "Kies een geldige sync-datum bij Instellingen → Synchronisatie.",
       );
     }
+    if (!(await acquireSyncLease())) {
+      throw new Error(
+        "Synchronisatie loopt al op een ander tabblad of venster. Probeer het zo opnieuw.",
+      );
+    }
+    leaseHeld = true;
+
+    // Trusted time (S-2): server Date header + persisted high-water mark,
+    // never raw device wall time. The logical clock handles conflicts.
+    const now = trustedNowMs();
     const docPrefix = `friday-${personId}`;
-    const docId = `${docPrefix}-${Date.now()}`;
+    const docId = `${docPrefix}-${now}-${newDeviceId()}`;
     const meta = loadMeta();
     const firstSync = Object.keys(meta).length === 0;
 
@@ -976,7 +1385,6 @@ export async function runSync(
       // The index describes how the *remote* document is stored. Keep the
       // local write preference untouched so turning encryption off can
       // decrypt the old document and migrate it to plaintext.
-      saveSyncSettings(settings);
     }
     if ((settings.encrypted || settings.remoteEncrypted) && !syncKey) {
       throw new Error(
@@ -985,16 +1393,19 @@ export async function runSync(
           : "Deze sync is vergrendeld. Voer je sync-wachtwoord in bij Instellingen → Synchronisatie.",
       );
     }
-    const local = await collectLocal(settings, meta, firstSync);
+    const local = await collectLocal(settings, meta, firstSync, now);
     const writeIndex =
       knownIndexDate !== settings.date ||
       !indexInfo?.index ||
       indexInfo.index.encrypted !== settings.encrypted;
     const remoteDate = settings.remoteDate || settings.date;
-    const remote = await readRemoteDoc(personId, {
-      ...settings,
-      date: remoteDate,
-    });
+    const remote = await readRemoteDoc(
+      personId,
+      { ...settings, date: remoteDate },
+      indexInfo?.prefetchedDate
+        ? { date: indexInfo.prefetchedDate, events: indexInfo.events }
+        : null,
+    );
     const remoteDoc =
       remote.doc &&
       (remote.doc.docId === docPrefix ||
@@ -1005,30 +1416,54 @@ export async function runSync(
     let merged = local.entries;
     let fromRemote: SyncEntry[] = [];
     let conflicts = 0;
-    if (remoteDoc && direction !== "push") {
-      const result = mergeEntries(local.entries, remoteDoc.entries);
+    if (remoteDoc) {
+      // Normalize remote plan values on the opaque boundary so an offset/Z
+      // string from an old client is stored as wall-clock without timezone
+      // reinterpretation and malformed items are dropped before validation.
+      const normalizedRemoteEntries: SyncEntry[] = [];
+      for (const entry of remoteDoc.entries) {
+        if (
+          !entry.deleted &&
+          entry.category === "plan" &&
+          entry.key.startsWith("plan.") &&
+          entry.key !== "plan.settings"
+        ) {
+          const clean = sanitizePlanSyncItem(entry.value);
+          if (!clean) continue;
+          normalizedRemoteEntries.push({ ...entry, value: clean });
+        } else {
+          normalizedRemoteEntries.push(entry);
+        }
+      }
+      // Push direction merges too: remote-only entries from other devices must
+      // never be dropped by "Alleen versturen".
+      const result = mergeEntries(local.entries, normalizedRemoteEntries);
       merged = result.merged;
       fromRemote = result.fromRemote;
       conflicts = result.conflicts;
-      if (fromRemote.length > 0) {
-        const applied = await applyEntries(
-          fromRemote.filter(
-            (entry) => settings.categories[entry.category]?.enabled !== false,
-          ),
-        );
-        conflicts += applied.ledgerConflicts;
-      }
+    }
+
+    // Tombstone GC (90 days), only after a complete remote read. Recent
+    // tombstones survive so stale offline upserts cannot resurrect items.
+    const pruned = pruneDeletedEntries(merged, now, TOMBSTONE_RETENTION_MS);
+    merged = pruned.entries;
+    if (pruned.prunedKeys.size > 0) {
+      fromRemote = fromRemote.filter(
+        (entry) => !pruned.prunedKeys.has(entry.key),
+      );
     }
 
     const nextMeta: SyncMeta = { ...local.meta };
+    for (const key of pruned.prunedKeys) delete nextMeta[key];
     for (const entry of merged) {
       nextMeta[entry.key] = {
         rev: entry.rev,
         updatedAt: entry.updatedAt,
         hash: entry.deleted ? "" : stableHash(entry.value),
+        ...(entry.clock != null ? { clock: entry.clock } : {}),
+        ...(entry.deleted ? { deleted: true } : {}),
       };
     }
-    saveMeta(nextMeta);
 
     let pushed = 0;
     const unchanged =
@@ -1040,7 +1475,7 @@ export async function runSync(
         docId,
         schoolYear: String(school.year),
         device: settings.deviceId,
-        updatedAt: Date.now(),
+        updatedAt: now,
         entries: merged,
       };
       pushed = await writeRemoteDoc(personId, settings, doc, remote.events);
@@ -1050,6 +1485,7 @@ export async function runSync(
           settings.date,
           settings.encrypted,
           indexInfo?.events ?? [],
+          now,
         );
       }
       // The user moved the sync date: leave no stale chunk behind.
@@ -1060,16 +1496,61 @@ export async function runSync(
       settings.remoteEncrypted = settings.encrypted;
     }
 
+    // Apply remote changes only after the push/pull round succeeded. A failed
+    // push leaves local state, balances and meta untouched.
+    let ledgerConflicts = 0;
+    let stockConflicts = 0;
+    let skippedPlan = 0;
+    if (fromRemote.length > 0) {
+      const applied = await applyEntries(
+        fromRemote.filter(
+          (entry) => settings.categories[entry.category]?.enabled !== false,
+        ),
+      );
+      ledgerConflicts = applied.ledgerConflicts;
+      stockConflicts = applied.stockConflicts;
+      skippedPlan = applied.skippedPlan;
+      conflicts += ledgerConflicts + stockConflicts;
+    }
+    // Deferred local compaction only after the sync round succeeded.
+    if (local.droppedPlanIds.length > 0) {
+      try {
+        const dropped = new Set(local.droppedPlanIds);
+        const current = await getAllAiScheduleItems();
+        const kept = current.filter((item) => !dropped.has(item.id));
+        if (kept.length !== current.length) await replaceAiScheduleItems(kept);
+      } catch (e) {
+        console.warn("[sync] plan opruimen na sync mislukt", e);
+      }
+    }
+    if (local.pruneTodosRequested) {
+      try {
+        const allTodos = await getAllTodosIncludingTombstones();
+        const pruned = pruneTombstones(allTodos, trustedNowMs());
+        if (pruned.length !== allTodos.length)
+          await replaceTodosForSync(pruned);
+      } catch (e) {
+        console.warn("[sync] todo-tombstones opruimen na sync mislukt", e);
+      }
+    }
+    saveMeta(nextMeta);
+
     const result: SyncResult = {
       pulled: fromRemote.length,
       pushed,
       conflicts,
       entries: merged.length,
     };
-    const now = Date.now();
-    settings.lastSyncAt = now;
+    if (skippedPlan > 0) {
+      console.warn(
+        `[sync] ${skippedPlan} ongeldig(e) planitem(s) overgeslagen`,
+      );
+    }
+    settings.lastSyncAt = trustedNowMs();
     settings.lastError = null;
     saveSyncSettings(settings);
+    consecutiveFailures = 0;
+    clearRetryTimer();
     syncStatus.set({
       state: "ok",
       message: `${
@@ -1079,45 +1560,126 @@ export async function runSync(
             ? "Alles is al up-to-date."
             : `Bijgewerkt: ${result.pulled} ontvangen.`
       }${conflicts > 0 ? ` ${conflicts} item(s) overschreven op basis van de nieuwste wijziging.` : ""}`,
-      at: now,
+      at: settings.lastSyncAt,
       lastResult: result,
+      errorKind: null,
+      retryAt: null,
+      retryDelayMs: null,
+      consecutiveFailures: 0,
     });
+    // S-3/S-5: open the card-XP gate and flush queued credits only after a
+    // successful sync (idempotent; the SYNC_DB_KEY event also triggers it).
+    try {
+      markXpSyncCompleted();
+    } catch (e) {
+      console.warn("[sync] XP-sync-gate openen mislukt", e);
+    }
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent(SYNC_DB_KEY));
       window.dispatchEvent(new CustomEvent("friday:ai-schedule-changed"));
     }
     return result;
-  })()
-    .catch((err) => {
-      const settings = loadSyncSettings();
-      settings.lastError = String(err);
-      // If the remote document turned out to be encrypted without a readable
-      // index, surface the password field so the user can unlock it.
-      if (/versleuteld|Sync-wachtwoord/i.test(String(err))) {
-        settings.remoteEncrypted = true;
-      }
-      saveSyncSettings(settings);
-      syncStatus.set({
-        state: "error",
-        // Waking free-tier instance (incl. empty/garbled edge responses):
-        // show the friendly Dutch message, never a raw SyntaxError.
-        message: isServerStartingError(err)
-          ? SERVER_STARTING_MESSAGE
-          : `Sync mislukt: ${err}`,
-        at: Date.now(),
-        lastResult: null,
-      });
-      throw err;
-    })
-    .finally(() => {
-      running = null;
+  } catch (err) {
+    const info = classifySyncError(err);
+    const failedAt = Date.now();
+    consecutiveFailures = info.retryable ? consecutiveFailures + 1 : 0;
+    const retryDelayMs = info.retryable
+      ? nextBackoffDelayMs(Math.max(1, consecutiveFailures))
+      : null;
+    const retryAt = retryDelayMs != null ? failedAt + retryDelayMs : null;
+    const failedSettings = loadSyncSettings();
+    failedSettings.lastError = info.message;
+    if (info.kind === "encrypted") failedSettings.remoteEncrypted = true;
+    saveSyncSettings(failedSettings);
+    syncStatus.set({
+      state: "error",
+      message: info.message,
+      at: failedAt,
+      lastResult: null,
+      errorKind: info.kind,
+      retryAt,
+      retryDelayMs,
+      consecutiveFailures,
     });
-  return running;
+    if (
+      info.retryable &&
+      retryDelayMs != null &&
+      lastPerson != null &&
+      failedSettings.enabled
+    ) {
+      scheduleRetry(lastPerson, retryDelayMs);
+    }
+    throw err;
+  } finally {
+    if (leaseHeld) releaseSyncLease();
+  }
+}
+
+/** Pull remote changes, merge, apply and push the merged document. */
+export async function runSync(
+  personId: number,
+  opts: { direction?: "both" | "push" | "pull" } = {},
+): Promise<SyncResult> {
+  const direction = opts.direction ?? "both";
+  while (running) {
+    if (runningPerson === personId && runningDirection === direction) {
+      return running;
+    }
+    const current = running;
+    try {
+      await current;
+    } catch {
+      // The previous in-flight sync failed; continue with this request.
+    }
+    if (running === current) {
+      running = null;
+      runningPerson = null;
+      runningDirection = null;
+    }
+  }
+  const task = executeSync(personId, direction);
+  running = task;
+  runningPerson = personId;
+  runningDirection = direction;
+  task
+    .finally(() => {
+      if (running === task) {
+        running = null;
+        runningPerson = null;
+        runningDirection = null;
+      }
+    })
+    .catch(() => {});
+  return task;
 }
 
 let autoTimer: ReturnType<typeof setTimeout> | null = null;
 let autoInterval: ReturnType<typeof setInterval> | null = null;
+let onlineListener: (() => void) | null = null;
 let lastPerson: number | null = null;
+
+function autoSyncAllowed(): boolean {
+  if (lastPerson == null) return false;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return false;
+  }
+  const settings = loadSyncSettings();
+  if (!settings.enabled) return false;
+  if ((settings.encrypted || settings.remoteEncrypted) && !syncKey) {
+    return false;
+  }
+  return true;
+}
+
+async function autoSyncOnce(personId: number): Promise<void> {
+  if (lastPerson !== personId) return;
+  if (!autoSyncAllowed()) return;
+  try {
+    await runSync(personId);
+  } catch {
+    // syncStatus carries the mapped Dutch error; retry timer already armed.
+  }
+}
 
 /** Debounced auto-sync after login/resume, plus a slow periodic backstop. */
 export function scheduleAutoSync(personId: number | null): void {
@@ -1126,11 +1688,7 @@ export function scheduleAutoSync(personId: number | null): void {
   if (autoTimer) clearTimeout(autoTimer);
   autoTimer = setTimeout(() => {
     if (lastPerson == null) return;
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    const settings = loadSyncSettings();
-    if (!settings.enabled) return;
-    if ((settings.encrypted || settings.remoteEncrypted) && !syncKey) return;
-    void runSync(lastPerson).catch(() => {});
+    void autoSyncOnce(lastPerson);
   }, 3000);
   if (!autoInterval) {
     autoInterval = setInterval(() => {
@@ -1141,8 +1699,20 @@ export function scheduleAutoSync(personId: number | null): void {
       if (!settings.enabled) return;
       if ((settings.encrypted || settings.remoteEncrypted) && !syncKey) return;
       if (typeof document !== "undefined" && document.hidden) return;
-      void runSync(lastPerson).catch(() => {});
+      if (retryTimer) return;
+      void autoSyncOnce(lastPerson);
     }, 10 * 60_000);
+  }
+  if (typeof window !== "undefined" && !onlineListener) {
+    onlineListener = () => {
+      if (lastPerson == null) return;
+      if (retryTimer) clearRetryTimer();
+      if (autoTimer) clearTimeout(autoTimer);
+      autoTimer = setTimeout(() => {
+        if (lastPerson != null) void autoSyncOnce(lastPerson);
+      }, 2000);
+    };
+    window.addEventListener("online", onlineListener);
   }
 }
 
@@ -1152,6 +1722,11 @@ export function stopAutoSync(): void {
   autoTimer = null;
   if (autoInterval) clearInterval(autoInterval);
   autoInterval = null;
+  clearRetryTimer();
+  if (onlineListener && typeof window !== "undefined") {
+    window.removeEventListener("online", onlineListener);
+    onlineListener = null;
+  }
   lockSync();
 }
 
@@ -1159,6 +1734,13 @@ export function stopAutoSync(): void {
 export function resetSyncMeta(): void {
   try {
     localStorage.removeItem(SYNC_META_KEY);
+  } catch {
+    // ignore
+  }
+  try {
+    const settings = loadSyncSettings();
+    settings.lastError = null;
+    saveSyncSettings(settings);
   } catch {
     // ignore
   }

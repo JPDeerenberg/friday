@@ -1,19 +1,21 @@
 //! Built-in MCP server (loopback HTTP) — the in-app transport for the MCP
 //! core in [`crate::mcp`].
 //!
-//! Hand-rolled HTTP/1.1 over a tokio `TcpListener` bound to `127.0.0.1` only
-//! (no new dependencies; see AGENTS.md §12 for the size budget). One request
-//! per connection (`Connection: close`). Routes:
+//! Hand-rolled HTTP/1.1 over a tokio `TcpListener` (no new dependencies; see
+//! AGENTS.md §12 for the size budget). Default binds `127.0.0.1:4721`; opt-in
+//! LAN mode binds `0.0.0.0:4721` with peer/Host allow-lists, Origin rejection,
+//! 32+ char token, failed-auth throttling and connection/header limits. One
+//! request per connection (`Connection: close`). Routes:
 //!
 //! - `GET /health` → `200 {"status":"ok"}`, unauthenticated (liveness probe).
 //! - `POST /mcp` → one JSON-RPC request. Auth is
 //!   `Authorization: Bearer <token>` checked against the configured token
-//!   ([`McpConfig::authorize_bearer_header`]). **Choice:** a missing/wrong
-//!   token gets HTTP `401` whose body is a JSON-RPC error `-32001`
-//!   ("unauthorized"), `id: null` when the request id could not be parsed.
-//!   A non-loopback `Host` header (DNS-rebinding defence) gets HTTP `403`
-//!   with JSON-RPC `-32002`.
-//! - everything else → `404`. Bodies over 1 MiB → `413`.
+//!   ([`McpConfig::authorize_bearer_header`]). A missing/wrong token gets HTTP
+//!   `401` (JSON-RPC `-32001`); 10 failures/min/IP → `429` for 60 s.
+//! - any `Origin` header or disallowed `Host` → `403` (CSRF/DNS-rebinding
+//!   defence; Host allow-list depends on LAN mode).
+//! - everything else → `404`. Bodies over 1 MiB → `413`; header timeout 5 s;
+//!   max 16 concurrent connections.
 //!
 //! `tools/call` authorization (scopes + `allow_write`) and audit recording
 //! reuse the `mcp` core; dispatch itself lives here because it needs the
@@ -29,20 +31,23 @@
 //! part of the `set_mcp_server` contract.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration as StdDuration, Instant};
 
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex as TokioMutex, RwLock as TokioRwLock};
+use tokio::sync::{watch, Mutex as TokioMutex, RwLock as TokioRwLock, Semaphore};
 
 use crate::client::SharedClient;
 use crate::commands::ai_notes::AiNotesState;
 use crate::commands::ai_schedule::AiScheduleState;
 use crate::mcp::{
-    authorize_tool, filter_hidden_grades, tool_def, AuditLog, McpConfig, Scope, ToolDeny,
+    authorize_tool, filter_hidden_grades, host_allowed, is_loopback_peer, is_private_peer,
+    tool_def, AuditLog, AuthThrottle, McpConfig, Scope, ToolDeny,
 };
 use crate::models::ai_schedule::{
     AiScheduleItem, AiScheduleItemType, AiScheduleSource, AiScheduleStatus, DurationSource,
@@ -52,25 +57,42 @@ pub const MCP_PORT: u16 = 4721;
 pub const MCP_ADDRESS: &str = "http://127.0.0.1:4721/mcp";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+const HEADER_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+const MIN_LAN_TOKEN_LEN: usize = 32;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerStatus {
     pub running: bool,
     pub address: String,
+    pub lan: bool,
+    pub urls: Vec<String>,
 }
 
 /// Live configuration a running (or next-to-run) server consults per request.
-/// Mutated by `update_mcp_config` without rebinding the listener.
+/// Mutated by `update_mcp_config` without rebinding the listener; changing
+/// `lan_access` rebinds instead (off: 127.0.0.1, on: 0.0.0.0).
 #[derive(Clone)]
 struct ServerConfigData {
     mcp: McpConfig,
     person_id: i64,
     opened_grade_ids: HashSet<i64>,
+    lan_access: bool,
 }
 
 impl ServerConfigData {
     fn new(token: String, allow_write: bool, person_id: i64, opened_grade_ids: Vec<i64>) -> Self {
+        Self::with_lan(token, allow_write, person_id, opened_grade_ids, false)
+    }
+
+    fn with_lan(
+        token: String,
+        allow_write: bool,
+        person_id: i64,
+        opened_grade_ids: Vec<i64>,
+        lan_access: bool,
+    ) -> Self {
         let mcp = if allow_write {
             McpConfig::with_write(token, Scope::ALL)
         } else {
@@ -80,6 +102,7 @@ impl ServerConfigData {
             mcp,
             person_id,
             opened_grade_ids: opened_grade_ids.into_iter().collect(),
+            lan_access,
         }
     }
 }
@@ -146,6 +169,9 @@ struct ServerShared {
     config: Arc<TokioRwLock<ServerConfigData>>,
     ctx: DispatchCtx,
     audit: Arc<std::sync::Mutex<AuditLog>>,
+    lan_access: bool,
+    throttle: std::sync::Mutex<AuthThrottle>,
+    conn_limit: Arc<Semaphore>,
 }
 
 struct RunningServer {
@@ -153,6 +179,7 @@ struct RunningServer {
     shutdown: watch::Sender<bool>,
     exited: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     addr: std::net::SocketAddr,
+    lan_access: bool,
 }
 
 fn global_server() -> &'static std::sync::Mutex<Option<RunningServer>> {
@@ -186,9 +213,11 @@ async fn start_server(
     config: ServerConfigData,
     port: u16,
 ) -> Result<RunningServer, String> {
-    let listener = TcpListener::bind(("127.0.0.1", port))
+    let lan_access = config.lan_access;
+    let bind_ip = if lan_access { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = TcpListener::bind((bind_ip, port))
         .await
-        .map_err(|e| format!("Kon MCP-server niet binden op 127.0.0.1:{}: {}", port, e))?;
+        .map_err(|e| format!("Kon MCP-server niet binden op {}:{}: {}", bind_ip, port, e))?;
     let addr = listener
         .local_addr()
         .map_err(|e| format!("Kon MCP-luisteradres niet bepalen: {}", e))?;
@@ -197,6 +226,9 @@ async fn start_server(
         config: config.clone(),
         ctx,
         audit: Arc::new(std::sync::Mutex::new(AuditLog::new())),
+        lan_access,
+        throttle: std::sync::Mutex::new(AuthThrottle::new()),
+        conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
     });
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (exited_tx, exited_rx) = tokio::sync::oneshot::channel::<()>();
@@ -209,6 +241,7 @@ async fn start_server(
         shutdown: shutdown_tx,
         exited: Arc::new(std::sync::Mutex::new(Some(exited_rx))),
         addr,
+        lan_access,
     })
 }
 
@@ -225,10 +258,16 @@ async fn accept_loop(
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _peer)) => {
+                    Ok((stream, peer)) => {
+                        // Cap concurrent connections; excess clients are dropped.
+                        let Ok(permit) = shared.conn_limit.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let shared = shared.clone();
                         tokio::spawn(async move {
-                            let _ = handle_connection(stream, shared).await;
+                            let _permit = permit;
+                            let _ = handle_connection(stream, shared, peer).await;
                         });
                     }
                     Err(_) => {
@@ -241,6 +280,64 @@ async fn accept_loop(
     }
 }
 
+// ─── LAN URL / address helpers ──────────────────────────────────────────────
+
+fn loopback_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
+/// Detected non-loopback private IPv4 addresses. Uses the std-only UDP route
+/// trick: connecting a UDP socket does not send packets; `local_addr()` gives
+/// the primary outbound interface address. Lists one address without adding
+/// an interface-enumeration crate (no new dependencies).
+pub fn detected_private_ipv4s() -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+        let Ok(sock) = std::net::UdpSocket::bind(("0.0.0.0", 0)) else {
+            continue;
+        };
+        if sock.connect(target).is_err() {
+            continue;
+        }
+        let Ok(local) = sock.local_addr() else {
+            continue;
+        };
+        if let IpAddr::V4(v4) = local.ip() {
+            if !v4.is_loopback()
+                && !v4.is_unspecified()
+                && (v4.is_private() || v4.is_link_local())
+                && !out.contains(&v4)
+            {
+                out.push(v4);
+            }
+        }
+    }
+    out
+}
+
+fn urls_for(port: u16, lan_access: bool) -> Vec<String> {
+    let mut urls = vec![loopback_url(port)];
+    if lan_access {
+        for ip in detected_private_ipv4s() {
+            let url = format!("http://{ip}:{port}/mcp");
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+    }
+    urls
+}
+
+fn validate_lan_token(token: &str, lan_access: bool) -> Result<(), String> {
+    if lan_access && token.trim().chars().count() < MIN_LAN_TOKEN_LEN {
+        return Err(format!(
+            "MCP-token moet minstens {} tekens zijn voor toegang via het lokale netwerk.",
+            MIN_LAN_TOKEN_LEN
+        ));
+    }
+    Ok(())
+}
+
 // ─── Tauri commands ─────────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -251,14 +348,17 @@ pub async fn set_mcp_server(
     allow_write: bool,
     person_id: i64,
     opened_grade_ids: Vec<i64>,
+    lan_access: Option<bool>,
 ) -> Result<String, String> {
     if !enabled {
         take_running().await;
         return Ok("MCP-server gestopt.".to_string());
     }
+    let lan_access = lan_access.unwrap_or(false);
     if token.trim().is_empty() {
         return Err("MCP-token is verplicht om de server te starten.".to_string());
     }
+    validate_lan_token(&token, lan_access)?;
     // Idempotent re-invoke (the frontend effect re-fires on any settings
     // change): identical config while running is a no-op, no rebind.
     {
@@ -272,47 +372,81 @@ pub async fn set_mcp_server(
             if current.mcp.allow_write() == allow_write
                 && current.person_id == person_id
                 && current.opened_grade_ids == opened_set
+                && current.lan_access == lan_access
                 && current.mcp.authorize_token(Some(&token))
             {
-                return Ok(format!("MCP-server actief: {}", MCP_ADDRESS));
+                return Ok(format!("MCP-server actief: {}", loopback_url(MCP_PORT)));
             }
         }
     }
     // Restart: an already-running listener is replaced wholesale so the new
-    // token/toggles/person take effect immediately.
+    // token/toggles/person/lan bind take effect immediately.
     take_running().await;
-    let config = ServerConfigData::new(token, allow_write, person_id, opened_grade_ids);
+    let config =
+        ServerConfigData::with_lan(token, allow_write, person_id, opened_grade_ids, lan_access);
     let running = start_server(DispatchCtx::from_app(&app), config, MCP_PORT).await?;
     let mut guard = global_server().lock().map_err(|e| e.to_string())?;
     *guard = Some(running);
-    Ok(format!("MCP-server actief: {}", MCP_ADDRESS))
+    Ok(format!("MCP-server actief: {}", loopback_url(MCP_PORT)))
 }
 
 #[tauri::command]
 pub fn get_mcp_server_status() -> McpServerStatus {
-    let running = global_server().lock().map(|g| g.is_some()).unwrap_or(false);
-    McpServerStatus {
-        running,
-        address: MCP_ADDRESS.to_string(),
+    let guard = global_server().lock().ok();
+    match guard.as_ref().and_then(|g| g.as_ref()) {
+        Some(running) => {
+            let port = running.addr.port();
+            let lan = running.lan_access;
+            McpServerStatus {
+                running: true,
+                address: loopback_url(port),
+                lan,
+                urls: urls_for(port, lan),
+            }
+        }
+        None => McpServerStatus {
+            running: false,
+            address: MCP_ADDRESS.to_string(),
+            lan: false,
+            urls: Vec::new(),
+        },
     }
 }
 
 #[tauri::command]
 pub async fn update_mcp_config(
+    app: AppHandle,
     token: String,
     allow_write: bool,
     person_id: i64,
     opened_grade_ids: Vec<i64>,
+    lan_access: Option<bool>,
 ) -> Result<(), String> {
-    // Hot-update without rebinding; no-op when the server is stopped.
-    let config = {
+    // Hot-update without rebinding, except when lan_access changes: the bind
+    // address must switch between 127.0.0.1 and 0.0.0.0, so restart the
+    // listener on the same port. No-op when the server is stopped.
+    let existing = {
         let guard = global_server().lock().map_err(|e| e.to_string())?;
-        guard.as_ref().map(|r| r.config.clone())
+        guard
+            .as_ref()
+            .map(|r| (r.config.clone(), r.addr.port(), r.lan_access))
     };
-    if let Some(config) = config {
-        *config.write().await =
-            ServerConfigData::new(token, allow_write, person_id, opened_grade_ids);
+    let Some((config, port, current_lan)) = existing else {
+        return Ok(());
+    };
+    let new_lan = lan_access.unwrap_or(current_lan);
+    validate_lan_token(&token, new_lan)?;
+    if new_lan != current_lan {
+        take_running().await;
+        let cfg =
+            ServerConfigData::with_lan(token, allow_write, person_id, opened_grade_ids, new_lan);
+        let running = start_server(DispatchCtx::from_app(&app), cfg, port).await?;
+        let mut guard = global_server().lock().map_err(|e| e.to_string())?;
+        *guard = Some(running);
+        return Ok(());
     }
+    *config.write().await =
+        ServerConfigData::with_lan(token, allow_write, person_id, opened_grade_ids, new_lan);
     Ok(())
 }
 
@@ -328,17 +462,37 @@ struct HttpRequest {
 async fn handle_connection(
     stream: tokio::net::TcpStream,
     shared: Arc<ServerShared>,
+    peer: SocketAddr,
 ) -> std::io::Result<()> {
+    let peer_allowed = if shared.lan_access {
+        is_private_peer(&peer)
+    } else {
+        is_loopback_peer(&peer)
+    };
+    if !peer_allowed {
+        // Reject before reading; public peers get 403 even with port-forwarding.
+        let body = rpc_error_body(Value::Null, -32002, "forbidden");
+        let response = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut stream = stream;
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+        return Ok(());
+    }
     let mut reader = BufReader::new(stream);
     let request = match read_request(&mut reader).await {
         Ok(Some(req)) => req,
         Ok(None) => {
-            // Peer closed without a request, or we already answered (413).
+            // Peer closed without a request, timed out, or we already answered (413).
             return Ok(());
         }
         Err(_) => return Ok(()),
     };
-    let (status, body) = route(&request, &shared).await;
+    let (status, body) = route(&request, &shared, peer.ip()).await;
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -346,12 +500,19 @@ async fn handle_connection(
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         _ => "Internal Server Error",
     };
+    let extra = if status == 429 {
+        "Retry-After: 60\r\n"
+    } else {
+        ""
+    };
     let response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         status,
         reason,
+        extra,
         body.len(),
         body
     );
@@ -361,35 +522,32 @@ async fn handle_connection(
     Ok(())
 }
 
-async fn read_request(
+async fn read_head(
     reader: &mut BufReader<tokio::net::TcpStream>,
-) -> Result<Option<HttpRequest>, std::io::Error> {
-    use tokio::time::{timeout, Duration};
+) -> Option<(String, String, HashMap<String, String>)> {
     let mut line = String::new();
-    let n = timeout(Duration::from_secs(10), reader.read_line(&mut line)).await;
-    let Ok(Ok(n)) = n else { return Ok(None) };
+    let n = reader.read_line(&mut line).await.ok()?;
     if n == 0 {
-        return Ok(None);
+        return None;
     }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let raw_path = parts.next().unwrap_or("").to_string();
     let path = raw_path.split('?').next().unwrap_or("").to_string();
     if method.is_empty() || path.is_empty() {
-        return Ok(None);
+        return None;
     }
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut header_bytes = line.len();
     loop {
         let mut hline = String::new();
-        let n = timeout(Duration::from_secs(10), reader.read_line(&mut hline)).await;
-        let Ok(Ok(n)) = n else { return Ok(None) };
+        let n = reader.read_line(&mut hline).await.ok()?;
         if n == 0 {
-            return Ok(None);
+            return None;
         }
         header_bytes += n;
         if header_bytes > MAX_HEADER_BYTES {
-            return Ok(None);
+            return None;
         }
         let trimmed = hline.trim_end();
         if trimmed.is_empty() {
@@ -399,17 +557,23 @@ async fn read_request(
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
+    Some((method, path, headers))
+}
+
+async fn read_request(
+    reader: &mut BufReader<tokio::net::TcpStream>,
+) -> Result<Option<HttpRequest>, std::io::Error> {
+    let (method, path, headers) =
+        match tokio::time::timeout(HEADER_TIMEOUT, read_head(reader)).await {
+            Ok(Some(h)) => h,
+            _ => return Ok(None),
+        };
     let mut body = Vec::new();
     if let Some(len) = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
     {
         if len > MAX_BODY_BYTES {
-            // Answered by the caller path: signal via a synthetic request is
-            // complex; instead write the 413 here and close. We do that by
-            // returning a marker request the router rejects — simpler: write
-            // directly and return None after peeking is not possible on the
-            // buffered reader, so use a dedicated sentinel path.
             return Ok(Some(HttpRequest {
                 method,
                 path: "\0too-large".to_string(),
@@ -418,7 +582,8 @@ async fn read_request(
             }));
         }
         body = vec![0u8; len];
-        if reader.read_exact(&mut body).await.is_err() {
+        let read = tokio::time::timeout(HEADER_TIMEOUT, reader.read_exact(&mut body)).await;
+        if !matches!(read, Ok(Ok(_))) {
             return Ok(None);
         }
     }
@@ -439,28 +604,54 @@ fn rpc_error_body(id: Value, code: i64, message: &str) -> String {
     .to_string()
 }
 
-async fn route(request: &HttpRequest, shared: &ServerShared) -> (u16, String) {
+async fn route(request: &HttpRequest, shared: &ServerShared, peer_ip: IpAddr) -> (u16, String) {
     if request.path == "\0too-large" {
         return (
             413,
             rpc_error_body(Value::Null, -32600, "request too large"),
         );
     }
+    // MCP clients are never browsers: any Origin header is rejected (blocks
+    // browser-based CSRF from pages on the LAN).
+    if request.headers.contains_key("origin") {
+        return (403, rpc_error_body(Value::Null, -32002, "forbidden"));
+    }
+    // DNS-rebinding defence: Host must be localhost / private IP literal /
+    // *.local (LAN on) or loopback only (LAN off).
+    if !host_allowed(
+        request.headers.get("host").map(|s| s.as_str()),
+        shared.lan_access,
+    ) {
+        return (403, rpc_error_body(Value::Null, -32002, "forbidden"));
+    }
+    let now = Instant::now();
+    let blocked = shared
+        .throttle
+        .lock()
+        .map(|mut t| t.is_blocked_at(peer_ip, now))
+        .unwrap_or(false);
+    if blocked {
+        return (
+            429,
+            rpc_error_body(
+                Value::Null,
+                -32001,
+                "too many failed authentication attempts",
+            ),
+        );
+    }
     let cfg = shared.config.read().await;
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => (200, "{\"status\":\"ok\"}".to_string()),
         ("POST", "/mcp") => {
-            // DNS-rebinding defence: only loopback Host headers pass.
-            if let Some(host) = request.headers.get("host") {
-                if !crate::mcp::validate_host_header(Some(host)) {
-                    return (403, rpc_error_body(Value::Null, -32002, "forbidden"));
-                }
-            }
             let parsed: Result<Value, _> = serde_json::from_slice(&request.body);
             let authorized = cfg
                 .mcp
                 .authorize_bearer_header(request.headers.get("authorization").map(|s| s.as_str()));
             if !authorized {
+                if let Ok(mut throttle) = shared.throttle.lock() {
+                    throttle.record_failure(peer_ip, Instant::now());
+                }
                 let (method, id) = match &parsed {
                     Ok(v) => (
                         v.get("method")
@@ -488,6 +679,9 @@ async fn route(request: &HttpRequest, shared: &ServerShared) -> (u16, String) {
                     audit.record(&tool, scope, false);
                 }
                 return (401, rpc_error_body(id, -32001, "unauthorized"));
+            }
+            if let Ok(mut throttle) = shared.throttle.lock() {
+                throttle.record_success(peer_ip);
             }
             let value = match parsed {
                 Ok(v) => v,
@@ -564,14 +758,17 @@ async fn handle_rpc_value(shared: &ServerShared, value: &Value) -> Option<Value>
                         }));
                     }
                     match dispatch_tool(&shared.ctx, &cfg, &name, &args).await {
-                        Ok(data) => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "content": [{ "type": "text", "text": serde_json::to_string(&data).unwrap_or_default() }],
-                                "isError": false,
-                            },
-                        }),
+                        Ok(data) => {
+                            let data = crate::ai::time::attach_meta(data);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": serde_json::to_string(&data).unwrap_or_default() }],
+                                    "isError": false,
+                                },
+                            })
+                        }
                         Err(e) => json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -731,6 +928,29 @@ async fn dispatch_tool(
         }
     }
     match name {
+        // ── Server/connection info (no extra scope) ──
+        "get_server_info" => dispatch_server_info(ctx, cfg).await,
+        // ── Calendar list, grades, schoolyears, assignments/absences and search tools
+        //    share the in-app AI executor (slim_calendar_item + meta + pagination +
+        //    hidden-grade filter via opened_grade_ids). ──
+        "get_calendar_events"
+        | "get_grades"
+        | "get_schoolyears"
+        | "get_assignments"
+        | "get_absences"
+        | "search_everything"
+        | "search_calendar"
+        | "search_grades"
+        | "search_messages" => {
+            let prepared = prepare_ai_tool_args(ctx, cfg, name, args).await?;
+            dispatch_via_ai_tool(ctx, cfg, name, prepared).await
+        }
+        "get_day_overview"
+        | "get_week_overview"
+        | "find_upcoming_tests"
+        | "get_unfinished_homework"
+        | "list_subjects"
+        | "list_teachers" => dispatch_overview_tool(ctx, cfg, name, args).await,
         // ── Notes (desktop ai_notes.json via the managed state) ──
         "read_notes" => Ok(crate::commands::ai_notes::ai_read_notes(ctx.notes()?).await),
         "append_note" => {
@@ -787,6 +1007,10 @@ async fn dispatch_tool(
         | "undo_last_ai_plan_change" => dispatch_schedule_tool(ctx, cfg, name, args).await,
         // ── Writes with real Magister side effects (commands/*.rs paths) ──
         "create_calendar_event" => dispatch_create_calendar_event(ctx, cfg, args).await,
+        "update_calendar_event"
+        | "delete_calendar_event"
+        | "delete_calendar_events"
+        | "undo_last_calendar_change" => dispatch_calendar_write(ctx, cfg, name, args).await,
         "send_message" => dispatch_send_message(ctx, args).await,
         "mark_messages_read" => dispatch_mark_messages_read(ctx, args).await,
         // ── Tools whose canonical Rust implementation is the AI executor ──
@@ -802,9 +1026,10 @@ async fn dispatch_tool(
 }
 
 /// Delegate to `ai::tools::execute_tool` under the locked client. The pending
-/// store is throwaway here: the three write tools this would stage
-/// (`send_message`, `mark_messages_read`, `create_calendar_event`) are
-/// intercepted before this point and execute for real.
+/// store is throwaway here: write tools that would stage a pending action
+/// (`send_message`, `mark_messages_read`, `create_calendar_event` and the
+/// calendar update/delete/undo tools) are intercepted before this point and
+/// execute for real after MCP authorization.
 async fn dispatch_via_ai_tool(
     ctx: &DispatchCtx,
     cfg: &ServerConfigData,
@@ -818,7 +1043,15 @@ async fn dispatch_via_ai_tool(
     if c.token_set.is_none() {
         return err("Niet geauthentiseerd bij Magister.");
     }
-    let result = crate::ai::tools::execute_tool(&mut c, name, &args, person_id, &pending).await;
+    let result = crate::ai::tools::execute_tool_with_opened_grades(
+        &mut c,
+        name,
+        &args,
+        person_id,
+        &pending,
+        &cfg.opened_grade_ids,
+    )
+    .await;
     if result.success {
         Ok(result.data)
     } else {
@@ -826,6 +1059,165 @@ async fn dispatch_via_ai_tool(
             .error
             .unwrap_or_else(|| "Tool-aanroep mislukt.".to_string()))
     }
+}
+
+/// Search and overview tools run through the shared AI executor with the
+/// token's scopes applied per source (outside scopes are skipped and listed
+/// in `searched.skipped`), plus the desktop notes content for search_everything.
+async fn prepare_ai_tool_args(
+    ctx: &DispatchCtx,
+    cfg: &ServerConfigData,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    if name != "search_everything" {
+        return Ok(args.clone());
+    }
+    let source_scope = |source: &str| -> Option<Scope> {
+        match source {
+            "calendar" => Some(Scope::Agenda),
+            "assignments" => Some(Scope::Huiswerk),
+            "grades" => Some(Scope::Cijfers),
+            "messages" => Some(Scope::Berichten),
+            "notes" => Some(Scope::Notities),
+            "studiewijzers" | "bronnen" | "leermiddelen" => Some(Scope::Info),
+            _ => None,
+        }
+    };
+    let all_sources = [
+        "calendar",
+        "assignments",
+        "grades",
+        "messages",
+        "notes",
+        "studiewijzers",
+        "bronnen",
+        "leermiddelen",
+    ];
+    let requested: Vec<String> = match args.get("scopes").and_then(|v| v.as_array()) {
+        Some(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| all_sources.contains(&s.as_str()))
+            .collect(),
+        None => all_sources.iter().map(|s| s.to_string()).collect(),
+    };
+    let mut allowed = Vec::new();
+    let mut skipped = Vec::new();
+    for source in requested {
+        match source_scope(&source) {
+            Some(scope) if !cfg.mcp.has_scope(scope) => skipped.push(json!({
+                "source": source,
+                "reason": format!("geen token-scope '{}'", scope.as_str()),
+            })),
+            _ => allowed.push(source),
+        }
+    }
+    let mut out = args.as_object().cloned().unwrap_or_default();
+    out.insert("scopes".to_string(), json!(allowed));
+    out.insert("_skipped_sources".to_string(), Value::Array(skipped));
+    if allowed.iter().any(|s| s == "notes") {
+        if let Ok(notes) = ctx.notes() {
+            let snapshot = crate::commands::ai_notes::ai_read_notes(notes).await;
+            if let Some(content) = snapshot.get("content").and_then(|v| v.as_str()) {
+                out.insert(
+                    "_notes_content".to_string(),
+                    Value::String(content.to_string()),
+                );
+            }
+            if let Some(updated) = snapshot.get("updated_at").and_then(|v| v.as_str()) {
+                out.insert(
+                    "_notes_updated_at".to_string(),
+                    Value::String(updated.to_string()),
+                );
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+async fn dispatch_overview_tool(
+    ctx: &DispatchCtx,
+    cfg: &ServerConfigData,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let client = require_client(ctx)?.clone();
+    let person_id = resolve_person_id(ctx, cfg).await?;
+    let schedule_items: Vec<crate::models::ai_schedule::AiScheduleItem> = match &ctx.schedule {
+        Some(schedule) => schedule.items.read().await.clone(),
+        None => Vec::new(),
+    };
+    let mut c = client.lock().await;
+    if c.token_set.is_none() {
+        return err("Niet geauthentiseerd bij Magister.");
+    }
+    let result = crate::ai::tools::execute_overview_tool(
+        &mut c,
+        name,
+        args,
+        person_id,
+        &schedule_items,
+        &crate::ai::schedule::ScheduleSettings::default(),
+        Some(&cfg.opened_grade_ids),
+    )
+    .await;
+    if result.success {
+        Ok(result.data)
+    } else {
+        Err(result
+            .error
+            .unwrap_or_else(|| "Tool-aanroep mislukt.".to_string()))
+    }
+}
+
+/// `get_server_info`: time/zone, person, current school year, granted scopes,
+/// write posture, tool count and server limits. Best-effort Magister lookups
+/// degrade to nulls when offline/unauthenticated.
+async fn dispatch_server_info(ctx: &DispatchCtx, cfg: &ServerConfigData) -> Result<Value, String> {
+    let now = crate::ai::time::now_amsterdam();
+    let iso = now.iso.clone();
+    let utc_offset = now.utc_offset.clone();
+    let pid = match resolve_person_id(ctx, cfg).await {
+        Ok(p) => p,
+        Err(_) => cfg.person_id,
+    };
+    let mut person = crate::ai::tools::person_from_profile(pid, None);
+    let mut current_schoolyear = Value::Null;
+    if pid != 0 {
+        if let Some(client) = &ctx.client {
+            if let Ok(profile) =
+                crate::client::get_with_shared(client, &format!("personen/{}", pid)).await
+            {
+                person = crate::ai::tools::person_from_profile(pid, Some(&profile));
+            }
+            let today = crate::ai::time::today_amsterdam();
+            if let Ok(data) = crate::client::get_with_shared(
+                client,
+                &format!(
+                    "leerlingen/{}/aanmeldingen?begin=2013-01-01&einde={}",
+                    pid, today
+                ),
+            )
+            .await
+            {
+                current_schoolyear = crate::ai::tools::pick_current_schoolyear(&data, &today);
+            }
+        }
+    }
+    Ok(json!({
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "tz": now.tz,
+        "now": iso,
+        "utc_offset": utc_offset,
+        "person": person,
+        "current_schoolyear": current_schoolyear,
+        "scopes_granted": cfg.mcp.scopes().iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        "write_enabled": cfg.mcp.allow_write(),
+        "tool_count": crate::mcp::TOOL_DEFS.len(),
+        "limits": crate::ai::tools::server_limits(),
+    }))
 }
 
 /// For `calculate_grade_scenario` without an explicit `grades` array, resolve
@@ -912,12 +1304,14 @@ async fn dispatch_create_calendar_event(
     cfg: &ServerConfigData,
     args: &Value,
 ) -> Result<Value, String> {
-    let start = sarg(args, "start").to_string();
-    let einde = sarg(args, "einde").to_string();
+    let start_raw = sarg(args, "start").trim();
+    let einde_raw = sarg(args, "einde").trim();
     let omschrijving = sarg(args, "omschrijving").trim().to_string();
-    if start.is_empty() || einde.is_empty() || omschrijving.is_empty() {
+    if start_raw.is_empty() || einde_raw.is_empty() || omschrijving.is_empty() {
         return err("Start, einde en omschrijving zijn verplicht.");
     }
+    let start = crate::ai::time::to_amsterdam_iso(start_raw)?;
+    let einde = crate::ai::time::to_amsterdam_iso(einde_raw)?;
     let client = require_client(ctx)?.clone();
     let person_id = resolve_person_id(ctx, cfg).await?;
     let clean = |k: &str| -> Option<String> {
@@ -949,6 +1343,35 @@ async fn dispatch_create_calendar_event(
         .await
         .map_err(|e| e.to_string())?;
     Ok(json!({ "status": "aangemaakt", "omschrijving": omschrijving }))
+}
+
+async fn dispatch_calendar_write(
+    ctx: &DispatchCtx,
+    cfg: &ServerConfigData,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let client = require_client(ctx)?.clone();
+    let person_id = resolve_person_id(ctx, cfg).await?;
+    let mut c = client.lock().await;
+    if c.token_set.is_none() {
+        return err("Niet geauthenticeerd bij Magister.");
+    }
+    match name {
+        "update_calendar_event" => {
+            crate::ai::tools::calendar_update_direct(&mut c, person_id, args).await
+        }
+        "delete_calendar_event" => {
+            crate::ai::tools::calendar_delete_direct(&mut c, person_id, args).await
+        }
+        "delete_calendar_events" => {
+            crate::ai::tools::calendar_bulk_delete_direct(&mut c, person_id, args).await
+        }
+        "undo_last_calendar_change" => {
+            crate::ai::tools::calendar_undo_direct(&mut c, person_id).await
+        }
+        _ => err(format!("Onbekende agendawrite: {}", name)),
+    }
 }
 
 async fn dispatch_send_message(ctx: &DispatchCtx, args: &Value) -> Result<Value, String> {
@@ -1099,58 +1522,6 @@ async fn dispatch_magister_read(
         }
     };
     match name {
-        "get_calendar_events" => {
-            let (def_start, def_end) = default_window();
-            let start_s = sarg(args, "start");
-            let end_s = sarg(args, "end");
-            let start = date10(if start_s.is_empty() {
-                def_start.as_str()
-            } else {
-                start_s
-            });
-            let end = date10(if end_s.is_empty() {
-                def_end.as_str()
-            } else {
-                end_s
-            });
-            let events_url = format!("personen/{}/afspraken?tot={}&van={}", person_id, end, start);
-            let absences_url =
-                format!("personen/{}/absenties?tot={}&van={}", person_id, end, start);
-            let (events_data, absences_data) =
-                tokio::try_join!(get(events_url), get(absences_url))?;
-            // Magister wraps the list in {Items:[...]} (CalendarEventsResponse,
-            // same as commands/calendar.rs) — deserializing a bare Vec here
-            // fails every calendar call with "invalid type: map".
-            let mut events: Vec<crate::models::calendar::CalendarEvent> =
-                serde_json::from_value::<crate::models::calendar::CalendarEventsResponse>(
-                    events_data,
-                )
-                .map(|r| r.items)
-                .map_err(|e| e.to_string())?;
-            let absences: Vec<crate::models::calendar::Absence> =
-                serde_json::from_value::<crate::models::calendar::AbsencesResponse>(absences_data)
-                    .map(|r| r.items)
-                    .unwrap_or_default();
-            for absence in &absences {
-                if let Some(afspraak) = &absence.afspraak {
-                    if let Some(event) = events.iter_mut().find(|e| e.id == afspraak.id) {
-                        event.merged_absence = Some(absence.clone());
-                    }
-                }
-            }
-            for event in &mut events {
-                if let Some(links) = &event.links {
-                    event.self_url = links
-                        .iter()
-                        .find(|l| l.rel == "Self")
-                        .map(|l| l.href.replace("/api/", ""));
-                }
-            }
-            // Never leak the hidden cross-device sync appointments over MCP.
-            events.retain(|e| e.omschrijving.as_deref() != Some("Friday Sync"));
-            let value = serde_json::to_value(&events).map_err(|e| e.to_string())?;
-            Ok(paginate_value(value, args))
-        }
         "get_calendar_event_detail" => {
             let id = iarg(args, "id")
                 .or_else(|| iarg(args, "event_id"))
@@ -1162,7 +1533,23 @@ async fn dispatch_magister_read(
             let mut event: crate::models::calendar::CalendarEvent =
                 serde_json::from_value(data).map_err(|e| e.to_string())?;
             event.self_url = Some(format!("personen/{}/afspraken/{}", person_id, id));
-            serde_json::to_value(&event).map_err(|e| e.to_string())
+            let mut value = serde_json::to_value(&event).map_err(|e| e.to_string())?;
+            let start_iso = crate::ai::tools::normalize_magister_event_time(&event.start);
+            let end_iso = crate::ai::tools::normalize_magister_event_time(&event.einde);
+            if let Some(obj) = value.as_object_mut() {
+                if !start_iso.is_empty() {
+                    obj.insert("start".to_string(), Value::String(start_iso.clone()));
+                    obj.insert("Start".to_string(), Value::String(start_iso.clone()));
+                    if let Some(date) = start_iso.get(0..10) {
+                        obj.insert("date".to_string(), Value::String(date.to_string()));
+                    }
+                }
+                if !end_iso.is_empty() {
+                    obj.insert("end".to_string(), Value::String(end_iso.clone()));
+                    obj.insert("Einde".to_string(), Value::String(end_iso));
+                }
+            }
+            Ok(value)
         }
         "get_grades" => {
             let top = iarg(args, "top").unwrap_or(10).clamp(1, 20);
@@ -1405,7 +1792,7 @@ async fn dispatch_magister_read(
             serde_json::to_value(&resp.items).map_err(|e| e.to_string())
         }
         "get_studiewijzers" => {
-            let now = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let now = crate::ai::time::today_amsterdam();
             let sw = get(format!(
                 "leerlingen/{}/studiewijzers?peildatum={}",
                 person_id, now
@@ -1493,16 +1880,20 @@ async fn dispatch_today_summary(
             // day client-side too): keep only items starting today.
             // Start is UTC ("...Z"); the UTC date prefix matches the
             // Amsterdam date except for late-evening edge cases.
-            let kept: Vec<Value> = arr
+            let mut kept: Vec<Value> = arr
                 .into_iter()
                 .filter(|i| i.get("Omschrijving").and_then(|v| v.as_str()) != Some("Friday Sync"))
                 .filter(|i| {
                     i.get("Start")
                         .and_then(|v| v.as_str())
-                        .map(|s| s.len() >= 10 && &s[..10] == today.as_str())
+                        .and_then(crate::ai::time::magister_time_to_amsterdam_iso)
+                        .map(|iso| iso.starts_with(&today))
                         .unwrap_or(false)
                 })
                 .collect();
+            for item in &mut kept {
+                crate::ai::tools::normalize_event_times_in_place(item);
+            }
             summary.insert("vandaag_lessen".to_string(), Value::Array(kept));
         }
     }
@@ -1569,10 +1960,7 @@ async fn dispatch_today_summary(
 // ─── AI schedule / plan tools ───────────────────────────────────────────────
 
 fn now_local_iso() -> String {
-    chrono::Local::now()
-        .naive_local()
-        .format("%Y-%m-%dT%H:%M:%S")
-        .to_string()
+    crate::ai::time::now_amsterdam_wall_iso()
 }
 
 fn item_type_from(s: &str, fallback: AiScheduleItemType) -> AiScheduleItemType {
@@ -1663,9 +2051,13 @@ fn lesson_overlap(
 }
 
 fn slot_json(slot: &crate::ai::schedule::FreeSlot) -> Value {
+    let start = crate::ai::time::naive_to_amsterdam_iso(slot.start)
+        .unwrap_or_else(|_| crate::ai::schedule::naive_to_iso(slot.start));
+    let end = crate::ai::time::naive_to_amsterdam_iso(slot.end)
+        .unwrap_or_else(|_| crate::ai::schedule::naive_to_iso(slot.end));
     json!({
-        "start": crate::ai::schedule::naive_to_iso(slot.start),
-        "end": crate::ai::schedule::naive_to_iso(slot.end),
+        "start": start,
+        "end": end,
         "minutes": (slot.end - slot.start).num_minutes().max(0),
         "date": slot.start.format("%Y-%m-%d").to_string(),
     })
@@ -1753,8 +2145,8 @@ async fn dispatch_schedule_tool(
                 return err("Titel is verplicht.");
             }
             let item_type = item_type_from(sarg(args, "item_type"), AiScheduleItemType::Custom);
-            let start = sarg(args, "start").to_string();
-            let end = sarg(args, "end").to_string();
+            let start = crate::ai::time::to_amsterdam_wall(sarg(args, "start"))?;
+            let end = crate::ai::time::to_amsterdam_wall(sarg(args, "end"))?;
             let urgency = iarg(args, "urgency").unwrap_or(3);
             if !(1..=5).contains(&urgency) {
                 return err("Urgency moet 1-5 zijn.");
@@ -1855,10 +2247,10 @@ async fn dispatch_schedule_tool(
                 item.item_type = item_type_from(v, item.item_type.clone());
             }
             if let Some(v) = args.get("start").and_then(|v| v.as_str()) {
-                item.start = v.to_string();
+                item.start = crate::ai::time::to_amsterdam_wall(v)?;
             }
             if let Some(v) = args.get("end").and_then(|v| v.as_str()) {
-                item.end = v.to_string();
+                item.end = crate::ai::time::to_amsterdam_wall(v)?;
             }
             if let Some(v) = iarg(args, "urgency") {
                 if !(1..=5).contains(&v) {
@@ -2005,6 +2397,7 @@ async fn dispatch_schedule_tool(
             if duration.num_seconds() <= 0 {
                 return err("Item heeft geen positieve duur.");
             }
+            let new_start = crate::ai::time::to_amsterdam_wall(&new_start)?;
             let new_s = crate::ai::schedule::iso_to_naive(&new_start)
                 .ok_or("Ongeldige new_start (verwacht ISO 8601).")?;
             let new_start_str = crate::ai::schedule::naive_to_iso(new_s);
@@ -2088,7 +2481,7 @@ async fn dispatch_schedule_tool(
                 return serde_json::to_value(&cloned).map_err(|e| e.to_string());
             }
             let end_dt = crate::ai::schedule::iso_to_naive(&now)
-                .unwrap_or(chrono::Local::now().naive_local())
+                .unwrap_or_else(|| crate::ai::time::now_amsterdam_naive())
                 + chrono::Duration::minutes(estimated_minutes);
             let new_item = AiScheduleItem {
                 id: format!("work-{}-manual", assignment_id),
@@ -2306,7 +2699,7 @@ mod tests {
         let mut buf = String::new();
         // Server closes after one request (Connection: close).
         let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(20),
             stream.read_to_string(&mut buf),
         )
         .await;
@@ -2329,12 +2722,22 @@ mod tests {
     }
 
     fn post_mcp(body: &str, token: Option<&str>) -> String {
+        post_mcp_host("127.0.0.1", None, body, token)
+    }
+
+    fn post_mcp_host(host: &str, origin: Option<&str>, body: &str, token: Option<&str>) -> String {
         let auth = match token {
             Some(t) => format!("Authorization: Bearer {}\r\n", t),
             None => String::new(),
         };
+        let origin_hdr = match origin {
+            Some(o) => format!("Origin: {}\r\n", o),
+            None => String::new(),
+        };
         format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\n{}{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            host,
+            origin_hdr,
             auth,
             body.len(),
             body
@@ -2444,6 +2847,1233 @@ mod tests {
         let resp = raw_http(addr, &req).await;
         let (status, _) = split_response(&resp);
         assert_eq!(status, 413);
+        stop_running(running).await;
+    }
+
+    fn lan_token() -> String {
+        "lan-test-token-0123456789abcdef0123456789".to_string()
+    }
+
+    async fn start_lan_test_server() -> (RunningServer, SocketAddr) {
+        let running = start_server(
+            DispatchCtx::default(),
+            ServerConfigData::with_lan(lan_token(), false, 0, vec![], true),
+            0,
+        )
+        .await
+        .expect("LAN test server binds on an ephemeral port");
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), running.addr.port());
+        (running, addr)
+    }
+
+    #[test]
+    fn lan_token_minimum_length() {
+        assert!(validate_lan_token("short", true).is_err());
+        assert!(validate_lan_token(&lan_token(), true).is_ok());
+        assert!(validate_lan_token("short", false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn lan_server_accepts_private_host_and_rejects_evil_host_origin_and_public_peer() {
+        let (running, addr) = start_lan_test_server().await;
+        assert!(running.addr.ip().is_unspecified(), "LAN binds 0.0.0.0");
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).to_string();
+
+        // Allowed private IP Host header over an allowed peer.
+        let resp = raw_http(
+            addr,
+            &post_mcp_host("192.168.1.50:4721", None, &body, Some(&lan_token())),
+        )
+        .await;
+        let (status, value) = split_response(&resp);
+        assert_eq!(status, 200, "value: {value}");
+        assert_eq!(value["result"]["protocolVersion"], "2025-03-26");
+
+        // Unknown hostname rejected (DNS rebinding).
+        let resp = raw_http(
+            addr,
+            &post_mcp_host("evil.example", None, &body, Some(&lan_token())),
+        )
+        .await;
+        let (status, value) = split_response(&resp);
+        assert_eq!(status, 403);
+        assert_eq!(value["error"]["code"], -32002);
+
+        // Any Origin header rejected.
+        let resp = raw_http(
+            addr,
+            &post_mcp_host(
+                "192.168.1.50:4721",
+                Some("https://evil.example"),
+                &body,
+                Some(&lan_token()),
+            ),
+        )
+        .await;
+        let (status, _) = split_response(&resp);
+        assert_eq!(status, 403);
+
+        // Bearer still required on LAN.
+        let resp = raw_http(addr, &post_mcp_host("192.168.1.50:4721", None, &body, None)).await;
+        let (status, value) = split_response(&resp);
+        assert_eq!(status, 401);
+        assert_eq!(value["error"]["code"], -32001);
+
+        // Public peers are denied before any HTTP handling (unit-level policy).
+        assert!(!is_private_peer(&"8.8.8.8:1234".parse().unwrap()));
+        stop_running(running).await;
+    }
+
+    #[tokio::test]
+    async fn rebind_changes_bind_address_between_lan_off_and_on() {
+        // Reserve an ephemeral port, then start off -> on -> off on the same port.
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let running = start_server(
+            DispatchCtx::default(),
+            ServerConfigData::new("test-token".to_string(), false, 0, vec![]),
+            port,
+        )
+        .await
+        .expect("LAN off binds loopback");
+        assert_eq!(running.addr.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+        stop_running(running).await;
+
+        let running = start_server(
+            DispatchCtx::default(),
+            ServerConfigData::with_lan(lan_token(), false, 0, vec![], true),
+            port,
+        )
+        .await
+        .expect("LAN on rebinds 0.0.0.0 on same port");
+        assert!(running.addr.ip().is_unspecified());
+        stop_running(running).await;
+
+        let running = start_server(
+            DispatchCtx::default(),
+            ServerConfigData::new("test-token".to_string(), false, 0, vec![]),
+            port,
+        )
+        .await
+        .expect("LAN off rebinds loopback on same port");
+        assert_eq!(running.addr.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+        stop_running(running).await;
+    }
+
+    #[tokio::test]
+    async fn get_server_info_returns_time_person_scopes_and_meta() {
+        let (running, addr) = start_test_server().await;
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_server_info", "arguments": {}}
+        })
+        .to_string();
+        let resp = raw_http(addr, &post_mcp(&call, Some("test-token"))).await;
+        let (status, value) = split_response(&resp);
+        assert_eq!(status, 200);
+        assert_eq!(value["result"]["isError"], false);
+        let text = value["result"]["content"][0]["text"].as_str().unwrap();
+        let data: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(data["tz"], "Europe/Amsterdam");
+        assert!(data["now"].as_str().unwrap().contains('T'));
+        assert_eq!(data["meta"]["tz"], "Europe/Amsterdam");
+        assert_eq!(data["tool_count"], 54);
+        assert_eq!(data["write_enabled"], false);
+        assert!(data["scopes_granted"].as_array().unwrap().len() >= 8);
+        assert_eq!(data["person"]["id"], 0);
+        assert!(data["limits"]["max_body_bytes"].as_u64().is_some());
+        stop_running(running).await;
+    }
+
+    #[tokio::test]
+    async fn mcp_calendar_events_uses_unified_slim_meta_shape() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/personen/123/afspraken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{
+                    "Id": 7, "Start": "2026-12-15T08:30:00", "Einde": "2026-12-15T09:20:00",
+                    "Type": 13, "Status": 2, "Vakken": [{"Naam": "Wiskunde"}],
+                    "Docenten": [{"Id": 9, "Docentcode": "JNS", "Naam": "Jan Jansen"}],
+                    "Lokalen": [{"Naam": "A101"}], "Omschrijving": "Paragraaf 3.4",
+                    "Inhoud": null, "Afgerond": false
+                }]
+            })))
+            .mount(&mock)
+            .await;
+        let mut client = crate::client::MagisterClient::new();
+        client.token_set = Some(crate::client::TokenSet {
+            access_token: "mock_access_token".to_string(),
+            id_token: "mock_id_token".to_string(),
+            refresh_token: "mock_refresh_token".to_string(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(3600),
+            api_endpoint: mock.uri(),
+            person_id: Some(123),
+            account_uuid: None,
+        });
+        let ctx = DispatchCtx {
+            client: Some(Arc::new(tokio::sync::Mutex::new(client))),
+            ..Default::default()
+        };
+        let running = start_server(
+            ctx,
+            ServerConfigData::new("test-token".to_string(), false, 0, vec![]),
+            0,
+        )
+        .await
+        .expect("server binds");
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), running.addr.port());
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_calendar_events", "arguments": {
+                "start": "2026-12-15", "end": "2026-12-15"
+            }}
+        })
+        .to_string();
+        let resp = raw_http(addr, &post_mcp(&call, Some("test-token"))).await;
+        let (status, value) = split_response(&resp);
+        assert_eq!(status, 200);
+        assert_eq!(value["result"]["isError"], false);
+        let text = value["result"]["content"][0]["text"].as_str().unwrap();
+        let data: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(data["items"][0]["date"], "2026-12-15");
+        assert_eq!(data["items"][0]["start"], "2026-12-15T08:30:00+01:00");
+        assert_eq!(data["items"][0]["end"], "2026-12-15T09:20:00+01:00");
+        assert_eq!(data["meta"]["tz"], "Europe/Amsterdam");
+        assert!(data["meta"]["now"].as_str().unwrap().contains('T'));
+        stop_running(running).await;
+    }
+
+    fn test_client_for(mock: &wiremock::MockServer, pid: i64) -> crate::client::MagisterClient {
+        let mut client = crate::client::MagisterClient::new();
+        client.token_set = Some(crate::client::TokenSet {
+            access_token: "mock_access_token".to_string(),
+            id_token: "mock_id_token".to_string(),
+            refresh_token: "mock_refresh_token".to_string(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(3600),
+            api_endpoint: mock.uri(),
+            person_id: Some(pid),
+            account_uuid: None,
+        });
+        client
+    }
+
+    async fn call_mcp_tool(addr: SocketAddr, token: &str, name: &str, arguments: Value) -> Value {
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        })
+        .to_string();
+        let resp = raw_http(addr, &post_mcp(&call, Some(token))).await;
+        let (status, value) = split_response(&resp);
+        assert_eq!(status, 200, "http status for {name}: {value}");
+        value
+    }
+
+    fn mcp_tool_data(value: &Value) -> Value {
+        assert_eq!(value["result"]["isError"], false, "tool error: {value}");
+        let text = value["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn mcp_tool_error_text(value: &Value) -> String {
+        assert_eq!(
+            value["result"]["isError"], true,
+            "expected tool error: {value}"
+        );
+        value["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn mcp_calendar_write_tools_gated_by_allow_write_and_listed_by_flag() {
+        let (read_only, addr) = start_test_server().await;
+        let list =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).to_string();
+        let resp = raw_http(addr, &post_mcp(&list, Some("test-token"))).await;
+        let (_, value) = split_response(&resp);
+        let names: Vec<&str> = value["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        for write_tool in [
+            "update_calendar_event",
+            "delete_calendar_event",
+            "delete_calendar_events",
+            "undo_last_calendar_change",
+        ] {
+            assert!(
+                !names.contains(&write_tool),
+                "{write_tool} leaked while allow_write=false"
+            );
+            let call =
+                call_mcp_tool(addr, "test-token", write_tool, json!({"id": 1, "ids": [1]})).await;
+            assert_eq!(
+                call["error"]["code"], -32002,
+                "{write_tool} must require allow_write"
+            );
+        }
+        stop_running(read_only).await;
+
+        let running = start_server(
+            DispatchCtx::default(),
+            ServerConfigData::new("test-token".to_string(), true, 0, vec![]),
+            0,
+        )
+        .await
+        .expect("write server binds");
+        let write_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), running.addr.port());
+        let resp = raw_http(write_addr, &post_mcp(&list, Some("test-token"))).await;
+        let (_, value) = split_response(&resp);
+        let tools = value["result"]["tools"].as_array().unwrap();
+        for write_tool in [
+            "update_calendar_event",
+            "delete_calendar_event",
+            "delete_calendar_events",
+            "undo_last_calendar_change",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == write_tool)
+                .unwrap_or_else(|| panic!("{write_tool} missing in write tools/list"));
+            assert_eq!(tool["annotations"]["readOnlyHint"], false);
+            assert_eq!(tool["annotations"]["destructiveHint"], true);
+            assert!(!tool["description"].as_str().unwrap_or("").is_empty());
+            assert!(tool["inputSchema"].is_object());
+        }
+        let bulk = tools
+            .iter()
+            .find(|t| t["name"] == "delete_calendar_events")
+            .unwrap();
+        assert!(bulk["inputSchema"]["properties"]["ids"].is_object());
+        assert!(bulk["inputSchema"]["properties"]["confirm"].is_object());
+        stop_running(running).await;
+    }
+
+    #[tokio::test]
+    async fn mcp_calendar_update_delete_preview_guard_and_undo_dispatch() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let mock = MockServer::start().await;
+        let personal = json!({
+            "Id": 91,
+            "Start": "2026-12-15T15:00:00",
+            "Einde": "2026-12-15T16:00:00",
+            "DuurtHeleDag": false,
+            "Omschrijving": "Mijn afspraak",
+            "Lokatie": "Thuis",
+            "Type": 1,
+            "Status": 2,
+            "InfoType": 0,
+            "Inhoud": null,
+            "Afgerond": false,
+        });
+        Mock::given(method("GET"))
+            .and(path("/personen/901/afspraken/91"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(personal.clone()))
+            .mount(&mock)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/personen/901/afspraken/91"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&mock)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/personen/901/afspraken/91"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/personen/901/afspraken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/afspraken/92"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Id": 92, "Start": "2026-12-15T08:30:00", "Einde": "2026-12-15T09:20:00",
+                "Type": 13, "Status": 2, "Omschrijving": "Wiskunde", "Vakken": [{"Naam": "Wiskunde"}],
+                "Inhoud": null, "Afgerond": false, "InfoType": 0, "DuurtHeleDag": false,
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/afspraken/93"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Id": 93, "Start": "2026-12-15T03:00:00", "Einde": "2026-12-15T03:01:00",
+                "Type": 1, "Status": 2, "Omschrijving": "Friday Sync",
+                "Inhoud": "FSY2E|chunk", "Afgerond": false, "InfoType": 6,
+                "DuurtHeleDag": false,
+            })))
+            .mount(&mock)
+            .await;
+
+        let ctx = DispatchCtx {
+            client: Some(Arc::new(tokio::sync::Mutex::new(test_client_for(
+                &mock, 901,
+            )))),
+            ..Default::default()
+        };
+        let running = start_server(
+            ctx,
+            ServerConfigData::new("test-token".to_string(), true, 901, vec![]),
+            0,
+        )
+        .await
+        .expect("server binds");
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), running.addr.port());
+
+        let updated = call_mcp_tool(
+            addr,
+            "test-token",
+            "update_calendar_event",
+            json!({"id": 91, "omschrijving": "Gewijzigd", "inhoud": "Nieuwe info"}),
+        )
+        .await;
+        let data = mcp_tool_data(&updated);
+        assert_eq!(data["status"], "gewijzigd");
+        assert_eq!(data["snapshot"]["omschrijving"], "Mijn afspraak");
+        assert_eq!(data["meta"]["tz"], "Europe/Amsterdam");
+        let puts: Vec<_> = mock
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .collect();
+        assert_eq!(puts.len(), 1);
+        let put_body: Value = serde_json::from_slice(&puts[0].body).unwrap();
+        assert_eq!(put_body["Omschrijving"], "Gewijzigd");
+        assert_eq!(put_body["InfoType"], 6);
+
+        let preview = call_mcp_tool(
+            addr,
+            "test-token",
+            "delete_calendar_events",
+            json!({"ids": [91]}),
+        )
+        .await;
+        let preview_data = mcp_tool_data(&preview);
+        assert_eq!(preview_data["status"], "preview");
+        assert_eq!(preview_data["count"], 1);
+        assert_eq!(preview_data["events"][0]["omschrijving"], "Mijn afspraak");
+        let deletes_before = mock
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method == wiremock::http::Method::DELETE)
+            .count();
+        assert_eq!(deletes_before, 0, "preview must not delete");
+
+        let deleted = call_mcp_tool(
+            addr,
+            "test-token",
+            "delete_calendar_events",
+            json!({"ids": [91], "confirm": true}),
+        )
+        .await;
+        let deleted_data = mcp_tool_data(&deleted);
+        assert_eq!(deleted_data["status"], "verwijderd");
+        assert_eq!(
+            deleted_data["snapshots"][0]["omschrijving"],
+            "Mijn afspraak"
+        );
+
+        let undo = call_mcp_tool(addr, "test-token", "undo_last_calendar_change", json!({})).await;
+        let undo_data = mcp_tool_data(&undo);
+        assert_eq!(undo_data["status"], "ongedaan_gemaakt");
+        assert_eq!(undo_data["action"], "delete");
+        assert_eq!(undo_data["count"], 1);
+        let posts: Vec<_> = mock
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method == wiremock::http::Method::POST)
+            .collect();
+        assert_eq!(posts.len(), 1);
+        let post_body: Value = serde_json::from_slice(&posts[0].body).unwrap();
+        assert_eq!(post_body["Omschrijving"], "Mijn afspraak");
+        assert_eq!(post_body["Type"], 1);
+
+        let refused_lesson = call_mcp_tool(
+            addr,
+            "test-token",
+            "delete_calendar_event",
+            json!({"id": 92}),
+        )
+        .await;
+        let lesson_err = mcp_tool_error_text(&refused_lesson);
+        assert!(lesson_err.contains("les"), "got: {lesson_err}");
+
+        let refused_sync = call_mcp_tool(
+            addr,
+            "test-token",
+            "update_calendar_event",
+            json!({"id": 93, "omschrijving": "x"}),
+        )
+        .await;
+        let sync_err = mcp_tool_error_text(&refused_sync);
+        assert!(sync_err.contains("Friday Sync"), "got: {sync_err}");
+
+        let deletes_after = mock
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method == wiremock::http::Method::DELETE)
+            .count();
+        assert_eq!(deletes_after, 1);
+        stop_running(running).await;
+    }
+
+    #[tokio::test]
+    async fn failed_auth_throttle_returns_429_after_ten_failures() {
+        let (running, addr) = start_test_server().await;
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).to_string();
+        for _ in 0..10 {
+            let resp = raw_http(addr, &post_mcp(&body, Some("wrong"))).await;
+            let (status, _) = split_response(&resp);
+            assert_eq!(status, 401);
+        }
+        // Even the correct token is blocked for 60 s now.
+        let resp = raw_http(addr, &post_mcp(&body, Some("test-token"))).await;
+        let (status, _) = split_response(&resp);
+        assert_eq!(status, 429);
+        stop_running(running).await;
+    }
+
+    fn schedule_ctx_item() -> crate::models::ai_schedule::AiScheduleItem {
+        crate::models::ai_schedule::AiScheduleItem {
+            id: "plan-1".to_string(),
+            title: "Leren".to_string(),
+            description: None,
+            item_type: crate::models::ai_schedule::AiScheduleItemType::StudyBlock,
+            start: "2026-01-12T15:00:00".to_string(),
+            end: "2026-01-12T16:00:00".to_string(),
+            status: crate::models::ai_schedule::AiScheduleStatus::Planned,
+            urgency: 3,
+            related_assignment_id: None,
+            related_calendar_event_id: None,
+            related_subject: Some("Wiskunde".to_string()),
+            estimated_minutes: Some(60),
+            duration_source: None,
+            source: crate::models::ai_schedule::AiScheduleSource::User,
+            created_at: "2026-01-01T00:00:00".to_string(),
+            updated_at: "2026-01-01T00:00:00".to_string(),
+            completed_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_schoolyear_tools_shape_chunking_and_unavailable_hints() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/leerlingen/901/aanmeldingen"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [
+                    {"Id": 77, "Naam": "2025-2026", "Begin": "2025-08-25", "Einde": "2026-07-05", "IsActief": true},
+                    {"Id": 88, "Naam": "2024-2025", "Begin": "2024-08-26", "Einde": "2025-07-06", "IsActief": false}
+                ]
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/afspraken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{
+                    "Id": 7, "Start": "2026-01-12T08:30:00", "Einde": "2026-01-12T09:20:00",
+                    "Type": 13, "Status": 2, "Vakken": [{"Naam": "Wiskunde"}],
+                    "Docenten": [{"Id": 9, "Docentcode": "JNS", "Naam": "Jan Jansen"}],
+                    "Lokalen": [{"Naam": "A101"}], "Omschrijving": "Les",
+                    "Inhoud": null, "Afgerond": false
+                }]
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/absenties"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "Items": [] })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/opdrachten"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "Items": [] })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/personen/901/aanmeldingen/77/cijfers/cijferoverzichtvooraanmelding",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "CijferVakken": [{
+                    "Vak": {"Id": 1, "Omschrijving": "Wiskunde", "Afkorting": "Wi"},
+                    "Cijfers": [{
+                        "CijferId": 11, "CijferStr": "8,0", "DatumIngevoerd": "2026-01-10",
+                        "Weging": 2, "CijferKolom": {"Titel": "Toets 1", "Weging": 2}
+                    }]
+                }]
+            })))
+            .mount(&mock)
+            .await;
+        let ctx = DispatchCtx {
+            client: Some(Arc::new(tokio::sync::Mutex::new(test_client_for(
+                &mock, 901,
+            )))),
+            ..Default::default()
+        };
+        let running = start_server(
+            ctx,
+            ServerConfigData::new("test-token".to_string(), false, 901, vec![11]),
+            0,
+        )
+        .await
+        .expect("server binds");
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), running.addr.port());
+
+        let years =
+            mcp_tool_data(&call_mcp_tool(addr, "test-token", "get_schoolyears", json!({})).await);
+        assert_eq!(years["items"].as_array().unwrap().len(), 2);
+        assert_eq!(years["items"][0]["id"], 77);
+        assert_eq!(years["items"][0]["naam"], "2025-2026");
+        assert_eq!(years["items"][0]["start"], "2025-08-25");
+        assert_eq!(years["items"][0]["einde"], "2026-07-05");
+        assert_eq!(years["items"][0]["is_current"], true);
+        assert_eq!(years["items"][1]["is_current"], false);
+        assert_eq!(years["meta"]["tz"], "Europe/Amsterdam");
+
+        let grades = mcp_tool_data(
+            &call_mcp_tool(
+                addr,
+                "test-token",
+                "get_grades",
+                json!({"schoolyear_id": 77, "top": 100}),
+            )
+            .await,
+        );
+        assert_eq!(grades["items"][0]["vak"], "Wiskunde");
+        assert_eq!(grades["items"][0]["cijfer"], "8,0");
+        assert_eq!(grades["items"][0]["id"], 11);
+        assert_eq!(grades["meta"]["source"], "schoolyear");
+
+        let calendar = mcp_tool_data(
+            &call_mcp_tool(
+                addr,
+                "test-token",
+                "get_calendar_events",
+                json!({"schoolyear_id": 77, "limit": 10}),
+            )
+            .await,
+        );
+        assert_eq!(calendar["items"].as_array().unwrap().len(), 1);
+        assert_eq!(calendar["items"][0]["date"], "2026-01-12");
+        assert_eq!(calendar["items"][0]["start"], "2026-01-12T08:30:00+01:00");
+        assert!(calendar["meta"]["chunks"].as_u64().unwrap() >= 5);
+        let calendar_requests = mock
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path() == "/personen/901/afspraken")
+            .count();
+        assert_eq!(
+            calendar_requests,
+            calendar["meta"]["chunks"].as_u64().unwrap() as usize
+        );
+
+        let assignments = mcp_tool_data(
+            &call_mcp_tool(
+                addr,
+                "test-token",
+                "get_assignments",
+                json!({"schoolyear_id": 77}),
+            )
+            .await,
+        );
+        assert_eq!(assignments["count"], 0);
+        assert!(assignments["hint"]
+            .as_str()
+            .unwrap()
+            .contains("niet beschikbaar bij jouw school"));
+        let absences = mcp_tool_data(
+            &call_mcp_tool(
+                addr,
+                "test-token",
+                "get_absences",
+                json!({"schoolyear_id": 77}),
+            )
+            .await,
+        );
+        assert_eq!(absences["count"], 0);
+        assert!(absences["hint"]
+            .as_str()
+            .unwrap()
+            .contains("niet beschikbaar bij jouw school"));
+
+        for (tool, args) in [
+            ("get_calendar_events", json!({"schoolyear_id": 999})),
+            ("get_grades", json!({"schoolyear_id": 999})),
+            ("get_assignments", json!({"schoolyear_id": 999})),
+            ("get_absences", json!({"schoolyear_id": 999})),
+        ] {
+            let data = mcp_tool_data(&call_mcp_tool(addr, "test-token", tool, args).await);
+            assert!(
+                data["hint"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("niet beschikbaar bij jouw school"),
+                "{tool}: {data}"
+            );
+        }
+        stop_running(running).await;
+    }
+
+    async fn mount_search_fixture(mock: &wiremock::MockServer) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("GET"))
+            .and(path("/leerlingen/901/aanmeldingen"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{"Id": 77, "Naam": "2025-2026", "Begin": "2025-08-25", "Einde": "2026-07-05", "IsActief": true}]
+            })))
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/afspraken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{
+                    "Id": 7, "Start": "2026-01-12T08:30:00", "Einde": "2026-01-12T09:20:00",
+                    "Type": 13, "Status": 2, "Vakken": [{"Naam": "Wiskunde"}],
+                    "Docenten": [{"Id": 9, "Docentcode": "JNS", "Naam": "Jan Jansen"}],
+                    "Lokalen": [{"Naam": "A101"}], "Omschrijving": "Wiskunde toets",
+                    "Inhoud": "Huiswerk voor hoofdstuk 3", "Opmerking": null, "Aantekening": null,
+                    "InfoType": 2, "Afgerond": false
+                }]
+            })))
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/personen/901/aanmeldingen/77/cijfers/cijferoverzichtvooraanmelding",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "CijferVakken": [{
+                    "Vak": {"Id": 1, "Omschrijving": "Wiskunde", "Afkorting": "Wi"},
+                    "Cijfers": [
+                        {"CijferId": 11, "CijferStr": "8,0", "DatumIngevoerd": "2026-01-10", "Weging": 2, "CijferKolom": {"Titel": "Toets 1"}},
+                        {"CijferId": 424242, "CijferStr": "9,9", "DatumIngevoerd": "2026-01-11", "Weging": 1, "CijferKolom": {"Titel": "Geheim"}}
+                    ]
+                }]
+            })))
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/cijfers/laatste"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [
+                    {"CijferId": 11, "CijferStr": "8,0", "DatumIngevoerd": "2026-01-10", "CijferKolom": {"Titel": "Toets 1"}},
+                    {"CijferId": 424242, "CijferStr": "9,9", "DatumIngevoerd": "2026-01-11", "CijferKolom": {"Titel": "Geheim"}}
+                ]
+            })))
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/berichten/mappen/alle"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{"Id": 1, "Naam": "Postvak IN", "Links": [{"Href": "berichten/mappen/1/berichten"}]}]
+            })))
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/berichten/mappen/1/berichten/berichten"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{
+                    "Id": 5, "Onderwerp": "Wiskunde toets",
+                    "Afzender": {"Naam": "Mevrouw Janssen"},
+                    "DatumVerzonden": "2026-01-11T10:00:00", "IsGelezen": false
+                }]
+            })))
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/leerlingen/901/studiewijzers"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{"Id": 3, "Titel": "Wiskunde planner", "Omschrijving": "Hoofdstuk 3", "Van": "2026-01-05"}]
+            })))
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/bronnen"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{"Id": 4, "Naam": "Wiskunde uitleg", "Url": "https://example.test/wis", "Datum": "2026-01-02"}]
+            })))
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/lesmateriaal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{"Id": 6, "Titel": "Wiskunde boek", "Vak": {"Omschrijving": "Wiskunde"}}]
+            })))
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/opdrachten"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{"Id": 10, "Titel": "Wiskunde werkblad", "Vak": "Wiskunde", "InleverenVoor": "2026-01-12", "Afgesloten": false}]
+            })))
+            .mount(mock)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn mcp_search_tools_notes_and_hidden_grades() {
+        use wiremock::MockServer;
+        let mock = MockServer::start().await;
+        mount_search_fixture(&mock).await;
+        let notes_dir =
+            std::env::temp_dir().join(format!("friday-mcp-notes-{}", std::process::id()));
+        let notes_state = Arc::new(crate::commands::ai_notes::AiNotesState::new(notes_dir));
+        {
+            let mut notes = notes_state.notes.write().await;
+            notes.content = "## Voorkeuren\n- Wiskunde leren in de ochtend".to_string();
+        }
+        let ctx = DispatchCtx {
+            client: Some(Arc::new(tokio::sync::Mutex::new(test_client_for(
+                &mock, 901,
+            )))),
+            notes: Some(notes_state),
+            ..Default::default()
+        };
+        let running = start_server(
+            ctx,
+            ServerConfigData::new("test-token".to_string(), false, 901, vec![11]),
+            0,
+        )
+        .await
+        .expect("server binds");
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), running.addr.port());
+
+        let cal = mcp_tool_data(
+            &call_mcp_tool(
+                addr,
+                "test-token",
+                "search_calendar",
+                json!({"query": "wiskunde", "start": "2026-01-01", "end": "2026-01-31"}),
+            )
+            .await,
+        );
+        assert_eq!(cal["hits"][0]["kind"], "calendar");
+        assert_eq!(cal["hits"][0]["date"], "2026-01-12");
+        assert_eq!(cal["searched"]["sources"][0]["name"], "calendar");
+        assert_eq!(cal["searched"]["sources"][0]["covered"], true);
+        let cal_json = serde_json::to_string(&cal).unwrap();
+        assert!(!cal_json.contains("Jan Jansen"), "teacher name leaked");
+
+        let grades = mcp_tool_data(
+            &call_mcp_tool(
+                addr,
+                "test-token",
+                "search_grades",
+                json!({"vak": "wiskunde", "schoolyear_id": 77}),
+            )
+            .await,
+        );
+        assert_eq!(grades["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(grades["hits"][0]["kind"], "grade");
+        assert!(grades["hits"][0]["title"].as_str().unwrap().contains("8,0"));
+        let grades_json = serde_json::to_string(&grades).unwrap();
+        assert!(
+            !grades_json.contains("9,9"),
+            "hidden grade leaked: {grades_json}"
+        );
+        assert!(!grades_json.contains("424242"), "hidden id leaked");
+        assert_eq!(grades["searched"]["sources"][0]["hidden_filtered"], 1);
+
+        let recent = mcp_tool_data(
+            &call_mcp_tool(addr, "test-token", "get_grades", json!({"top": 10})).await,
+        );
+        assert_eq!(recent["items"].as_array().unwrap().len(), 1);
+        let recent_json = serde_json::to_string(&recent).unwrap();
+        assert!(!recent_json.contains("9,9"));
+        assert!(recent_json.contains("8,0"));
+
+        let overview = mcp_tool_data(
+            &call_mcp_tool(
+                addr,
+                "test-token",
+                "get_full_grade_overview",
+                json!({"schoolyear_id": 77, "einde": "2026-07-05"}),
+            )
+            .await,
+        );
+        let overview_json = serde_json::to_string(&overview).unwrap();
+        assert!(
+            !overview_json.contains("9,9"),
+            "overview leaked hidden grade"
+        );
+        assert!(!overview_json.contains("424242"));
+        assert!(overview_json.contains("8,0"));
+
+        let summary =
+            mcp_tool_data(&call_mcp_tool(addr, "test-token", "get_today_summary", json!({})).await);
+        let summary_json = serde_json::to_string(&summary).unwrap();
+        assert!(!summary_json.contains("9,9"), "summary leaked hidden grade");
+        assert!(!summary_json.contains("424242"));
+        assert!(summary_json.contains("8,0"));
+
+        let messages = mcp_tool_data(
+            &call_mcp_tool(
+                addr,
+                "test-token",
+                "search_messages",
+                json!({"query": "wiskunde"}),
+            )
+            .await,
+        );
+        assert_eq!(messages["hits"][0]["kind"], "message");
+        assert_eq!(messages["hits"][0]["title"], "Wiskunde toets");
+        assert_eq!(
+            messages["searched"]["sources"][0]["server_side_search"],
+            true
+        );
+        let msg_requests = mock.received_requests().await.unwrap();
+        assert!(msg_requests.iter().any(|r| {
+            r.url.path() == "/berichten/mappen/1/berichten/berichten"
+                && r.url.query().unwrap_or("").contains("trefwoorden=wiskunde")
+        }));
+
+        let everything = mcp_tool_data(&call_mcp_tool(
+            addr,
+            "test-token",
+            "search_everything",
+            json!({
+                "query": "wiskunde",
+                "scopes": ["calendar", "grades", "messages", "notes", "studiewijzers", "bronnen", "leermiddelen"],
+                "start": "2026-01-01",
+                "end": "2026-01-31",
+                "schoolyear_id": 77
+            }),
+        )
+        .await);
+        let kinds: Vec<&str> = everything["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["kind"].as_str().unwrap())
+            .collect();
+        for kind in [
+            "calendar",
+            "grade",
+            "message",
+            "note",
+            "studiewijzer",
+            "bron",
+            "leermiddel",
+        ] {
+            assert!(kinds.contains(&kind), "missing kind {kind}: {kinds:?}");
+        }
+        let everything_json = serde_json::to_string(&everything).unwrap();
+        assert!(!everything_json.contains("9,9"));
+        assert!(!everything_json.contains("424242"));
+        assert!(everything_json.contains("8,0"));
+        assert!(everything["searched"]["sources"].as_array().unwrap().len() >= 7);
+        assert!(everything["searched"]["skipped"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let empty = mcp_tool_data(&call_mcp_tool(
+            addr,
+            "test-token",
+            "search_everything",
+            json!({"query": "onvindbaarxyz", "scopes": ["calendar"], "start": "2026-01-01", "end": "2026-01-31"}),
+        )
+        .await);
+        assert_eq!(empty["hits"].as_array().unwrap().len(), 0);
+        assert!(empty["hint"]
+            .as_str()
+            .unwrap()
+            .contains("probeer een ruimer datumbereik / ander schooljaar"));
+        stop_running(running).await;
+
+        // Fail-closed with an empty opened set: no grade value/id may leak.
+        let mock2 = MockServer::start().await;
+        mount_search_fixture(&mock2).await;
+        let ctx2 = DispatchCtx {
+            client: Some(Arc::new(tokio::sync::Mutex::new(test_client_for(
+                &mock2, 901,
+            )))),
+            ..Default::default()
+        };
+        let closed = start_server(
+            ctx2,
+            ServerConfigData::new("test-token".to_string(), false, 901, vec![]),
+            0,
+        )
+        .await
+        .expect("server binds");
+        let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), closed.addr.port());
+        let hidden = mcp_tool_data(
+            &call_mcp_tool(
+                addr2,
+                "test-token",
+                "search_grades",
+                json!({"vak": "wiskunde", "schoolyear_id": 77}),
+            )
+            .await,
+        );
+        assert_eq!(hidden["hits"].as_array().unwrap().len(), 0);
+        assert!(hidden["hint"]
+            .as_str()
+            .unwrap()
+            .contains("verborgen cijfers"));
+        let hidden_json = serde_json::to_string(&hidden).unwrap();
+        assert!(!hidden_json.contains("8,0"));
+        assert!(!hidden_json.contains("9,9"));
+        let hidden_recent = mcp_tool_data(
+            &call_mcp_tool(addr2, "test-token", "get_grades", json!({"top": 10})).await,
+        );
+        assert_eq!(hidden_recent["items"].as_array().unwrap().len(), 0);
+        let hidden_recent_json = serde_json::to_string(&hidden_recent).unwrap();
+        assert!(!hidden_recent_json.contains("8,0"));
+        assert!(!hidden_recent_json.contains("9,9"));
+        stop_running(closed).await;
+    }
+
+    #[tokio::test]
+    async fn mcp_search_everything_lists_sources_outside_token_scopes_as_skipped() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/afspraken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{
+                    "Id": 7, "Start": "2026-01-12T08:30:00", "Einde": "2026-01-12T09:20:00",
+                    "Type": 13, "Status": 2, "Vakken": [{"Naam": "Wiskunde"}],
+                    "Omschrijving": "Wiskunde les", "Inhoud": null, "Afgerond": false
+                }]
+            })))
+            .mount(&mock)
+            .await;
+        let ctx = DispatchCtx {
+            client: Some(Arc::new(tokio::sync::Mutex::new(test_client_for(
+                &mock, 901,
+            )))),
+            ..Default::default()
+        };
+        let cfg = ServerConfigData {
+            mcp: McpConfig::read_only("test-token", &[Scope::Agenda]),
+            person_id: 901,
+            opened_grade_ids: HashSet::new(),
+            lan_access: false,
+        };
+        let running = start_server(ctx, cfg, 0).await.expect("server binds");
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), running.addr.port());
+        let data = mcp_tool_data(&call_mcp_tool(
+            addr,
+            "test-token",
+            "search_everything",
+            json!({"query": "wiskunde", "scopes": ["calendar", "grades", "messages"], "start": "2026-01-01", "end": "2026-01-31"}),
+        )
+        .await);
+        let kinds: Vec<&str> = data["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"calendar"));
+        assert!(!kinds.contains(&"grade"));
+        assert!(!kinds.contains(&"message"));
+        let skipped = data["searched"]["skipped"].as_array().unwrap();
+        assert!(skipped.iter().any(|s| s["source"] == "grades"
+            && s["reason"]
+                .as_str()
+                .unwrap()
+                .contains("geen token-scope 'cijfers'")));
+        assert!(skipped.iter().any(|s| s["source"] == "messages"
+            && s["reason"]
+                .as_str()
+                .unwrap()
+                .contains("geen token-scope 'berichten'")));
+        stop_running(running).await;
+    }
+
+    #[tokio::test]
+    async fn mcp_convenience_tools_wiremock() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let mock = MockServer::start().await;
+        let events = json!({
+            "Items": [
+                {"Id": 1, "Start": "2026-12-20T08:30:00", "Einde": "2026-12-20T09:20:00", "Type": 13, "Status": 2, "InfoType": 2, "Vakken": [{"Naam": "Wiskunde"}], "Docenten": [{"Id": 1, "Docentcode": "JNS", "Naam": "Jan Jansen"}], "Omschrijving": "Wiskunde proefwerk", "Inhoud": null, "Afgerond": false},
+                {"Id": 2, "Start": "2026-01-12T08:30:00", "Einde": "2026-01-12T09:20:00", "Type": 13, "Status": 2, "InfoType": 1, "Vakken": [{"Naam": "Wiskunde"}], "Docenten": [{"Id": 2, "Docentcode": "PIET", "Naam": "Piet Pietersen"}], "Omschrijving": "Wiskunde les", "Inhoud": "Lees blz 3", "Afgerond": false},
+                {"Id": 3, "Start": "2026-01-12T10:00:00", "Einde": "2026-01-12T10:50:00", "Type": 13, "Status": 2, "InfoType": 0, "Vakken": [{"Naam": "Frans"}], "Docenten": [{"Id": 3, "Naam": "Anna Bakker"}], "Omschrijving": "Frans les", "Inhoud": null, "Afgerond": false},
+                {"Id": 4, "Start": "2026-01-12T11:00:00", "Einde": "2026-01-12T11:50:00", "Type": 13, "Status": 2, "InfoType": 2, "Vakken": [{"Naam": "Frans"}], "Docenten": [{"Id": 3, "Naam": "Anna Bakker"}], "Omschrijving": "Frans toets", "Inhoud": null, "Afgerond": false},
+                {"Id": 5, "Start": "2026-12-16T08:30:00", "Einde": "2026-12-16T09:20:00", "Type": 13, "Status": 2, "InfoType": 1, "Vakken": [{"Naam": "Engels"}], "Docenten": [{"Id": 4, "Docentcode": "BV", "Naam": "Bart de Vries"}], "Omschrijving": "Engels huiswerk", "Inhoud": "Woorden leren", "Afgerond": false}
+            ]
+        });
+        Mock::given(method("GET"))
+            .and(path("/personen/901/afspraken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(events))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/personen/901/opdrachten"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [
+                    {"Id": 10, "Titel": "Werkblad", "Vak": "Wiskunde", "InleverenVoor": "2026-01-12", "Afgesloten": false, "IngeleverdOp": null},
+                    {"Id": 11, "Titel": "Verslag", "Vak": "Frans", "InleverenVoor": "2026-12-20", "Afgesloten": false, "IngeleverdOp": null},
+                    {"Id": 12, "Titel": "Klaar", "Vak": "Duits", "InleverenVoor": "2026-12-21", "Afgesloten": true, "IngeleverdOp": null},
+                    {"Id": 13, "Titel": "Werkblad", "Vak": "Wiskunde", "InleverenVoor": "2026-12-18", "Afgesloten": false, "IngeleverdOp": null}
+                ]
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/leerlingen/901/aanmeldingen"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{"Id": 77, "Naam": "2026-2027", "Begin": "2026-08-24", "Einde": "2027-07-04", "IsActief": true}]
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/personen/901/aanmeldingen/77/cijfers/cijferoverzichtvooraanmelding",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "CijferVakken": [
+                    {"Vak": {"Id": 1, "Omschrijving": "Wiskunde", "Afkorting": "Wi"}, "Cijfers": []},
+                    {"Vak": {"Id": 2, "Omschrijving": "Frans", "Afkorting": "Fa"}, "Cijfers": []}
+                ]
+            })))
+            .mount(&mock)
+            .await;
+        let schedule = Arc::new(AiScheduleState {
+            items: Arc::new(tokio::sync::RwLock::new(vec![schedule_ctx_item()])),
+            undo: Arc::new(std::sync::Mutex::new(vec![])),
+            path: std::path::PathBuf::from("/tmp/friday-mcp-test-schedule.json"),
+        });
+        let ctx = DispatchCtx {
+            client: Some(Arc::new(tokio::sync::Mutex::new(test_client_for(
+                &mock, 901,
+            )))),
+            schedule: Some(schedule),
+            ..Default::default()
+        };
+        let running = start_server(
+            ctx,
+            ServerConfigData::new("test-token".to_string(), false, 901, vec![]),
+            0,
+        )
+        .await
+        .expect("server binds");
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), running.addr.port());
+
+        let day = mcp_tool_data(
+            &call_mcp_tool(
+                addr,
+                "test-token",
+                "get_day_overview",
+                json!({"date": "2026-01-12"}),
+            )
+            .await,
+        );
+        assert_eq!(day["date"], "2026-01-12");
+        assert_eq!(day["lessons"].as_array().unwrap().len(), 3);
+        assert_eq!(day["tests"].as_array().unwrap().len(), 1);
+        assert_eq!(day["plan_blocks"].as_array().unwrap().len(), 1);
+        assert!(day["homework"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["source"] == "calendar"));
+        assert!(day["homework"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == 10));
+        assert!(!day["free_slots"].as_array().unwrap().is_empty());
+        assert_eq!(day["meta"]["tz"], "Europe/Amsterdam");
+
+        let week = mcp_tool_data(
+            &call_mcp_tool(
+                addr,
+                "test-token",
+                "get_week_overview",
+                json!({"week_start": "2026-01-12"}),
+            )
+            .await,
+        );
+        assert_eq!(week["days"].as_array().unwrap().len(), 7);
+        assert_eq!(week["days"][0]["date"], "2026-01-12");
+        assert_eq!(week["days"][0]["lessons"].as_array().unwrap().len(), 3);
+        assert_eq!(week["days"][0]["plan_blocks"].as_array().unwrap().len(), 1);
+        assert!(week["days"][0]["homework"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == 10));
+
+        let tests = mcp_tool_data(
+            &call_mcp_tool(
+                addr,
+                "test-token",
+                "find_upcoming_tests",
+                json!({"weeks": 6}),
+            )
+            .await,
+        );
+        let tests_arr = tests["items"].as_array().unwrap();
+        assert!(tests_arr.iter().any(|t| t["vak"] == "Wiskunde"));
+        assert!(tests_arr
+            .iter()
+            .all(|t| t["confidence"].is_string() || t["confidence"].is_null()));
+        assert!(tests_arr
+            .iter()
+            .any(|t| t["omschrijving"] == "Wiskunde proefwerk"));
+
+        let hw = mcp_tool_data(
+            &call_mcp_tool(addr, "test-token", "get_unfinished_homework", json!({})).await,
+        );
+        let hw_json = serde_json::to_string(&hw).unwrap();
+        assert!(hw["count"].as_u64().unwrap() >= 3);
+        assert!(hw_json.contains("Werkblad"));
+        assert!(hw_json.contains("Verslag"));
+        assert!(hw_json.contains("Engels huiswerk"));
+        assert!(!hw_json.contains("Klaar"));
+
+        let subjects =
+            mcp_tool_data(&call_mcp_tool(addr, "test-token", "list_subjects", json!({})).await);
+        let names: Vec<&str> = subjects["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["naam"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"Wiskunde") && names.contains(&"Frans"));
+
+        let teachers =
+            mcp_tool_data(&call_mcp_tool(addr, "test-token", "list_teachers", json!({})).await);
+        let teacher_json = serde_json::to_string(&teachers).unwrap();
+        assert!(teacher_json.contains("JNS"));
+        assert!(teacher_json.contains("Bakker"));
+        assert!(!teacher_json.contains("Jan Jansen"));
+        assert!(!teacher_json.contains("Anna Bakker"));
         stop_running(running).await;
     }
 }

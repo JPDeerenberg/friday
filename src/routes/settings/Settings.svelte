@@ -97,6 +97,10 @@
   import ColorSwatchPicker from "#lib/components/ColorSwatchPicker.svelte";
   import Switch from "#lib/components/Switch.svelte";
   import SyncHealthCard from "#lib/components/SyncHealthCard.svelte";
+  import DashboardLayoutEditor from "#lib/components/settings/DashboardLayoutEditor.svelte";
+  import UpdatePrefs from "#lib/components/settings/UpdatePrefs.svelte";
+  import McpLanAccess from "#lib/components/settings/McpLanAccess.svelte";
+  import DesktopNotifier from "#lib/components/settings/DesktopNotifier.svelte";
   import LetterGradesEditor from "#lib/components/LetterGradesEditor.svelte";
   import CompensationEditor from "#lib/components/CompensationEditor.svelte";
   import TeacherNamesEditor from "#lib/components/TeacherNamesEditor.svelte";
@@ -106,7 +110,11 @@
   import IconButton from "#lib/components/IconButton.svelte";
   import PackReveal from "#lib/components/PackReveal.svelte";
   import { buildCards } from "#lib/cards.ts";
-  import { resetCollection } from "#lib/grade-reveal.ts";
+  import {
+    resetCollection,
+    resetCollectionNotice,
+    dismissResetCollectionNotice,
+  } from "#lib/grade-reveal.ts";
   import { fade, fly, slide } from "svelte/transition";
   import { onMount, onDestroy } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
@@ -146,6 +154,7 @@
     { id: "notes", label: "AI-geheugen" },
     { id: "quests", label: "XP en missies" },
     { id: "casino", label: "Blackjack-statistieken" },
+    { id: "stocks", label: "Aandelen (speelbeurs)" },
     { id: "cards", label: "Cijferkaarten en collectie" },
     { id: "ai", label: "AI-instellingen (zonder API-sleutel)" },
     { id: "letterScan", label: "Automatisch gevonden lettercijfers" },
@@ -694,7 +703,7 @@
     return [...buildCards(grades, { threshold: 5.5 }).values()];
   })();
 
-  // Two-step reset: first tap arms it, second tap (within 4s) wipes the collection.
+  // Two-step reset: first tap arms it, second tap (within 4s) hides the collection again.
   let resetArmed = $state(false);
   function armOrResetCollection() {
     if (resetArmed) {
@@ -1576,8 +1585,15 @@
       id: "mcp",
       title: "MCP (AI-agents)",
       description:
-        "Koppel een MCP-client aan Friday via de friday-mcp binary (desktop).",
+        "Koppel een AI-agent aan Friday via de ingebouwde MCP-server op dit apparaat.",
       isMcp: true,
+    },
+    {
+      id: "dashboard",
+      title: "Dashboard",
+      description:
+        "Kies welke blokken je op het dashboard ziet en in welke volgorde.",
+      settings: [],
     },
     {
       id: "widgets",
@@ -1756,7 +1772,7 @@
           id: "resetCardCollection",
           label: "Verzameling resetten",
           description:
-            "Verberg al je cijfers opnieuw en wis je kaarten, XP en prestaties op dit apparaat.",
+            "Verberg al je cijfers opnieuw en wis je kaarten en prestaties op dit apparaat. Je XP blijft behouden.",
           type: "action",
           action: armOrResetCollection,
         },
@@ -2248,6 +2264,7 @@
     <!-- Mobile: section list (master) -->
     <nav class="flex-1 min-h-0 overflow-y-auto p-3 space-y-1">
       {#each navItems as item}
+        {@const icon = sectionIcon(item.id)}
         <button
           onclick={() => selectSection(item.id)}
           class="w-full flex items-center gap-3 px-3 py-3.5 rounded-m3-md transition-all text-left border border-transparent hover:bg-surface-800/60 active:scale-[0.99]"
@@ -2255,7 +2272,9 @@
           <span
             class="text-primary-400 flex items-center justify-center w-8 h-8 rounded-m3-sm bg-primary-500/10 shrink-0"
           >
-            {@html sectionIcon(item.id)}
+            {#if icon}
+              <Icon name={icon} size={16} />
+            {/if}
           </span>
           <span class="flex-1 text-title-small text-gray-100">{item.title}</span
           >
@@ -2285,6 +2304,7 @@
       >
         <nav class="flex-1 min-h-0 py-4 px-2 space-y-1 overflow-y-auto no-scrollbar">
           {#each navItems as item}
+            {@const icon = sectionIcon(item.id)}
             <button
               onclick={() => selectSection(item.id)}
               class="w-full flex items-center gap-3 px-3 py-2.5 rounded-m3-sm text-label-large transition-all text-left {activeSection ===
@@ -2292,7 +2312,9 @@
                 ? 'bg-primary-container text-on-primary-container'
                 : 'text-gray-400 hover:bg-surface-800 hover:text-gray-200'}"
             >
-              {@html sectionIcon(item.id)}
+              {#if icon}
+                <Icon name={icon} size={16} />
+              {/if}
               <span class="truncate">{item.title}</span>
               {#if item.id === "about" && $updateStatus.status === "available"}
                 <span
@@ -3581,9 +3603,10 @@
                         De MCP-server is <b class="text-gray-300">ingebouwd in Friday</b>:
                         zet hem aan en Friday zelf beantwoordt MCP-aanroepen van
                         je AI-agent op <code>http://127.0.0.1:4721/mcp</code>
-                        (alleen op dit apparaat, nooit via internet). Werkt in de
-                        desktop- en mobiele app; de webversie heeft geen lokale
-                        server en kan dit niet aanbieden.
+                        (standaard alleen op dit apparaat; toegang via je lokale
+                        netwerk kun je hieronder aanzetten, nooit via internet).
+                        Werkt in de desktop- en mobiele app; de webversie heeft
+                        geen lokale server en kan dit niet aanbieden.
                       </p>
 
                       <div class="flex items-center justify-between gap-4">
@@ -3596,7 +3619,8 @@
                               Niet beschikbaar in de webversie — gebruik de
                               desktop- of mobiele app.
                             {:else}
-                              Start de ingebouwde server op 127.0.0.1:4721.
+                              Start de ingebouwde server (standaard
+                              127.0.0.1:4721).
                             {/if}
                           </p>
                         </div>
@@ -3705,6 +3729,8 @@
                       </div>
                     </div>
 
+                    <McpLanAccess disabled={isWeb} />
+
                     <div class="glass p-6 rounded-m3-md border-white/5 space-y-4">
                       <div>
                         <p class="text-title-small text-gray-100">
@@ -3777,6 +3803,8 @@
                       </p>
                     </div>
                   </div>
+                {:else if section.id === "dashboard"}
+                  <DashboardLayoutEditor />
                 {:else}
                   <div class="space-y-2">
                     {#if section.id === "meldingen"}
@@ -4224,6 +4252,29 @@
                         {/if}
                       {/if}
                     {/each}
+                    {#if section.id === "meldingen"}
+                      <DesktopNotifier />
+                    {/if}
+                    {#if section.id === "cijfers" && $resetCollectionNotice}
+                      <div
+                        class="glass p-4 rounded-m3-md border-emerald-400/20 flex items-center justify-between gap-3"
+                        role="status"
+                      >
+                        <p
+                          class="text-body-small text-emerald-300 flex items-center gap-2"
+                        >
+                          <Icon name="check-circle" size={14} />
+                          {$resetCollectionNotice}
+                        </p>
+                        <Button
+                          variant="text"
+                          size="sm"
+                          onclick={() => dismissResetCollectionNotice()}
+                        >
+                          Sluiten
+                        </Button>
+                      </div>
+                    {/if}
                     {#if section.id === "meldingen" && notifyTestResult}
                       <p
                         class="text-label-medium px-1 {notifyTestResult.ok
@@ -4760,6 +4811,7 @@
                   </p>
                 {/if}
               </div>
+              <UpdatePrefs />
               <div
                 class="glass p-6 rounded-m3-md border-white/5 space-y-4 hover:bg-surface-800/40 transition-all"
               >

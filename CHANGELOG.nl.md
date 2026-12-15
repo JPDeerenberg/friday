@@ -2,6 +2,24 @@
 
 Deze changelog is voor leerlingen geschreven. Nieuwe versies staan bovenaan.
 
+## 2.27.0
+
+### Nieuw
+
+- **Dashboard zelf indelen.** Kies in Instellingen → Dashboard welke blokken je ziet en in welke volgorde. Verborgen blokken halen geen gegevens meer op.
+- **Update-melding.** Bij een nieuwe versie zie je de belangrijkste wijzigingen en kun je direct bijwerken, 24 uur uitstellen of deze versie overslaan. De webversie vernieuwt met één tik.
+- **Meer MCP-tools.** Zoeken door agenda, cijfers, berichten, notities, studiewijzers, bronnen en leermiddelen, plus schooljaren, dag- en weekoverzicht en komende toetsen. Agenda-afspraken aanpassen of verwijderen kan nu ook, met bevestiging en ongedaan maken. Wie wil kan de MCP-server via het lokale netwerk bereikbaar maken (standaard uit, beveiligd).
+- **Friday's Plan sneller.** Voeg een blok toe in twee tikken meteen op een vrij tijdslot, krijg voorstellen voor toetsen, huiswerk en vrije momenten, sleep of vergroot blokken en los conflicten op met één tik. Alles is ongedaan te maken.
+- **Aandelen synchroniseren.** Je speelbeurs reist mee tussen je apparaten. Elke aan- en verkoop wordt vastgelegd, zodat XP nooit dubbel wordt uitgekeerd. "Alles" verkopen laat geen restje meer achter.
+- **Meldingen op desktop ook met de app dicht.** Installeer optioneel de kleine achtergrondservice via Instellingen → Meldingen; je krijgt dan meldingen terwijl Friday dicht is. Verborgen cijferwaarden komen nooit in een melding.
+- **Eigen iconen per instellingenonderdeel.** Elk onderdeel heeft een herkenbaar icoon.
+
+### Opgelost
+
+- **Tijdzones.** Planning, agenda en datumvelden gebruiken lokale Nederlandse tijd in plaats van UTC; een blok om 00:00 belandt op de juiste dag. Ook AI en MCP rekenen nu in Amsterdamse tijd.
+- **XP-boekhouding.** XP gaat nooit meer omhoog zonder een geldige boeking; een kaart openen die je al gecrediteerd had geeft niets extra's, ook niet na een collectie-reset ("Je XP blijft behouden").
+- **Synchronisatie.** Duidelijke Nederlandse foutmelding en een kalme herhaal-knop, klokverschil tussen apparaten botst niet meer, verwijderde items komen niet terug en gevoelige MCP-instellingen worden niet meer meegesynchroniseerd. Huiswerk behoudt voortgang, geschatte duur en de koppeling met de opdracht.
+
 ## 2.26.2
 
 - **Ingebouwde MCP-server.** Zet ‘m aan via Instellingen → MCP en je AI-agent kan Friday benaderen op dit apparaat (127.0.0.1:4721) — agenda, cijfers, berichten, huiswerk, planning en notities, alleen lezen tenzij je ook schrijftoegang aanzet. Werkt in de desktop- en mobiele app, niet in de webversie.

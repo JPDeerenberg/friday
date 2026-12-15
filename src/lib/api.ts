@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { sanitizeHtml } from "#lib/sanitize.ts";
+import { localDateKey } from "./local-date.ts";
 import {
   clearWebSession,
   loadWebSession,
@@ -1525,6 +1526,49 @@ export async function syncNotificationPreferences(
   });
 }
 
+// === Built-in MCP server (native only) ===
+export interface McpServerStatus {
+  running: boolean;
+  address: string;
+  lan: boolean;
+  urls: string[];
+}
+
+export interface McpServerConfig {
+  token: string;
+  allowWrite: boolean;
+  personId: number;
+  openedGradeIds: number[];
+  lanAccess?: boolean;
+}
+
+export async function setMcpServer(
+  params: McpServerConfig & { enabled: boolean },
+): Promise<string> {
+  return invoke("set_mcp_server", {
+    enabled: params.enabled,
+    token: params.token,
+    allowWrite: params.allowWrite,
+    personId: params.personId,
+    openedGradeIds: params.openedGradeIds,
+    lanAccess: params.lanAccess,
+  });
+}
+
+export async function updateMcpConfig(params: McpServerConfig): Promise<void> {
+  return invoke("update_mcp_config", {
+    token: params.token,
+    allowWrite: params.allowWrite,
+    personId: params.personId,
+    openedGradeIds: params.openedGradeIds,
+    lanAccess: params.lanAccess,
+  });
+}
+
+export async function getMcpServerStatus(): Promise<McpServerStatus> {
+  return invoke("get_mcp_server_status");
+}
+
 // === Export ===
 export interface ExportResult {
   success: boolean;
@@ -1604,11 +1648,11 @@ export function formatDate(date: Date | string): string {
     // Otherwise try to parse it
     const parsed = new Date(date);
     if (!isNaN(parsed.getTime())) {
-      return parsed.toISOString().split("T")[0];
+      return localDateKey(parsed);
     }
     return date;
   }
-  return date.toISOString().split("T")[0];
+  return localDateKey(date);
 }
 
 export function getWeekRange(date: Date): { start: string; end: string } {

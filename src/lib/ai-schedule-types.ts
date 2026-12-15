@@ -47,3 +47,9 @@ export interface MergedSchedule {
   magister_events: import("./types").CalendarEvent[];
   ai_items: AiScheduleItem[];
 }
+
+/** One chronological row in the day timeline (without the "now" marker). */
+export type PlanDayEntry =
+  | { kind: "lesson"; event: import("./types").CalendarEvent; sortKey: string }
+  | { kind: "ai"; item: AiScheduleItem; sortKey: string }
+  | { kind: "break"; minutes: number; start: string };
