@@ -7,9 +7,12 @@ WORKDIR /build
 # use its own crates/web-api/target (which broke the strip+COPY below).
 ENV CARGO_TARGET_DIR=/build/target
 COPY crates/magister-core crates/magister-core
+# Optional `somtoday` feature path dependency (cargo resolves the optional path
+# even in default builds; pair this COPY with the Cargo.toml change).
+COPY crates/somtoday-core crates/somtoday-core
 COPY crates/web-api crates/web-api
 WORKDIR /build/crates/web-api
-RUN cargo build --release \
+RUN cargo build --release --features somtoday \
   && strip /build/target/release/web-api
 
 # Runtime: Debian slim, NOT scratch. The builder links glibc dynamically

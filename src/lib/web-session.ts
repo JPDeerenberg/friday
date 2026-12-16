@@ -22,6 +22,7 @@ import {
 } from "./backend.ts";
 import { demoSessionTokens, isDemoMode } from "./demo-mode.ts";
 import { parseHttpDateMs } from "./trusted-time.ts";
+import { sessionProvider, setActiveProvider } from "./provider.ts";
 import type { TierA } from "./web-tier-b.ts";
 
 const DB_NAME = "friday-session";
@@ -31,6 +32,19 @@ const SESSION_KEY = "current";
 const EXPIRY_BUFFER_MS = 120_000;
 
 let dbPromise: Promise<IDBPDatabase> | null = null;
+
+/** Close the cached session IndexedDB connection (full wipe/logout). */
+export async function closeFridayDb(): Promise<void> {
+  const pending = dbPromise;
+  dbPromise = null;
+  if (!pending) return;
+  try {
+    const db = await pending;
+    db?.close();
+  } catch {
+    // Already closed/unavailable.
+  }
+}
 let backend: WebBackend | null = null;
 
 function getDb(): Promise<IDBPDatabase> {
@@ -76,7 +90,10 @@ export function photoDataUrl(b64: string | null | undefined): string | null {
 
 export async function loadWebSession(): Promise<SessionTokens | null> {
   // Demo sessions live in memory only: never read the real token store.
-  if (isDemoMode()) return demoSessionTokens();
+  if (isDemoMode()) {
+    setActiveProvider("magister");
+    return demoSessionTokens();
+  }
   try {
     const db = await getDb();
     const tokens = (await db.get(STORE_NAME, SESSION_KEY)) as
@@ -85,27 +102,44 @@ export async function loadWebSession(): Promise<SessionTokens | null> {
       !tokens ||
       typeof tokens.accessToken !== "string" ||
       typeof tokens.refreshToken !== "string"
-    )
+    ) {
+      setActiveProvider("magister");
       return null;
+    }
+    setActiveProvider(sessionProvider(tokens));
     return tokens;
   } catch {
+    setActiveProvider("magister");
     return null;
   }
 }
 
 export async function saveWebSession(tokens: SessionTokens): Promise<void> {
-  if (isDemoMode()) return;
+  if (isDemoMode()) {
+    setActiveProvider("magister");
+    return;
+  }
   const db = await getDb();
   await db.put(STORE_NAME, tokens, SESSION_KEY);
+  setActiveProvider(sessionProvider(tokens));
 }
 
 export async function clearWebSession(): Promise<void> {
-  if (isDemoMode()) return;
+  if (isDemoMode()) {
+    setActiveProvider("magister");
+    return;
+  }
   try {
     const db = await getDb();
     await db.delete(STORE_NAME, SESSION_KEY);
+    // Close the cached connection so a full logout/wipe can delete the DB
+    // immediately instead of waiting for this connection to close.
+    db.close();
+    dbPromise = null;
   } catch {
     // Clearing must never fail logout.
+  } finally {
+    setActiveProvider("magister");
   }
 }
 
@@ -170,9 +204,7 @@ export function noteServerDateMs(ms: number | null | undefined): void {
 }
 
 /** Record a response `Date` header value (see backend.ts apiFetch). */
-export function noteServerDateHeader(
-  value: string | null | undefined,
-): void {
+export function noteServerDateHeader(value: string | null | undefined): void {
   noteServerDateMs(parseHttpDateMs(value));
 }
 
@@ -324,7 +356,7 @@ async function doRefresh(used: SessionTokens): Promise<SessionTokens> {
   });
 }
 
-function mustRefresh(tokens: SessionTokens): Promise<SessionTokens> {
+export function mustRefresh(tokens: SessionTokens): Promise<SessionTokens> {
   if (!refreshInFlight) {
     refreshInFlight = doRefresh(tokens).finally(() => {
       refreshInFlight = null;
@@ -332,6 +364,9 @@ function mustRefresh(tokens: SessionTokens): Promise<SessionTokens> {
   }
   return refreshInFlight;
 }
+
+/** Named alias for callers (e.g. Somtoday data ops) needing a forced refresh. */
+export const forceRefreshWebSession = mustRefresh;
 
 /** TierA adapter over the stored session, for all Tier-B functions. */
 export function sessionTierA(): TierA {

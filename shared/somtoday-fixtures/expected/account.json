@@ -1,0 +1,45 @@
+{
+  "Groep": [
+    {
+      "Links": null,
+      "Naam": "h4b",
+      "Privileges": [
+        {
+          "AccessType": ["Read"],
+          "Naam": "berichtenBekijkenAan"
+        },
+        {
+          "AccessType": [],
+          "Naam": "cijfersBekijkenAan"
+        },
+        {
+          "AccessType": ["Read"],
+          "Naam": "huiswerkBekijkenAan"
+        },
+        {
+          "AccessType": ["Read"],
+          "Naam": "mobieleAppAan"
+        },
+        {
+          "AccessType": ["Read"],
+          "Naam": "roosterBekijkenAan"
+        }
+      ]
+    }
+  ],
+  "Persoon": {
+    "Achternaam": "Voorbeeld",
+    "GeboorteAchternaam": null,
+    "Geboortedatum": "2010-04-12",
+    "GeboortenaamTussenvoegsel": null,
+    "GebruikGeboortenaam": false,
+    "Id": 1000001,
+    "OfficieleAchternaam": "Voorbeeld",
+    "OfficieleTussenvoegsels": null,
+    "OfficieleVoornamen": null,
+    "Roepnaam": "Fien",
+    "Tussenvoegsel": "van",
+    "Voorletters": "F."
+  },
+  "UuId": "account-uuid-0001"
+}

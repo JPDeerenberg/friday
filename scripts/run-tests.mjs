@@ -59,6 +59,7 @@ const HOOK_FILES = new Set([
   "src/lib/notify-adapters.test.ts",
   "src/lib/demo/demo.test.ts",
   "src/lib/plan-ics.test.ts",
+  "src/lib/somtoday-data.test.ts",
 ]);
 
 function parseArgs(argv) {

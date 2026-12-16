@@ -1,5 +1,6 @@
 <script lang="ts">
   import { isLoggedIn, currentPage } from "#lib/stores.ts";
+  import { capabilities } from "#lib/provider.ts";
   import { springIn } from "#lib/motion.ts";
   import LoadingIndicator from "#lib/components/LoadingIndicator.svelte";
   import Login from "./login/Login.svelte";
@@ -34,7 +35,11 @@
   let ActivePage = $state<any>(null);
 
   $effect(() => {
-    const page = $currentPage in pageLoaders ? $currentPage : "dashboard";
+    const allowed = $capabilities.pages;
+    const page =
+      $currentPage in pageLoaders && allowed.includes($currentPage)
+        ? $currentPage
+        : "dashboard";
 
     if (componentCache[page]) {
       ActivePage = componentCache[page];

@@ -55,6 +55,7 @@
   } from "#lib/widget-snapshot-writer.ts";
   import { earnedXp } from "#lib/quests.ts";
   import { gradeRevealState } from "#lib/grade-reveal.ts";
+  import { capabilities } from "#lib/provider.ts";
 
   const widgetMap: Record<
     DashboardWidgetId,
@@ -90,6 +91,7 @@
   const widgetContext = $derived({
     demo: isDemoMode(),
     gamesEnabled: $userSettings.gamesEnabled !== false,
+    allowedWidgets: $capabilities.widgets,
   });
   const layout = $derived(sanitizeLayout($userSettings.dashboardLayout));
   const visible = $derived(visibleWidgets(layout, widgetContext));
@@ -162,10 +164,12 @@
     }
 
     const ws = get(userSettings);
+    const caps = get(capabilities);
     const currentLayout = sanitizeLayout(ws.dashboardLayout);
     const needs = visibleNeeds(currentLayout, {
       demo: isDemoMode(),
       gamesEnabled: ws.gamesEnabled !== false,
+      allowedWidgets: caps.widgets,
     });
     const needsKey = needs.length > 0 ? needs.join("-") : "none";
     const cacheKey = `dashboard_${pid}_${needsKey}`;
@@ -201,42 +205,48 @@
       nextSchoolDayDate = data.nextSchoolDayDate;
       weekStats = data.weekStats;
       lastDashboardSuccessAt = Date.now();
-      try {
-        // Widget sections are gated by Instellingen → Widgets. Grades stay
-        // off unless explicitly enabled (and then only opened grade ids —
-        // the builder + collector both fail closed on unrevealed grades).
-        void (async () => {
-          if (ws.widgetTodos !== false) {
-            try {
-              await loadTodos();
-            } catch {}
-          }
-          void writeWidgetSnapshot(
-            collectWidgetSnapshotInput({
-              lessons: ws.widgetLessons === false ? undefined : data.heroEvents,
-              homeworkDue:
-                ws.widgetHomework === false
-                  ? undefined
-                  : data.tomorrowAssignments,
-              todos: ws.widgetTodos === false ? undefined : get(todos),
-              grades: data.latestGrades,
-              openedGradeIds: get(gradeRevealState).opened,
-              showGradesInWidgets: ws.widgetGrades === true,
-              quests: ws.widgetXp === false ? null : get(quests),
-              level:
-                ws.widgetXp === false
-                  ? null
-                  : levelInfo(
-                      earnedXp(
-                        get(quests),
-                        entriesForSeason(get(xpLedger), get(quests).season),
-                      ),
-                    ).level,
-            }),
-          );
-        })();
-      } catch {
-        // Widget-snapshot is best-effort; never break the dashboard load.
+      // Widget snapshots and local todo state are native/provider-specific
+      // features; Somtoday (and any provider without the capability) never
+      // touches the Rust snapshot writer or todo fetcher.
+      if (caps.features.widgetSnapshots) {
+        try {
+          // Widget sections are gated by Instellingen → Widgets. Grades stay
+          // off unless explicitly enabled (and then only opened grade ids —
+          // the builder + collector both fail closed on unrevealed grades).
+          void (async () => {
+            if (ws.widgetTodos !== false) {
+              try {
+                await loadTodos();
+              } catch {}
+            }
+            void writeWidgetSnapshot(
+              collectWidgetSnapshotInput({
+                lessons:
+                  ws.widgetLessons === false ? undefined : data.heroEvents,
+                homeworkDue:
+                  ws.widgetHomework === false
+                    ? undefined
+                    : data.tomorrowAssignments,
+                todos: ws.widgetTodos === false ? undefined : get(todos),
+                grades: data.latestGrades,
+                openedGradeIds: get(gradeRevealState).opened,
+                showGradesInWidgets: ws.widgetGrades === true,
+                quests: ws.widgetXp === false ? null : get(quests),
+                level:
+                  ws.widgetXp === false
+                    ? null
+                    : levelInfo(
+                        earnedXp(
+                          get(quests),
+                          entriesForSeason(get(xpLedger), get(quests).season),
+                        ),
+                      ).level,
+              }),
+            );
+          })();
+        } catch {
+          // Widget-snapshot is best-effort; never break the dashboard load.
+        }
       }
     } finally {
       loadingEvents = false;
@@ -391,7 +401,9 @@
       <div class="grid grid-cols-1 gap-5 md:grid-cols-2">
         {#each visible as id, i (id)}
           {@const Widget = widgetMap[id]}
-          <Widget {...widgetProps} delay={i * 60} />
+          {#if Widget}
+            <Widget {...widgetProps} delay={i * 60} />
+          {/if}
         {/each}
       </div>
     {/if}

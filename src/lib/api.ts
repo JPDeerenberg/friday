@@ -1,17 +1,26 @@
 import { invoke } from "@tauri-apps/api/core";
+import { get } from "svelte/store";
 import { sanitizeHtml } from "#lib/sanitize.ts";
 import { localDateKey } from "./local-date.ts";
 import {
   clearWebSession,
+  isExpiredLocal,
   loadWebSession,
+  mustRefresh,
   sessionTierA,
   webBackend,
   webRequest,
   webRequestBytes,
 } from "./web-session.ts";
+import {
+  activeProvider,
+  sessionProvider,
+  setActiveProvider,
+} from "./provider.ts";
+import { getSomtodaySessionSummary } from "./somtoday-api.ts";
+import { studentIdToPersonId } from "./somtoday-web.ts";
 import * as tierB from "./web-tier-b.ts";
 import {
-  clearOffline,
   clearRangeProgress,
   hasFile,
   isOfflineEnabled,
@@ -39,13 +48,16 @@ import {
   mergeAssignmentsById,
   type AttachmentPrefetchStatus,
 } from "./offline-policy.ts";
+import { forgetHiddenGrade, restoreHiddenGrades } from "./hidden-grades.ts";
 import {
-  clearGradeMemory,
-  forgetHiddenGrade,
-  restoreHiddenGrades,
-} from "./hidden-grades.ts";
-import { assertServerOnline, type SessionTokens } from "./backend.ts";
+  assertServerOnline,
+  WebApiError,
+  withServerStartingRetry,
+  type SessionTokens,
+} from "./backend.ts";
+import { recordSomtodayOperationError } from "./error-log.ts";
 import { isDemoMode } from "./demo-mode.ts";
+import { wipeAllLocalData } from "./wipe-all.ts";
 import type { DownloadOutcome } from "./attachments.ts";
 import { registerTeacherNames } from "./teachers.ts";
 import { normalizeSyncHealth, type SyncHealth } from "./sync-health.ts";
@@ -94,6 +106,70 @@ export function isWebBuild(): boolean {
   );
 }
 
+/** Active provider is Somtoday (Magister stays the default everywhere). */
+function somtodayActive(): boolean {
+  return get(activeProvider) === "somtoday";
+}
+
+const SOMTODAY_READONLY_ERROR = "Deze Somtoday-koppeling is alleen-lezen.";
+const SOMTODAY_UNSUPPORTED_ERROR =
+  "Dit onderdeel is niet beschikbaar voor Somtoday.";
+
+function somtodayUnsupported(): never {
+  throw new Error(SOMTODAY_UNSUPPORTED_ERROR);
+}
+
+export type SomtodayOp =
+  | "account"
+  | "schoolyears"
+  | "grades"
+  | "recent_grades"
+  | "calendar"
+  | "absences"
+  | "message_folders"
+  | "messages"
+  | "message";
+
+/**
+ * One Somtoday read-only op. Desktop invokes the Rust `somtoday_call` command;
+ * web calls `POST /somtoday/call` with the browser-held Somtoday session,
+ * refreshing once before an expired call and retrying once on a stale-token
+ * 401 (same lifecycle as Magister's `webRequest`). Never touches Magister
+ * tokens or the Magister proxy.
+ */
+export async function somtodayCall<T>(
+  op: SomtodayOp,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  if (!somtodayActive()) somtodayUnsupported();
+  const web = isWebBuild();
+  try {
+    if (web) {
+      return await withServerStartingRetry(async () => {
+        let tokens = await loadWebSession();
+        if (!tokens || sessionProvider(tokens) !== "somtoday")
+          throw new WebApiError(401, "Niet ingelogd met Somtoday.");
+        if (isExpiredLocal(tokens)) tokens = await mustRefresh(tokens);
+        try {
+          return await webBackend().somtodayCall<T>(tokens, op, args);
+        } catch (e) {
+          if (e instanceof WebApiError && e.status === 401) {
+            const fresh = await mustRefresh(tokens);
+            return await webBackend().somtodayCall<T>(fresh, op, args);
+          }
+          throw e;
+        }
+      });
+    }
+    return await invoke<T>("somtoday_call", { op, args });
+  } catch (e) {
+    recordSomtodayOperationError("somtoday", op, e, {
+      source: web ? "web-call" : "desktop-call",
+    });
+    throw e;
+  }
+}
+
 /** Stored web session or a Dutch "not logged in" error. */
 async function wtokens(): Promise<SessionTokens> {
   const t = await loadWebSession();
@@ -113,8 +189,10 @@ function afterWrite<T>(p: Promise<T>): Promise<T> {
 }
 
 /** Schrijfacties nooit stil in een wachtrij: bij een open breaker meteen
- *  een Nederlandse melding, zodat de gebruiker weet dat niets is verstuurd. */
+ *  een Nederlandse melding, zodat de gebruiker weet dat niets is verstuurd.
+ *  Somtoday is read-only: every write rejects with a safe Dutch error. */
 function guardWrite(): void {
+  if (somtodayActive()) throw new Error(SOMTODAY_READONLY_ERROR);
   assertServerOnline();
 }
 
@@ -190,6 +268,13 @@ function sanitizeCalendarEvent(event: CalendarEvent): CalendarEvent {
   return event;
 }
 
+function sanitizeAbsence(absence: Absence): Absence {
+  if (absence && typeof absence.Omschrijving === "string") {
+    absence.Omschrijving = sanitizeHtml(absence.Omschrijving);
+  }
+  return absence;
+}
+
 // === Auth ===
 export async function getLoginUrl(
   tenant?: string,
@@ -216,13 +301,58 @@ export async function isAuthenticated(): Promise<boolean> {
   return invoke("is_authenticated");
 }
 
+let somtodayPersonIdCache: number | null = null;
+
+/** Reset the per-session Somtoday id cache (login/logout/wipe). */
+export function __clearSomtodayPersonIdCache(): void {
+  somtodayPersonIdCache = null;
+}
+
 async function getAccountLive(): Promise<Account> {
+  if (somtodayActive()) return somtodayCall<Account>("account", {});
   if (isWebBuild())
     return (await webRequest("GET", "account?noCache=0")) as unknown as Account;
   return invoke("get_account");
 }
 
 async function getPersonIdLive(): Promise<number> {
+  if (somtodayActive()) {
+    if (!isWebBuild() && somtodayPersonIdCache != null)
+      return somtodayPersonIdCache;
+    let id: number | null = null;
+    if (isWebBuild()) {
+      const tokens = await loadWebSession();
+      if (!tokens) throw new Error("Niet ingelogd.");
+      id =
+        studentIdToPersonId(tokens.studentId) ??
+        (typeof tokens.personId === "number" &&
+        Number.isSafeInteger(tokens.personId) &&
+        tokens.personId >= 0
+          ? tokens.personId
+          : null);
+    } else {
+      try {
+        const summary = await getSomtodaySessionSummary();
+        id = studentIdToPersonId(summary.studentId);
+      } catch {
+        id = null;
+      }
+    }
+    if (id == null) {
+      // Fallback: the mapped account carries the same student id.
+      try {
+        const account = await getAccountLive();
+        const pid = account?.Persoon?.Id;
+        if (typeof pid === "number" && Number.isSafeInteger(pid) && pid >= 0)
+          id = pid;
+      } catch {
+        // keep the Dutch missing-student error below
+      }
+    }
+    if (id == null) throw new Error("Geen leerling gevonden bij dit account.");
+    if (!isWebBuild()) somtodayPersonIdCache = id;
+    return id;
+  }
   if (isWebBuild()) {
     const pid = (await wtokens()).personId;
     if (pid == null) throw new Error("Geen leerling gevonden bij dit account.");
@@ -232,6 +362,7 @@ async function getPersonIdLive(): Promise<number> {
 }
 
 async function getProfilePictureLive(personId: number): Promise<string | null> {
+  if (somtodayActive()) return null;
   if (isWebBuild()) {
     try {
       const pic = await webRequestBytes(`leerlingen/${personId}/foto`);
@@ -243,41 +374,46 @@ async function getProfilePictureLive(personId: number): Promise<string | null> {
   return invoke("get_profile_picture", { personId });
 }
 
+/**
+ * Logout + full local wipe: best-effort remote/keyring cleanup, then remove
+ * every Friday IndexedDB, storage key, cache and in-memory store (Stage 6).
+ * Somtoday has no evidenced server revoke endpoint, so only its local session
+ * and desktop keyring entry are cleared; Magister logout remains best-effort.
+ */
 export async function logout(): Promise<void> {
-  // De bewaarde kopie hoort bij dit account: nooit meenemen naar de volgende.
-  await clearOffline();
-  await clearGradeMemory();
-  // Todos are per-account too: never leak them into the next login.
   try {
-    const { clearAllTodos } = await import("./todos-store.ts");
-    await clearAllTodos();
-  } catch {}
-  // XP ledger + trusted-time marks are per-account too: never leak them into
-  // the next login (the per-device id itself stays — it names this device).
-  try {
-    const { clearXpLedger } = await import("./quests-store.ts");
-    clearXpLedger();
-  } catch {}
-  if (isWebBuild()) {
-    const tokens = await loadWebSession();
-    if (tokens) {
-      try {
-        await webBackend().logout(tokens);
-      } catch (_) {}
-    }
-    await clearWebSession();
-    // Chats are per-account: never leak them into the next login.
-    try {
-      const { clearAllConversations } = await import("./ai-chats.ts");
-      await clearAllConversations();
-    } catch {}
-    return;
+    await wipeAllLocalData({
+      beforeWipe: async () => {
+        if (isWebBuild()) {
+          const tokens = await loadWebSession();
+          if (tokens && sessionProvider(tokens) === "magister") {
+            try {
+              await webBackend().logout(tokens);
+            } catch {
+              // Logout must succeed locally even when offline.
+            }
+          }
+          // Somtoday web has no server-side session/revoke route; clearing
+          // the browser session + local wipe is the complete logout.
+          await clearWebSession();
+        } else {
+          try {
+            await invoke("logout");
+          } catch {
+            // Best-effort: even a failed keyring logout must not block wipe.
+          }
+          try {
+            await invoke("logout_somtoday");
+          } catch {
+            // Somtoday feature may be off; ignore.
+          }
+        }
+      },
+    });
+  } finally {
+    __clearSomtodayPersonIdCache();
+    setActiveProvider("magister");
   }
-  await invoke("logout");
-  try {
-    const { clearAllConversations } = await import("./ai-chats.ts");
-    await clearAllConversations();
-  } catch {}
 }
 
 export type RestoreSessionStatus = "restored" | "logged_out" | "unavailable";
@@ -317,6 +453,14 @@ export async function restoreSession(): Promise<RestoreSessionStatus> {
 }
 
 async function getProfileInfoLive(personId: number): Promise<ProfileInfo> {
+  if (somtodayActive())
+    return {
+      Id: personId,
+      EmailAdres: null,
+      EmailAdresPrive: null,
+      Mobiel: null,
+      EloBerichtenDoorsturen: false,
+    };
   if (isWebBuild()) {
     return (await webRequest(
       "GET",
@@ -353,6 +497,7 @@ interface WebProfileAddress {
 async function getProfileAddressesLive(
   personId: number,
 ): Promise<ProfileAddress[]> {
+  if (somtodayActive()) return [];
   if (isWebBuild()) {
     const data = (await webRequest(
       "GET",
@@ -378,6 +523,15 @@ async function getProfileAddressesLive(
 }
 
 async function getCareerInfoLive(personId: number): Promise<ProfileCareer> {
+  if (somtodayActive())
+    return {
+      Id: personId,
+      StamNr: null,
+      Studie: null,
+      Klas: null,
+      ExamenNr: null,
+      Profielen: null,
+    };
   if (isWebBuild()) {
     return (await webRequest(
       "GET",
@@ -390,6 +544,12 @@ async function getCareerInfoLive(personId: number): Promise<ProfileCareer> {
 async function getProfileAuthorizationLive(
   personId: number,
 ): Promise<ProfileAuthorization> {
+  if (somtodayActive())
+    return {
+      OudersMogenGegevensZien: false,
+      MagInzageOudersInstellen: false,
+      MeerderJarigeLeeftijd: 18,
+    };
   if (isWebBuild()) {
     const data = (await webRequest(
       "GET",
@@ -417,6 +577,7 @@ async function getProfileAuthorizationLive(
 async function getProfileAnswersLive(
   personId: number,
 ): Promise<ProfileAnswer[]> {
+  if (somtodayActive()) return [];
   if (isWebBuild()) {
     const data = (await webRequest(
       "GET",
@@ -436,6 +597,13 @@ async function getCalendarEventsLive(
   start: string,
   end: string,
 ): Promise<CalendarEvent[]> {
+  if (somtodayActive()) {
+    const events = await somtodayCall<CalendarEvent[]>("calendar", {
+      start,
+      end,
+    });
+    return (Array.isArray(events) ? events : []).map(sanitizeCalendarEvent);
+  }
   if (isWebBuild())
     return tierB.webGetCalendarEvents(
       sessionTierA(),
@@ -453,6 +621,10 @@ async function getAbsencesLive(
   van: string,
   tot: string,
 ): Promise<Absence[]> {
+  if (somtodayActive()) {
+    const absences = await somtodayCall<Absence[]>("absences", { van, tot });
+    return (Array.isArray(absences) ? absences : []).map(sanitizeAbsence);
+  }
   if (isWebBuild())
     return tierB.webGetAbsences(
       sessionTierA(),
@@ -468,6 +640,7 @@ async function getCalendarEventLive(
   personId: number,
   eventId: number,
 ): Promise<CalendarEvent> {
+  if (somtodayActive()) somtodayUnsupported();
   if (isWebBuild())
     return tierB.webGetCalendarEvent(
       sessionTierA(),
@@ -487,6 +660,7 @@ async function downloadFileLive(
   filename: string,
   downloadDir?: string,
 ): Promise<DownloadOutcome & { path: string }> {
+  if (somtodayActive()) somtodayUnsupported();
   if (isWebBuild()) {
     // Browser: save via object URL + anchor click instead of a disk path.
     void downloadDir;
@@ -598,6 +772,7 @@ export async function deleteCalendarEvent(selfUrl: string): Promise<void> {
 export async function toggleCalendarEventDone(
   event: CalendarEvent,
 ): Promise<void> {
+  guardWrite();
   const updatedEvent = { ...event, Afgerond: !event.Afgerond };
   // Ensure we have a selfUrl
   let url = event.self_url;
@@ -615,6 +790,12 @@ async function getSchoolyearsLive(
   start?: string,
   end?: string,
 ): Promise<Schoolyear[]> {
+  if (somtodayActive()) {
+    const args: Record<string, unknown> = {};
+    if (start !== undefined) args.start = start;
+    if (end !== undefined) args.end = end;
+    return somtodayCall<Schoolyear[]>("schoolyears", args);
+  }
   if (isWebBuild())
     return tierB.webGetSchoolyears(
       sessionTierA(),
@@ -631,6 +812,11 @@ async function getGradesLive(
   schoolyearId: number,
   einde: string,
 ): Promise<Grade[]> {
+  if (somtodayActive())
+    return somtodayCall<Grade[]>("grades", {
+      schoolyearId,
+      peildatum: einde,
+    });
   if (isWebBuild())
     return tierB.webGetGrades(
       sessionTierA(),
@@ -647,6 +833,13 @@ async function getGradeExtraInfoLive(
   schoolyearId: number,
   kolomId: number,
 ): Promise<GradeExtraInfo> {
+  if (somtodayActive())
+    return {
+      Weging: null,
+      WerkInformatieOmschrijving: null,
+      KolomOmschrijving: null,
+      WerkinformatieDatumIngevoerd: null,
+    };
   if (isWebBuild())
     return tierB.webGetGradeExtraInfo(
       sessionTierA(),
@@ -667,6 +860,7 @@ async function getBulkGradeExtraInfoLive(
   schoolyearId: number,
   kolomIds: number[],
 ): Promise<Record<number, GradeExtraInfo>> {
+  if (somtodayActive()) return {};
   if (isWebBuild()) {
     const be = sessionTierA();
     const tokens = await wtokens();
@@ -689,6 +883,7 @@ async function getRecentGradesLive(
   personId: number,
   top?: number,
 ): Promise<Grade[]> {
+  if (somtodayActive()) return somtodayCall<Grade[]>("recent_grades", { top });
   if (isWebBuild())
     return tierB.webGetRecentGrades(
       sessionTierA(),
@@ -701,6 +896,8 @@ async function getRecentGradesLive(
 
 // === Messages ===
 async function getMessageFoldersLive(): Promise<MessagesFolder[]> {
+  if (somtodayActive())
+    return somtodayCall<MessagesFolder[]>("message_folders", {});
   if (isWebBuild())
     return tierB.webGetMessageFolders(sessionTierA(), await wtokens());
   return invoke("get_message_folders");
@@ -712,6 +909,15 @@ async function getMessagesLive(
   skip?: number,
   query?: string,
 ): Promise<Message[]> {
+  if (somtodayActive()) {
+    const messages = await somtodayCall<Message[]>("messages", {
+      link: berichtenLink,
+      top,
+      skip,
+      query,
+    });
+    return (Array.isArray(messages) ? messages : []).map(sanitizeMessage);
+  }
   if (isWebBuild())
     return tierB.webGetMessages(
       sessionTierA(),
@@ -731,6 +937,11 @@ async function getMessagesLive(
 }
 
 async function getMessageDetailLive(selfLink: string): Promise<Message> {
+  if (somtodayActive()) {
+    return sanitizeMessage(
+      await somtodayCall<Message>("message", { selfLink }),
+    );
+  }
   if (isWebBuild())
     return tierB.webGetMessageDetail(sessionTierA(), await wtokens(), selfLink);
   const msg = (await invoke("get_message_detail", { selfLink })) as Message;
@@ -741,6 +952,7 @@ async function getMessageDetailLive(selfLink: string): Promise<Message> {
 export async function getMessageAttachments(
   bijlagenLink: string,
 ): Promise<MessageAttachment[]> {
+  if (somtodayActive()) return [];
   if (isWebBuild())
     return tierB.webGetMessageAttachments(
       sessionTierA(),
@@ -803,6 +1015,8 @@ export async function markMessagesAsRead(
   messageIds: number[],
   read: boolean,
 ): Promise<void> {
+  // Plan §2/§5: Somtoday messages are never marked as read (silent no-op).
+  if (somtodayActive()) return;
   guardWrite();
   if (isWebBuild())
     return afterWrite(
@@ -856,6 +1070,7 @@ export async function searchContacts(
   query: string,
   maxResults?: number,
 ): Promise<Contact[]> {
+  if (somtodayActive()) return [];
   if (isWebBuild())
     return tierB.webSearchContacts(
       sessionTierA(),
@@ -872,6 +1087,7 @@ async function getAssignmentsLive(
   start: string,
   end: string,
 ): Promise<Assignment[] | OfflineRangeFetch<Assignment>> {
+  if (somtodayActive()) return [];
   if (isWebBuild()) {
     const startDay = formatDate(start);
     const endDay = formatDate(end);
@@ -929,6 +1145,7 @@ async function getAssignmentsLive(
 }
 
 async function getAssignmentDetailLive(selfUrl: string): Promise<Assignment> {
+  if (somtodayActive()) somtodayUnsupported();
   if (isWebBuild())
     return tierB.webGetAssignmentDetail(
       sessionTierA(),
@@ -944,6 +1161,7 @@ async function getAssignmentDetailLive(selfUrl: string): Promise<Assignment> {
 async function getAssignmentVersionLive(
   selfUrl: string,
 ): Promise<AssignmentVersion> {
+  if (somtodayActive()) somtodayUnsupported();
   if (isWebBuild())
     return tierB.webGetAssignmentVersion(
       sessionTierA(),
@@ -964,6 +1182,7 @@ async function getAssignmentVersionLive(
 export async function fetchAssignmentVersionRaw(
   selfUrl: string,
 ): Promise<AssignmentVersion> {
+  if (somtodayActive()) somtodayUnsupported();
   if (isWebBuild())
     return tierB.webGetAssignmentVersionRaw(
       sessionTierA(),
@@ -1082,12 +1301,14 @@ export async function unsubscribeActivityElement(
 
 // === Leermiddelen ===
 async function getLeermiddelenLive(personId: number): Promise<any[]> {
+  if (somtodayActive()) return [];
   if (isWebBuild())
     return tierB.webGetLeermiddelen(sessionTierA(), await wtokens(), personId);
   return invoke("get_leermiddelen", { personId });
 }
 
 export async function getLeermiddelLaunchUrl(href: string): Promise<string> {
+  if (somtodayActive()) somtodayUnsupported();
   if (isWebBuild())
     return tierB.webGetLeermiddelLaunchUrl(
       sessionTierA(),
@@ -1099,6 +1320,7 @@ export async function getLeermiddelLaunchUrl(href: string): Promise<string> {
 
 // === Activities ===
 async function getActivitiesLive(personId: number): Promise<any[]> {
+  if (somtodayActive()) return [];
   if (isWebBuild())
     return tierB.webGetActivities(sessionTierA(), await wtokens(), personId);
   const activities = await invoke("get_activities", { personId });
@@ -1109,6 +1331,7 @@ async function getActivityElementsLive(
   personId: number,
   activityId: number,
 ): Promise<any[]> {
+  if (somtodayActive()) return [];
   if (isWebBuild())
     return tierB.webGetActivityElements(
       sessionTierA(),
@@ -1125,12 +1348,14 @@ async function getActivityElementsLive(
 
 // === Bronnen ===
 async function getBronnenLive(path: string): Promise<any[]> {
+  if (somtodayActive()) return [];
   if (isWebBuild())
     return tierB.webGetBronnen(sessionTierA(), await wtokens(), path);
   return invoke("get_bronnen", { path });
 }
 
 async function getExternalBronSourcesLive(personId: number): Promise<any[]> {
+  if (somtodayActive()) return [];
   if (isWebBuild())
     return tierB.webGetExternalBronSources(
       sessionTierA(),
@@ -1142,6 +1367,7 @@ async function getExternalBronSourcesLive(personId: number): Promise<any[]> {
 
 // === Studiewijzers ===
 async function getStudiewijzersLive(personId: number): Promise<any[]> {
+  if (somtodayActive()) return [];
   if (isWebBuild())
     return tierB.webGetStudiewijzers(sessionTierA(), await wtokens(), personId);
   return invoke("get_studiewijzers", { personId });
@@ -1152,6 +1378,7 @@ async function getStudiewijzerDetailLive(
   id: number,
   isProject: boolean,
 ): Promise<any> {
+  if (somtodayActive()) somtodayUnsupported();
   if (isWebBuild())
     return tierB.webGetStudiewijzerDetail(
       sessionTierA(),
@@ -1174,6 +1401,7 @@ async function getStudiewijzerOnderdeelDetailLive(
   onderdeelId: number,
   isProject: boolean,
 ): Promise<any> {
+  if (somtodayActive()) somtodayUnsupported();
   if (isWebBuild())
     return tierB.webGetStudiewijzerOnderdeelDetail(
       sessionTierA(),
@@ -1240,11 +1468,13 @@ export async function getAssignmentsLiveOnly(
 }
 
 export async function triggerTestNotification(): Promise<NotifyShowResult> {
-  if (isDemoMode()) {
+  if (isDemoMode() || somtodayActive()) {
     return {
       shown: false,
       reason: "unsupported",
-      error: "Meldingen zijn uitgeschakeld in de demo.",
+      error: somtodayActive()
+        ? "Meldingen zijn niet beschikbaar voor Somtoday."
+        : "Meldingen zijn uitgeschakeld in de demo.",
     };
   }
   if (isAndroidTauri()) {
@@ -1258,14 +1488,16 @@ export async function triggerTestNotification(): Promise<NotifyShowResult> {
   );
 }
 
-// Notification types
-export enum NotificationType {
-  Test = "Test",
-  Message = "Message",
-  CalendarChange = "CalendarChange",
-  NewGrade = "NewGrade",
-  AssignmentDeadline = "AssignmentDeadline",
-}
+// Notification types (plain object keeps Node strip-types test imports working)
+export const NotificationType = {
+  Test: "Test",
+  Message: "Message",
+  CalendarChange: "CalendarChange",
+  NewGrade: "NewGrade",
+  AssignmentDeadline: "AssignmentDeadline",
+} as const;
+export type NotificationType =
+  (typeof NotificationType)[keyof typeof NotificationType];
 
 function notificationEventFor(
   type: NotificationType,
@@ -1325,11 +1557,13 @@ export async function showNotification(
   message: string,
   extra?: string,
 ): Promise<NotifyShowResult> {
-  if (isDemoMode()) {
+  if (isDemoMode() || somtodayActive()) {
     return {
       shown: false,
       reason: "unsupported",
-      error: "Meldingen zijn uitgeschakeld in de demo.",
+      error: somtodayActive()
+        ? "Meldingen zijn niet beschikbaar voor Somtoday."
+        : "Meldingen zijn uitgeschakeld in de demo.",
     };
   }
   if (isAndroidTauri()) {
@@ -1394,22 +1628,30 @@ export async function notifyDeadline(
 }
 
 export async function triggerSync(): Promise<void> {
-  if (isWebBuild()) return; // Web data refreshes via cache + resume; no background sync to trigger.
+  if (isWebBuild() || somtodayActive()) return; // Web data refreshes via cache + resume; no background sync to trigger.
   return invoke("trigger_sync");
 }
 
 export async function getDebugInfo(): Promise<string> {
+  if (somtodayActive())
+    return "Somtoday — er is geen Magister-sessie voor debug-info.";
   if (isWebBuild()) return "Webversie — geen native debug-info beschikbaar.";
   return invoke("get_debug_info");
 }
 
 export async function getSyncStateDebug(): Promise<string> {
+  if (somtodayActive()) return "Somtoday — synchronisatie is niet beschikbaar.";
   if (isWebBuild())
     return "Webversie — synchronisatie loopt via de browsercache.";
   return invoke("get_sync_state_debug");
 }
 
 export async function clearSyncState(): Promise<string> {
+  if (somtodayActive()) {
+    const { cacheClearAll } = await import("./cache");
+    await cacheClearAll();
+    return "Browsercache gewist.";
+  }
   if (isWebBuild()) {
     const { cacheClearAll } = await import("./cache");
     await cacheClearAll();
@@ -1419,11 +1661,15 @@ export async function clearSyncState(): Promise<string> {
 }
 
 export async function getSyncInterval(): Promise<number> {
-  if (isWebBuild()) return 900; // Web has no background scheduler; 15 min floor kept for parity.
+  if (isWebBuild() || somtodayActive()) return 900; // Web has no background scheduler; 15 min floor kept for parity.
   return invoke("get_sync_interval");
 }
 
 export async function setSyncInterval(seconds: number): Promise<string> {
+  if (somtodayActive()) {
+    void seconds;
+    return "Synchronisatie is niet beschikbaar voor Somtoday.";
+  }
   if (isWebBuild()) {
     void seconds;
     return "Achtergrondsynchronisatie is niet beschikbaar in de webversie.";
@@ -1434,7 +1680,8 @@ export async function setSyncInterval(seconds: number): Promise<string> {
 // === AI Relevance Scoring ===
 
 export async function getNightSleepConfig(): Promise<any> {
-  if (isWebBuild()) return { enabled: false, startHour: 23, endHour: 7 };
+  if (isWebBuild() || somtodayActive())
+    return { enabled: false, startHour: 23, endHour: 7 };
   return invoke("get_night_sleep_config");
 }
 
@@ -1443,6 +1690,12 @@ export async function setNightSleepConfig(
   startHour: number,
   endHour: number,
 ): Promise<string> {
+  if (somtodayActive()) {
+    void enabled;
+    void startHour;
+    void endHour;
+    return "Niet beschikbaar voor Somtoday.";
+  }
   if (isWebBuild()) {
     void enabled;
     void startHour;
@@ -1453,12 +1706,12 @@ export async function setNightSleepConfig(
 }
 
 export async function getDisableAllNotifications(): Promise<boolean> {
-  if (isWebBuild()) return false;
+  if (isWebBuild() || somtodayActive()) return false;
   return invoke("get_disable_all_notifications");
 }
 
 export async function getDndAccessStatus(): Promise<boolean> {
-  if (isWebBuild()) return false;
+  if (isWebBuild() || somtodayActive()) return false;
   return invoke("get_dnd_access_status");
 }
 
@@ -1470,6 +1723,9 @@ export async function getDndAccessStatus(): Promise<boolean> {
 export async function getSyncHealth(): Promise<SyncHealth> {
   if (isWebBuild()) {
     return normalizeSyncHealth({ platform: "web", supported: false });
+  }
+  if (somtodayActive()) {
+    return normalizeSyncHealth({ platform: "unknown", supported: false });
   }
   try {
     return normalizeSyncHealth(await invoke<unknown>("get_sync_health"));
@@ -1484,24 +1740,28 @@ export async function getSyncHealth(): Promise<SyncHealth> {
 
 /** Open the system "exacte alarms" screen (Android; no-op elsewhere). */
 export async function openExactAlarmSettings(): Promise<void> {
-  if (isWebBuild()) return;
+  if (isWebBuild() || somtodayActive()) return;
   return invoke("open_exact_alarm_settings");
 }
 
 /** Open the system battery-optimisation screen (Android; no-op elsewhere). */
 export async function openBatteryOptimizationSettings(): Promise<void> {
-  if (isWebBuild()) return;
+  if (isWebBuild() || somtodayActive()) return;
   return invoke("open_battery_optimization_settings");
 }
 
 export async function triggerDndTest(): Promise<void> {
-  if (isWebBuild()) return;
+  if (isWebBuild() || somtodayActive()) return;
   return invoke("trigger_dnd_test");
 }
 
 export async function setDisableAllNotifications(
   enabled: boolean,
 ): Promise<string> {
+  if (somtodayActive()) {
+    void enabled;
+    return "Niet beschikbaar voor Somtoday.";
+  }
   if (isWebBuild()) {
     void enabled;
     return "Niet beschikbaar in de webversie.";
@@ -1516,7 +1776,7 @@ export async function syncNotificationPreferences(
   notifyCalendar: boolean,
   notifyAutoDnd: boolean,
 ): Promise<void> {
-  if (isWebBuild()) return;
+  if (isWebBuild() || somtodayActive()) return;
   return invoke("sync_notification_preferences", {
     notifyMessages,
     notifyGrades,
@@ -1545,6 +1805,8 @@ export interface McpServerConfig {
 export async function setMcpServer(
   params: McpServerConfig & { enabled: boolean },
 ): Promise<string> {
+  if (somtodayActive())
+    throw new Error("MCP is niet beschikbaar voor Somtoday.");
   return invoke("set_mcp_server", {
     enabled: params.enabled,
     token: params.token,
@@ -1556,6 +1818,8 @@ export async function setMcpServer(
 }
 
 export async function updateMcpConfig(params: McpServerConfig): Promise<void> {
+  if (somtodayActive())
+    throw new Error("MCP is niet beschikbaar voor Somtoday.");
   return invoke("update_mcp_config", {
     token: params.token,
     allowWrite: params.allowWrite,
@@ -1566,6 +1830,8 @@ export async function updateMcpConfig(params: McpServerConfig): Promise<void> {
 }
 
 export async function getMcpServerStatus(): Promise<McpServerStatus> {
+  if (somtodayActive())
+    throw new Error("MCP is niet beschikbaar voor Somtoday.");
   return invoke("get_mcp_server_status");
 }
 
@@ -1585,6 +1851,8 @@ export interface ExportResult {
 export async function exportAllData(
   downloadDir?: string,
 ): Promise<ExportResult> {
+  if (somtodayActive())
+    throw new Error("Exporteren is niet beschikbaar voor Somtoday.");
   if (isWebBuild()) {
     // Browsers can't write a folder of files: same 9 categories as one JSON
     // download instead (see webExportAllData, mirrors export.rs).
@@ -1623,6 +1891,8 @@ export interface LogExportResult {
 export async function exportDebugLog(
   downloadDir?: string,
 ): Promise<LogExportResult> {
+  if (somtodayActive())
+    throw new Error("Logboek exporteren is niet beschikbaar voor Somtoday.");
   return invoke("export_debug_log", { downloadDir: downloadDir || "" });
 }
 
@@ -1633,6 +1903,12 @@ export interface LogClearResult {
 }
 
 export async function clearDebugLogs(): Promise<LogClearResult> {
+  if (somtodayActive())
+    return {
+      success: false,
+      cleared: 0,
+      error: "Niet beschikbaar voor Somtoday.",
+    };
   return invoke("clear_debug_logs");
 }
 
@@ -1798,12 +2074,11 @@ export function getGradesMeta(
 ): Promise<OfflineResult<Grade[]>> {
   return withOfflineMeta(
     `grades:${personId}:${schoolyearId}`,
-    async () =>
-      restoreHiddenGrades(
-        personId,
-        schoolyearId,
-        await getGradesLive(personId, schoolyearId, einde),
-      ),
+    async () => {
+      const live = await getGradesLive(personId, schoolyearId, einde);
+      if (somtodayActive()) return live;
+      return restoreHiddenGrades(personId, schoolyearId, live);
+    },
     { liveFirst },
   ).then((result) => {
     registerTeacherNames(result.data.map((g) => g.Docent));
@@ -1825,6 +2100,7 @@ export async function removeHiddenGrade(
   schoolyearId: number,
   cijferId: number,
 ): Promise<void> {
+  if (somtodayActive()) return;
   await forgetHiddenGrade(personId, schoolyearId, cijferId);
   await updateStored<Grade[]>(`grades:${personId}:${schoolyearId}`, (list) =>
     list.filter((g) => g.CijferId !== cijferId),
@@ -1983,6 +2259,7 @@ export async function getCalendarEvent(
   personId: number,
   eventId: number,
 ): Promise<CalendarEvent> {
+  if (somtodayActive()) somtodayUnsupported();
   try {
     return await withOffline(`calendar-event:${personId}:${eventId}`, () =>
       getCalendarEventLive(personId, eventId),
@@ -2050,6 +2327,7 @@ export async function downloadFile(
   filename: string,
   downloadDir?: string,
 ): Promise<DownloadOutcome> {
+  if (somtodayActive()) somtodayUnsupported();
   if (isWebBuild()) {
     const inBrowser = { location: filename, opened: false, inBrowser: true };
     try {
@@ -2110,7 +2388,7 @@ export async function prefetchAttachment(
   size?: number,
   owner = "",
 ): Promise<AttachmentPrefetchStatus> {
-  if (!isWebBuild() || !isOfflineEnabled()) return "failed";
+  if (!isWebBuild() || !isOfflineEnabled() || somtodayActive()) return "failed";
   if (typeof size === "number" && size > MAX_OFFLINE_FILE_BYTES) {
     return "skipped-large";
   }

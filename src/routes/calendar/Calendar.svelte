@@ -24,6 +24,11 @@
   import { recordQuestEvent } from "#lib/quests-store.ts";
   import { homeworkKey } from "#lib/quests.ts";
   import { clearAiPageContext, setAiPageContext } from "#lib/ai-context.ts";
+  import { capabilities } from "#lib/provider.ts";
+  import {
+    attachmentsAvailable,
+    calendarDetailFetchAvailable,
+  } from "#lib/capability-ui.ts";
   import { onMount, tick, untrack } from "svelte";
   import { fade, fly, slide, scale } from "svelte/transition";
   import type { CalendarAttachment, CalendarEvent, Link } from "#lib/types.ts";
@@ -126,6 +131,11 @@
     einde: "",
     duurtHeleDag: false,
   });
+  const writesEnabled = $derived($capabilities.features.writes);
+  const attachmentsEnabled = $derived(attachmentsAvailable($capabilities));
+  const detailFetchEnabled = $derived(
+    calendarDetailFetchAvailable($capabilities),
+  );
 
   // Time calculator for "Nieuwe afspraak": appointment time + travel + visit
   // duration -> departure/return time, filled into newApp.start/einde.
@@ -163,17 +173,28 @@
     if (!isCreating) showTimeCalculator = false;
   });
 
+  // Switching to a read-only provider while a mutation surface is open closes it.
+  $effect(() => {
+    if (!writesEnabled) {
+      editMode = false;
+      isCreating = false;
+      showTimeCalculator = false;
+    }
+  });
+
   // Local overrides for homework/content
   let localOverrides = $state<Record<string, string>>({});
 
   onMount(async () => {
     recordQuestEvent("agenda_checked");
-    const saved = localStorage.getItem("calendar_overrides");
-    if (saved) {
-      try {
-        localOverrides = JSON.parse(saved);
-      } catch (e) {
-        console.error(e);
+    if ($capabilities.features.writes) {
+      const saved = localStorage.getItem("calendar_overrides");
+      if (saved) {
+        try {
+          localOverrides = JSON.parse(saved);
+        } catch (e) {
+          console.error(e);
+        }
       }
     }
     // If weekends are hidden and today is Sat/Sun, start on next Monday
@@ -444,6 +465,7 @@
   }
 
   async function handleDownload(bijlage: CalendarAttachment) {
+    if (!attachmentsEnabled) return;
     if (downloadingFile) return;
     // `Self` alone is often just the attachment's metadata; take the real
     // download link (see pickDownloadHref). Before, a missing `Self` link made
@@ -473,19 +495,24 @@
     try {
       const pid = $personId;
       const eventId = app.Id;
-      if (pid && eventId) {
+      if (pid && eventId && detailFetchEnabled) {
         selectedAppointment = await getCalendarEvent(pid, eventId);
       } else {
-        selectedAppointment = app;
+        // Somtoday has no event-detail op: use the already loaded list event.
+        selectedAppointment = { ...(app as CalendarEvent) };
       }
       // Apply local override even in detailed view
-      if (selectedAppointment && localOverrides[selectedAppointment.Id]) {
+      if (
+        writesEnabled &&
+        selectedAppointment &&
+        localOverrides[selectedAppointment.Id]
+      ) {
         selectedAppointment.Inhoud = localOverrides[selectedAppointment.Id];
       }
       editContent = selectedAppointment?.Inhoud || "";
       editMode = false;
     } catch (e) {
-      selectedAppointment = app as CalendarEvent;
+      selectedAppointment = { ...(app as CalendarEvent) };
       editContent = selectedAppointment?.Inhoud || "";
     } finally {
       loadingDetail = false;
@@ -493,6 +520,7 @@
   }
 
   function saveLocalOverride() {
+    if (!writesEnabled) return;
     const sel = selectedAppointment;
     if (!sel) return;
     localOverrides[sel.Id] = editContent;
@@ -508,6 +536,7 @@
   let createError = $state("");
 
   async function createAppointment() {
+    if (!writesEnabled) return;
     const pid = $personId;
     if (!pid) return;
     createError = "";
@@ -578,6 +607,7 @@
   let deletingAppointment = $state(false);
 
   async function deleteAppointment() {
+    if (!writesEnabled) return;
     if (!selectedAppointment) return;
     const selfUrl =
       selectedAppointment.self_url ||
@@ -611,6 +641,7 @@
   }
 
   async function toggleDone(app: DayAppointment) {
+    if (!writesEnabled) return;
     try {
       // Find the app in appointments to ensure we have the latest ref
       const target = appointments.find((a) => a.Id === app.Id);
@@ -1601,19 +1632,21 @@
       </div>
 
       <div class="flex items-center gap-1.5 shrink-0">
-        <IconButton
-          onclick={() => (isCreating = true)}
-          aria-label="Nieuwe afspraak toevoegen"
-          class="bg-primary-500/15! border! border-primary-500/25! text-primary-400 hover:bg-primary-500/25!"
-        >
-          <svg
-            class="w-3.5 h-3.5"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2.5"><path d="M12 5v14M5 12h14" /></svg
+        {#if writesEnabled}
+          <IconButton
+            onclick={() => (isCreating = true)}
+            aria-label="Nieuwe afspraak toevoegen"
+            class="bg-primary-500/15! border! border-primary-500/25! text-primary-400 hover:bg-primary-500/25!"
           >
-        </IconButton>
+            <svg
+              class="w-3.5 h-3.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.5"><path d="M12 5v14M5 12h14" /></svg
+            >
+          </IconButton>
+        {/if}
         <Button
           variant="tonal"
           onclick={goToToday}
@@ -1692,6 +1725,14 @@
       ? 'none'
       : 'transform 0.2s cubic-bezier(0.25, 0.46, 0.45, 0.94)'}; will-change: transform; touch-action: pan-y;"
   >
+    {#if !writesEnabled}
+      <div
+        class="mx-1 md:mx-2 flex items-center gap-2 rounded-m3-sm border border-white/5 bg-surface-900/60 px-3 py-2 text-label-small text-gray-400"
+        role="status"
+      >
+        Alleen lezen — wijzigingen en bijlagen zijn niet beschikbaar.
+      </div>
+    {/if}
     {#if hiddenCancelledCount > 0 && !loading}
       <div
         class="bg-red-500/10 border border-red-500/20 rounded-m3-md p-2.5 md:p-3 flex items-center justify-between mb-2"
@@ -2210,26 +2251,43 @@
               class="flex flex-col items-center justify-center gap-1.5 shrink-0 relative z-10"
             >
               {#if app.InfoType === 1}
-                <button
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    toggleDone(app);
-                  }}
-                  aria-label={app.Afgerond
-                    ? "Markeer als niet afgerond"
-                    : "Markeer als afgerond"}
-                  class="w-7 h-7 md:w-8 md:h-8 rounded-full border-2 transition-all flex items-center justify-center {app.Afgerond
-                    ? 'bg-emerald-500 border-emerald-400 text-on-fill shadow-sm shadow-emerald-500/30'
-                    : 'bg-primary-500/15 border-primary-400/60 text-primary-300 hover:bg-primary-500/25 hover:border-primary-400 active:scale-110 shadow-sm shadow-primary-500/20'}"
-                >
-                  <svg
-                    class="w-3.5 h-3.5 md:w-4 md:h-4"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="4"><path d="M20 6L9 17L4 12" /></svg
+                {#if writesEnabled}
+                  <button
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      toggleDone(app);
+                    }}
+                    aria-label={app.Afgerond
+                      ? "Markeer als niet afgerond"
+                      : "Markeer als afgerond"}
+                    class="w-7 h-7 md:w-8 md:h-8 rounded-full border-2 transition-all flex items-center justify-center {app.Afgerond
+                      ? 'bg-emerald-500 border-emerald-400 text-on-fill shadow-sm shadow-emerald-500/30'
+                      : 'bg-primary-500/15 border-primary-400/60 text-primary-300 hover:bg-primary-500/25 hover:border-primary-400 active:scale-110 shadow-sm shadow-primary-500/20'}"
                   >
-                </button>
+                    <svg
+                      class="w-3.5 h-3.5 md:w-4 md:h-4"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="4"><path d="M20 6L9 17L4 12" /></svg
+                    >
+                  </button>
+                {:else}
+                  <div
+                    class="w-7 h-7 md:w-8 md:h-8 rounded-full border-2 flex items-center justify-center {app.Afgerond
+                      ? 'bg-emerald-500 border-emerald-400 text-on-fill'
+                      : 'bg-primary-500/15 border-primary-400/60 text-primary-300'}"
+                    aria-hidden="true"
+                  >
+                    <svg
+                      class="w-3.5 h-3.5 md:w-4 md:h-4"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="4"><path d="M20 6L9 17L4 12" /></svg
+                    >
+                  </div>
+                {/if}
               {:else if app.Status === 4 || app.Status === 5}
                 <!-- Cancelled -->
                 <div
@@ -2318,51 +2376,53 @@
               {getInfoLabel(selectedAppointment.InfoType)}
             </span>
             <div class="flex items-center gap-1.5">
-              <IconButton
-                onclick={() => (editMode = !editMode)}
-                class="bg-surface-800! text-gray-400 hover:text-white!"
-                title="Bewerken"
-              >
-                <svg
-                  class="w-3.5 h-3.5"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2.5"
-                  ><path
-                    d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"
-                  /></svg
-                >
-              </IconButton>
-              {#if selectedAppointment.Type === 1}
+              {#if writesEnabled}
                 <IconButton
-                  onclick={deleteAppointment}
-                  disabled={deletingAppointment}
-                  class="bg-red-500/10! text-red-400! hover:bg-red-500/20! hover:text-red-300! disabled:opacity-50!"
-                  title="Afspraak verwijderen"
+                  onclick={() => (editMode = !editMode)}
+                  class="bg-surface-800! text-gray-400 hover:text-white!"
+                  title="Bewerken"
                 >
-                  {#if deletingAppointment}
-                    <svg
-                      class="w-3.5 h-3.5 animate-spin"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="3"
-                      ><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg
-                    >
-                  {:else}
-                    <svg
-                      class="w-3.5 h-3.5"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2.5"
-                      ><path
-                        d="M3 6h18M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6M9 6V4h6v2"
-                      /></svg
-                    >
-                  {/if}
+                  <svg
+                    class="w-3.5 h-3.5"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.5"
+                    ><path
+                      d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"
+                    /></svg
+                  >
                 </IconButton>
+                {#if selectedAppointment.Type === 1}
+                  <IconButton
+                    onclick={deleteAppointment}
+                    disabled={deletingAppointment}
+                    class="bg-red-500/10! text-red-400! hover:bg-red-500/20! hover:text-red-300! disabled:opacity-50!"
+                    title="Afspraak verwijderen"
+                  >
+                    {#if deletingAppointment}
+                      <svg
+                        class="w-3.5 h-3.5 animate-spin"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="3"
+                        ><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg
+                      >
+                    {:else}
+                      <svg
+                        class="w-3.5 h-3.5"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2.5"
+                        ><path
+                          d="M3 6h18M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6M9 6V4h6v2"
+                        /></svg
+                      >
+                    {/if}
+                  </IconButton>
+                {/if}
               {/if}
               <IconButton
                 onclick={() => {
@@ -2448,7 +2508,7 @@
             <div class="w-1 h-3 bg-primary-500 rounded-full"></div>
             Huiswerk & Inhoud
           </h3>
-          {#if editMode}
+          {#if editMode && writesEnabled}
             <div class="space-y-2 md:space-y-3" in:slide>
               <textarea
                 bind:value={editContent}
@@ -2463,7 +2523,7 @@
               </Button>
             </div>
           {:else if selectedAppointment.Inhoud}
-            {#if selectedAppointment.InfoType === 1}
+            {#if selectedAppointment.InfoType === 1 && writesEnabled}
               <Button
                 variant="filled"
                 onclick={() => toggleDone(selectedAppointment!)}
@@ -2533,7 +2593,7 @@
             </div>
           </div>
         {/if}
-        {#if selectedAppointment.Bijlagen && selectedAppointment.Bijlagen.length > 0}
+        {#if attachmentsEnabled && selectedAppointment.Bijlagen && selectedAppointment.Bijlagen.length > 0}
           <div class="space-y-2 md:space-y-3 pb-2 md:pb-4">
             <h3 class="text-label-medium text-gray-100 flex items-center gap-2">
               <div class="w-1 h-2.5 md:h-3 bg-blue-500 rounded-full"></div>
@@ -2626,7 +2686,7 @@
 {/if}
 
 <!-- New Appointment Modal -->
-{#if isCreating}
+{#if isCreating && writesEnabled}
   <div
     class="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-4"
     transition:fade={{ duration: 150 }}

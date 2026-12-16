@@ -44,6 +44,19 @@ export const todos = writable<Todo[]>([]);
 export const todosLoaded = writable<boolean>(false);
 
 let dbPromise: Promise<IDBPDatabase | null> | null = null;
+
+/** Close this module's cached IndexedDB connection (full wipe/logout). */
+export async function closeFridayDb(): Promise<void> {
+  const pending = dbPromise;
+  dbPromise = null;
+  if (!pending) return;
+  try {
+    const db = await pending;
+    db?.close();
+  } catch {
+    // Connection already closed/unavailable; nothing to do.
+  }
+}
 let loadPromise: Promise<Todo[]> | null = null;
 
 function getDb(): Promise<IDBPDatabase | null> {

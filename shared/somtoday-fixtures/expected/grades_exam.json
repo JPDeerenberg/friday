@@ -1,0 +1,92 @@
+[
+  {
+    "CijferId": 9101,
+    "CijferKolom": {
+      "HeeftOnderliggendeKolommen": false,
+      "Id": 61,
+      "IsDocentKolom": false,
+      "IsHerkansingKolom": false,
+      "IsPTAKolom": false,
+      "KolomKop": "Centraal examen",
+      "KolomNaam": "Centraal examen Nederlands",
+      "KolomNummer": "61",
+      "KolomOmschrijving": "Centraal examen Nederlands",
+      "KolomSoort": 1,
+      "KolomVolgNummer": "61"
+    },
+    "CijferKolomIdEloOpdracht": null,
+    "CijferPeriode": {
+      "Einde": null,
+      "Id": 4,
+      "Naam": "Periode 4",
+      "Start": null,
+      "VolgNummer": 4
+    },
+    "CijferStr": "8,0",
+    "DatumIngevoerd": "2026-05-12T13:30:00+02:00",
+    "Docent": null,
+    "IngevoerdDoor": null,
+    "Inhalen": false,
+    "IsVoldoende": true,
+    "TeltMee": true,
+    "Vak": {
+      "Afkorting": "",
+      "Id": 4082498069175775,
+      "Omschrijving": "Nederlands",
+      "Volgnr": 0
+    },
+    "VakOntheffing": false,
+    "VakVrijstelling": false,
+    "Vrijstelling": false,
+    "Weging": 3.0,
+    "description": "Centraal examen Nederlands",
+    "extra_weight": 3.0,
+    "hiddenSince": null,
+    "test_date": null
+  },
+  {
+    "CijferId": 9102,
+    "CijferKolom": {
+      "HeeftOnderliggendeKolommen": false,
+      "Id": 62,
+      "IsDocentKolom": false,
+      "IsHerkansingKolom": false,
+      "IsPTAKolom": true,
+      "KolomKop": "SEGemiddeldeKolom",
+      "KolomNaam": "SE gemiddelde",
+      "KolomNummer": "62",
+      "KolomOmschrijving": "SE gemiddelde",
+      "KolomSoort": 2,
+      "KolomVolgNummer": "62"
+    },
+    "CijferKolomIdEloOpdracht": null,
+    "CijferPeriode": {
+      "Einde": null,
+      "Id": 4,
+      "Naam": "Periode 4",
+      "Start": null,
+      "VolgNummer": 4
+    },
+    "CijferStr": "6,4",
+    "DatumIngevoerd": "2026-05-15T13:30:00+02:00",
+    "Docent": null,
+    "IngevoerdDoor": null,
+    "Inhalen": false,
+    "IsVoldoende": true,
+    "TeltMee": true,
+    "Vak": {
+      "Afkorting": "",
+      "Id": 6956273696545849,
+      "Omschrijving": "Wiskunde B",
+      "Volgnr": 0
+    },
+    "VakOntheffing": false,
+    "VakVrijstelling": false,
+    "Vrijstelling": false,
+    "Weging": 2.0,
+    "description": "SE gemiddelde",
+    "extra_weight": 2.0,
+    "hiddenSince": null,
+    "test_date": null
+  }
+]

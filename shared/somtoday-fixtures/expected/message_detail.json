@@ -1,0 +1,37 @@
+{
+  "afzender": {
+    "id": 401,
+    "naam": "Mentor Voorbeeld"
+  },
+  "beantwoordOp": null,
+  "blindeKopieOntvangers": null,
+  "doorgestuurdOp": null,
+  "heeftBijlagen": true,
+  "heeftPrioriteit": false,
+  "id": 1,
+  "inhoud": "Welkom op de ouderavond.",
+  "isGelezen": false,
+  "kopieOntvangers": null,
+  "links": {
+    "bijlagen": {
+      "href": "berichten/berichten/1/bijlagen"
+    },
+    "map": {
+      "href": "berichten/mappen/1/berichten"
+    },
+    "self": {
+      "href": "berichten/berichten/1"
+    }
+  },
+  "mapId": 1,
+  "onderwerp": "Ouderavond",
+  "ontvangers": [
+    {
+      "id": 1000001,
+      "mailGroep": null,
+      "type": null,
+      "weergavenaam": "Fien Voorbeeld"
+    }
+  ],
+  "verzondenOp": "2026-11-08T10:00:00+01:00"
+}

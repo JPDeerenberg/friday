@@ -105,6 +105,7 @@
   import CompensationEditor from "#lib/components/CompensationEditor.svelte";
   import TeacherNamesEditor from "#lib/components/TeacherNamesEditor.svelte";
   import Button from "#lib/components/Button.svelte";
+  import ErrorLogButton from "#lib/components/ErrorLogButton.svelte";
   import Icon from "#lib/components/Icon.svelte";
   import Chip from "#lib/components/Chip.svelte";
   import IconButton from "#lib/components/IconButton.svelte";
@@ -130,6 +131,12 @@
     isDemoMode,
     resetDemo,
   } from "#lib/demo-mode.ts";
+  import { capabilities, currentCapabilities } from "#lib/provider.ts";
+  import {
+    filterSettingsSections,
+    filterStartPageOptions,
+    pickDefaultSettingsSection,
+  } from "#lib/capability-ui.ts";
 
   let isMobile = $state(false);
   let testingNotification = $state<string | null>(null);
@@ -137,8 +144,12 @@
   let notifyPermission = $state<
     "granted" | "denied" | "default" | "unsupported"
   >("default");
-  let activeSection = $state(isWebBuild() ? "agenda" : "ai");
-  let activeSectionTitle = $state("AI Assistent");
+  let activeSection = $state(
+    pickDefaultSettingsSection(
+      isWebBuild(),
+      currentCapabilities().settingsSections,
+    ),
+  );
   // Layout: viewport-based (matches the app's `md` breakpoint), used for sidebar vs master–detail.
   let isDesktopLayout = $state(true);
   // Mobile master–detail: 'list' shows the section list, 'detail' shows a section page
@@ -174,6 +185,7 @@
     return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
   }
   function setMcpEnabled(v: boolean): void {
+    if (!currentCapabilities().features.mcp) return;
     userSettings.update((s) => ({
       ...s,
       mcpEnabled: v,
@@ -182,6 +194,7 @@
     if (v) mcpTokenVisible = true;
   }
   async function refreshMcpStatus(): Promise<void> {
+    if (!currentCapabilities().features.mcp) return;
     if (isWeb) {
       mcpStatus =
         "Alleen beschikbaar in de app (desktop/Android/iOS), niet in de webversie.";
@@ -213,6 +226,7 @@
   }
 
   async function doSync(direction: "both" | "push" | "pull"): Promise<void> {
+    if (!currentCapabilities().features.crossDeviceSync) return;
     if ($personId == null) return;
     syncBusy = true;
     try {
@@ -259,6 +273,7 @@
   // persisted settings whenever sync status changes so the password field and
   // date reflect reality without requiring a manual refresh.
   $effect(() => {
+    if (!$capabilities.features.crossDeviceSync) return;
     const state = $syncStatus.state;
     if (state === "error" || state === "ok") {
       syncSettings = loadSyncSettings();
@@ -277,19 +292,43 @@
   // download-folder picker, "gedeeld" export copy).
   const isIOSDevice = !demo && isIOSDeviceRuntime();
   const isDesktopApp = !isWeb && !isAndroidApp && !isIOSApp;
+  const startPageOptions = $derived(
+    filterStartPageOptions(START_PAGE_OPTIONS, $capabilities.pages),
+  );
   const navItems = $derived.by(() => {
-    const items = sections
+    const items = filterSettingsSections(
+      sections,
+      $capabilities.settingsSections,
+    )
       .filter((s) => !s.hideOnWeb || !isWeb)
       .map((s) => ({ id: s.id, title: s.title }));
     items.push({ id: "about", title: "Over de app" });
     items.push({ id: "demo", title: "Demo-modus" });
     return items;
   });
+  const activeSectionTitle = $derived(
+    navItems.find((n) => n.id === activeSection)?.title ?? "Instellingen",
+  );
+
+  // If the active section is gated out for the current provider, fall back to
+  // a visible section. The `about`/`demo` pseudo-sections stay reachable.
+  $effect(() => {
+    const items = navItems;
+    if (items.length === 0) return;
+    if (items.some((n) => n.id === activeSection)) return;
+    const fallback = pickDefaultSettingsSection(
+      isWeb,
+      $capabilities.settingsSections,
+    );
+    activeSection = items.some((n) => n.id === fallback)
+      ? fallback
+      : items[0].id;
+    if (!isDesktopLayout) mobilePanel = "list";
+  });
 
   function selectSection(id: string) {
+    if (!navItems.some((n) => n.id === id)) return;
     activeSection = id;
-    const match = navItems.find((n) => n.id === id);
-    if (match) activeSectionTitle = match.title;
     if (!isDesktopLayout) {
       mobilePanel = "detail";
     } else {
@@ -343,6 +382,7 @@
   }
 
   async function refreshOfflineInfo() {
+    if (!currentCapabilities().features.offlineSave) return;
     try {
       offlineInfo = await getOfflineStorageInfo();
     } catch {
@@ -369,6 +409,7 @@
   }
 
   async function doOfflineSync() {
+    if (!currentCapabilities().features.offlineSave) return;
     const pid = $personId;
     if (!pid || offlineBusy) return;
     offlineBusy = true;
@@ -395,6 +436,7 @@
   }
 
   async function doOfflineCleanup() {
+    if (!currentCapabilities().features.offlineSave) return;
     if (offlineCleanBusy) return;
     offlineCleanBusy = true;
     offlineMsg = null;
@@ -413,6 +455,7 @@
   }
 
   async function doOfflineClear() {
+    if (!currentCapabilities().features.offlineSave) return;
     if (
       !confirm(
         "Opgeslagen offline-gegevens wissen? Je kunt ze daarna pas weer offline bekijken nadat ze opnieuw zijn opgeslagen.",
@@ -508,10 +551,13 @@
   }
 
   onMount(() => {
-    void loadLastRun().then((run) => {
-      lastOfflineRun = run;
-    });
-    void refreshOfflineInfo();
+    const features = currentCapabilities().features;
+    if (features.offlineSave) {
+      void loadLastRun().then((run) => {
+        lastOfflineRun = run;
+      });
+      void refreshOfflineInfo();
+    }
 
     isMobile =
       /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(
@@ -527,96 +573,98 @@
     mq.addEventListener("change", onMqChange);
     window.addEventListener("resize", onMqChange as any);
 
-    // Load sync interval from native
-    getSyncInterval()
-      .then((interval) => {
-        if (interval && interval > 0) {
-          intervalSeconds = interval;
-          if (isAndroidApp) {
-            const minutes = Math.round(interval / 60);
-            if ([5, 10, 15, 30, 60].includes(minutes)) {
+    if (features.notifications) {
+      // Load sync interval from native
+      getSyncInterval()
+        .then((interval) => {
+          if (interval && interval > 0) {
+            intervalSeconds = interval;
+            if (isAndroidApp) {
+              const minutes = Math.round(interval / 60);
+              if ([5, 10, 15, 30, 60].includes(minutes)) {
+                userSettings.update((s) => ({
+                  ...s,
+                  notifyIntervalMinutes: minutes,
+                }));
+              }
+            }
+          }
+        })
+        .catch((e) => {
+          console.error("Failed to load sync interval", e);
+        });
+
+      getNightSleepConfig()
+        .then((config) => {
+          if (config) {
+            disableSyncAtNight = config.enabled;
+            disableSyncAtNightStart = config.startHour;
+            disableSyncAtNightEnd = config.endHour;
+            if (isAndroidApp) {
               userSettings.update((s) => ({
                 ...s,
-                notifyIntervalMinutes: minutes,
+                notifyNightSleep: config.enabled === true,
+                notifyNightSleepStart: config.startHour,
+                notifyNightSleepEnd: config.endHour,
               }));
             }
           }
-        }
-      })
-      .catch((e) => {
-        console.error("Failed to load sync interval", e);
-      });
+        })
+        .catch((e) => {
+          console.error("Failed to load night sleep config", e);
+        });
 
-    getNightSleepConfig()
-      .then((config) => {
-        if (config) {
-          disableSyncAtNight = config.enabled;
-          disableSyncAtNightStart = config.startHour;
-          disableSyncAtNightEnd = config.endHour;
+      getDisableAllNotifications()
+        .then((disabled) => {
+          disableAllNotifications = disabled;
           if (isAndroidApp) {
             userSettings.update((s) => ({
               ...s,
-              notifyNightSleep: config.enabled === true,
-              notifyNightSleepStart: config.startHour,
-              notifyNightSleepEnd: config.endHour,
+              notifyEnabled: !disabled,
             }));
           }
-        }
-      })
-      .catch((e) => {
-        console.error("Failed to load night sleep config", e);
-      });
-
-    getDisableAllNotifications()
-      .then((disabled) => {
-        disableAllNotifications = disabled;
-        if (isAndroidApp) {
-          userSettings.update((s) => ({
-            ...s,
-            notifyEnabled: !disabled,
-          }));
-        }
-      })
-      .catch((e) => {
-        console.error("Failed to load disable all notifications config", e);
-      });
-
-    if (!isAndroidApp && !isIOSApp) {
-      void getDefaultNotifyAdapter()
-        .permission()
-        .then((permission) => {
-          notifyPermission = permission;
         })
-        .catch(() => {
-          notifyPermission = "unsupported";
+        .catch((e) => {
+          console.error("Failed to load disable all notifications config", e);
         });
-    }
 
-    getDndAccessStatus()
-      .then((granted) => {
-        dndAccessGranted = granted;
-      })
-      .catch((e) => {
-        console.error("Failed to load DND access status", e);
-      });
-
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
-        getDndAccessStatus()
-          .then((granted) => {
-            dndAccessGranted = granted;
+      if (!isAndroidApp && !isIOSApp) {
+        void getDefaultNotifyAdapter()
+          .permission()
+          .then((permission) => {
+            notifyPermission = permission;
           })
-          .catch(() => {});
-        if (!isAndroidApp && !isIOSApp) {
-          void getDefaultNotifyAdapter()
-            .permission()
-            .then((permission) => {
-              notifyPermission = permission;
+          .catch(() => {
+            notifyPermission = "unsupported";
+          });
+      }
+
+      getDndAccessStatus()
+        .then((granted) => {
+          dndAccessGranted = granted;
+        })
+        .catch((e) => {
+          console.error("Failed to load DND access status", e);
+        });
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+          getDndAccessStatus()
+            .then((granted) => {
+              dndAccessGranted = granted;
             })
             .catch(() => {});
+          if (!isAndroidApp && !isIOSApp) {
+            void getDefaultNotifyAdapter()
+              .permission()
+              .then((permission) => {
+                notifyPermission = permission;
+              })
+              .catch(() => {});
+          }
         }
-      }
-    });
+      });
+    }
 
     // Fetch GitHub repo stats (never in the demo: zero network calls).
     if (!demo) {
@@ -644,30 +692,32 @@
       })
       .catch(() => {});
 
-    // Load AI config
-    getAiConfig()
-      .then((config: AiConfig) => {
-        aiApiKey = config.api_key;
-        aiHasKey = config.has_api_key;
-        aiBaseUrl = config.base_url;
-        aiModel = config.model;
-        aiEnabled = config.enabled;
-        aiProvider = config.provider || "openai";
-        aiMode = config.ai_mode ?? "auto";
-        aiUseDataAccess = config.use_data_access ?? true;
-        aiNotesAiCanEdit = config.ai_notes_ai_can_edit ?? true;
-        aiNotesUseInChats = config.ai_notes_use_in_chats ?? true;
-        aiModelOptions = [];
-        aiLoaded = true;
-        // Best-effort: a 404/offline just keeps the static suggestions.
-        if (config.enabled && (config.has_api_key || config.api_key)) {
-          void refreshAiModelOptions();
-        }
-      })
-      .catch((e) => {
-        console.error("Failed to load AI config", e);
-        aiLoaded = true;
-      });
+    // Load AI config only when the provider supports AI.
+    if (features.aiChat) {
+      getAiConfig()
+        .then((config: AiConfig) => {
+          aiApiKey = config.api_key;
+          aiHasKey = config.has_api_key;
+          aiBaseUrl = config.base_url;
+          aiModel = config.model;
+          aiEnabled = config.enabled;
+          aiProvider = config.provider || "openai";
+          aiMode = config.ai_mode ?? "auto";
+          aiUseDataAccess = config.use_data_access ?? true;
+          aiNotesAiCanEdit = config.ai_notes_ai_can_edit ?? true;
+          aiNotesUseInChats = config.ai_notes_use_in_chats ?? true;
+          aiModelOptions = [];
+          aiLoaded = true;
+          // Best-effort: a 404/offline just keeps the static suggestions.
+          if (config.enabled && (config.has_api_key || config.api_key)) {
+            void refreshAiModelOptions();
+          }
+        })
+        .catch((e) => {
+          console.error("Failed to load AI config", e);
+          aiLoaded = true;
+        });
+    }
   });
 
   function goBack() {
@@ -775,6 +825,7 @@
     title: string,
     message: string,
   ) {
+    if (!currentCapabilities().features.notifications) return;
     testingNotification = type;
     notifyTestResult = null;
     try {
@@ -852,6 +903,7 @@
   }
 
   async function requestNotifyPermission() {
+    if (!currentCapabilities().features.notifications) return;
     notifyTestResult = null;
     try {
       const permission = await getDefaultNotifyAdapter().request();
@@ -894,6 +946,7 @@
   }
 
   async function openDndSettings() {
+    if (!currentCapabilities().features.notifications) return;
     try {
       if (dndAccessGranted === true) {
         await triggerDndTest();
@@ -918,6 +971,11 @@
 
   // --- Debug actions ---
   async function loadDebugInfo() {
+    if (
+      !currentCapabilities().features.crossDeviceSync &&
+      !currentCapabilities().features.notifications
+    )
+      return;
     debugLoading = true;
     addLog("info", "Fetching debug info...");
     try {
@@ -936,6 +994,11 @@
   }
 
   async function loadSyncState() {
+    if (
+      !currentCapabilities().features.crossDeviceSync &&
+      !currentCapabilities().features.notifications
+    )
+      return;
     addLog("info", "Fetching sync_state.json...");
     try {
       const result = await getSyncStateDebug();
@@ -959,6 +1022,11 @@
   }
 
   async function doClearState() {
+    if (
+      !currentCapabilities().features.crossDeviceSync &&
+      !currentCapabilities().features.notifications
+    )
+      return;
     addLog("warn", "Clearing sync state...");
     try {
       clearStateResult = await clearSyncState();
@@ -974,6 +1042,11 @@
   }
 
   async function doForceSync() {
+    if (
+      !currentCapabilities().features.crossDeviceSync &&
+      !currentCapabilities().features.notifications
+    )
+      return;
     forceSyncBusy = true;
     addLog("info", "Triggering force sync...");
     try {
@@ -991,6 +1064,7 @@
   }
 
   async function applyInterval() {
+    if (!currentCapabilities().features.notifications) return;
     const clamped = Math.max(900, intervalSeconds); // WorkManager 15-min floor
     addLog(
       "info",
@@ -1010,6 +1084,7 @@
   }
 
   async function applyNightSleep() {
+    if (!currentCapabilities().features.notifications) return;
     addLog(
       "info",
       `Setting night sleep to ${disableSyncAtNight} (${disableSyncAtNightStart}-${disableSyncAtNightEnd})...`,
@@ -1033,6 +1108,7 @@
   }
 
   async function applyDisableAllNotifications() {
+    if (!currentCapabilities().features.notifications) return;
     addLog(
       "info",
       `Setting disable all notifications to ${disableAllNotifications}...`,
@@ -1050,6 +1126,7 @@
   }
 
   async function doExport() {
+    if (!currentCapabilities().features.exportData) return;
     exportBusy = true;
     exportResult = null;
     addLog("info", "Exporteren gestart...");
@@ -1108,6 +1185,7 @@
   }
 
   async function doExportLog() {
+    if (!currentCapabilities().features.exportData) return;
     logExportBusy = true;
     logExportResult = null;
     addLog("info", "Logbestand exporteren gestart...");
@@ -1139,6 +1217,7 @@
   }
 
   async function doClearLogs() {
+    if (!currentCapabilities().features.exportData) return;
     if (
       !confirm(
         "Weet je zeker dat je alle logbestanden wilt wissen? Oude logs zijn daarna niet meer terug te halen.",
@@ -1170,6 +1249,11 @@
   }
 
   async function pickDownloadDir() {
+    if (
+      !currentCapabilities().features.offlineSave &&
+      !currentCapabilities().features.exportData
+    )
+      return;
     pickingDir = true;
     dirError = null;
     try {
@@ -1213,6 +1297,11 @@
   }
 
   function toggleDebug() {
+    if (
+      !currentCapabilities().features.crossDeviceSync &&
+      !currentCapabilities().features.notifications
+    )
+      return;
     debugOpen = !debugOpen;
     if (debugOpen && !debugInfo) loadDebugInfo();
   }
@@ -1223,6 +1312,7 @@
    * `aiModel`: a 404 or an empty list only falls back to the static examples.
    */
   async function refreshAiModelOptions() {
+    if (!currentCapabilities().features.aiChat) return;
     aiModelsLoading = true;
     aiModelsNote = null;
     try {
@@ -1245,6 +1335,7 @@
   }
 
   async function saveAiConfig() {
+    if (!currentCapabilities().features.aiChat) return;
     aiSaving = true;
     try {
       await setAiConfig(
@@ -1268,6 +1359,7 @@
   }
 
   async function testAiConnection() {
+    if (!currentCapabilities().features.aiChat) return;
     aiTesting = true;
     aiTestResult = null;
     try {
@@ -1301,6 +1393,7 @@
 
   /** Probeert één tool-aanroep: alleen bruikbaar met data-toegang en een persoon. */
   async function testAiTools() {
+    if (!currentCapabilities().features.aiChat) return;
     const pid = $personId;
     if (pid == null) {
       aiTestResult = "Log eerst in om tools te testen (persoon-ID ontbreekt).";
@@ -1376,6 +1469,7 @@
   }
 
   async function loadNotes() {
+    if (!currentCapabilities().features.aiChat) return;
     notesLoading = true;
     try {
       applyNotesSnapshot(await getNotes());
@@ -1407,6 +1501,7 @@
   }
 
   async function saveNotesUi() {
+    if (!currentCapabilities().features.aiChat) return;
     notesSaving = true;
     try {
       applyNotesSnapshot(await saveNotes(notesText, notesRevision));
@@ -1425,6 +1520,7 @@
   }
 
   async function toggleNotesHistory() {
+    if (!currentCapabilities().features.aiChat) return;
     notesShowHistory = !notesShowHistory;
     if (notesShowHistory && notesHistory.length === 0) {
       notesHistoryLoading = true;
@@ -1439,6 +1535,7 @@
   }
 
   async function restoreNotesUi(revision: number) {
+    if (!currentCapabilities().features.aiChat) return;
     notesSaving = true;
     try {
       applyNotesSnapshot(await restoreNotesRevision(revision));
@@ -1451,6 +1548,7 @@
   }
 
   async function clearNotesUi() {
+    if (!currentCapabilities().features.aiChat) return;
     if (
       !confirm(
         "Weet je zeker dat je alle notities wilt wissen? Dit kan niet ongedaan worden gemaakt.",
@@ -1470,6 +1568,7 @@
   }
 
   async function clearChatsUi() {
+    if (!currentCapabilities().features.aiChat) return;
     if (
       !confirm(
         "Weet je zeker dat je alle bewaarde gesprekken wilt wissen? Dit kan niet ongedaan worden gemaakt.",
@@ -1487,6 +1586,7 @@
   }
 
   async function loadDiag() {
+    if (!currentCapabilities().features.aiChat) return;
     diagLoading = true;
     try {
       diagEntries = await getAiDiagnostics();
@@ -1508,6 +1608,7 @@
   }
 
   async function clearDiagUi() {
+    if (!currentCapabilities().features.aiChat) return;
     try {
       await clearAiDiagnostics();
       diagEntries = [];
@@ -1518,6 +1619,7 @@
 
   /** Live update while Settings is open (plan 4.6). */
   function onNotesChangedExternally() {
+    if (!currentCapabilities().features.aiChat) return;
     if (notesDirty() || document.activeElement?.id === "aiNotesText") {
       // Never clobber unsaved edits — banner instead.
       notesConflict = true;
@@ -1534,6 +1636,7 @@
   let notesUnlisten: (() => void) | null = null;
 
   onMount(() => {
+    if (!currentCapabilities().features.aiChat) return;
     void loadNotes();
     if (isWeb) {
       const handler = () => onNotesChangedExternally();
@@ -2343,7 +2446,7 @@
           </div>
 
           {#each sections as section, i}
-            {#if (!section.hideOnWeb || !isWeb) && section.id === activeSection}
+            {#if (!section.hideOnWeb || !isWeb) && $capabilities.settingsSections.includes(section.id) && section.id === activeSection}
               <section
                 id="settings-{section.id}"
                 in:fly={{ y: 20, delay: 0 }}
@@ -3811,7 +3914,7 @@
                       <SyncHealthCard />
                     {/if}
                     {#each section.settings as setting (setting.id)}
-                      {#if (!setting.hideOnWeb || !isWeb) && (!setting.hideOnAndroid || !isAndroidApp) && (!setting.hideOnIOS || !isIOSDevice) && (!setting.androidOnly || isAndroidApp) && (!setting.desktopOnly || isDesktopApp) && (setting.type !== "action" || !setting.compactFor)}
+                      {#if (!setting.hideOnWeb || !isWeb) && (!setting.hideOnAndroid || !isAndroidApp) && (!setting.hideOnIOS || !isIOSDevice) && (!setting.androidOnly || isAndroidApp) && (!setting.desktopOnly || isDesktopApp) && (setting.type !== "action" || !setting.compactFor) && (setting.id !== "gamesEnabled" || $capabilities.features.games)}
                         <div
                           class="glass p-5 rounded-m3-md border-white/5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-6 transition-all hover:bg-surface-800/40 {setting.type ===
                             'letters-editor' ||
@@ -3935,7 +4038,14 @@
                             <select
                               value={setting.id === "notifyIntervalMinutes"
                                 ? String($userSettings.notifyIntervalMinutes)
-                                : ($userSettings as any)[setting.id]}
+                                : setting.id === "startPage"
+                                  ? startPageOptions.some(
+                                      (option) =>
+                                        option.value === $userSettings.startPage,
+                                    )
+                                    ? $userSettings.startPage
+                                    : (startPageOptions[0]?.value ?? "dashboard")
+                                  : ($userSettings as any)[setting.id]}
                               onchange={(e) =>
                                 updateSetting(
                                   setting.id,
@@ -3943,7 +4053,7 @@
                                 )}
                               class="bg-surface-800 border-none text-gray-200 text-label-medium rounded-m3-sm px-4 py-2.5 outline-none cursor-pointer hover:bg-surface-700 transition-colors shadow-sm"
                             >
-                              {#each setting.options as option}
+                              {#each setting.id === "startPage" ? startPageOptions : setting.options as option}
                                 <option value={option.value}
                                   >{option.label}</option
                                 >
@@ -4813,6 +4923,18 @@
               </div>
               <UpdatePrefs />
               <div
+                class="glass p-6 rounded-m3-md border-white/5 space-y-3 hover:bg-surface-800/40 transition-all"
+              >
+                <div>
+                  <h3 class="text-title-small text-gray-100">Foutlog</h3>
+                  <p class="text-body-small text-gray-400 mt-1 leading-relaxed">
+                    Bij problemen kun je de foutlog kopiëren en naar de
+                    beheerder sturen; er zitten geen wachtwoorden of tokens in.
+                  </p>
+                </div>
+                <ErrorLogButton variant="outlined" size="sm" />
+              </div>
+              <div
                 class="glass p-6 rounded-m3-md border-white/5 space-y-4 hover:bg-surface-800/40 transition-all"
               >
                 <div class="flex items-center gap-3">
@@ -4942,7 +5064,9 @@
                   </div>
                 {/if}
               </div>
-              {@render debugPanel()}
+              {#if $capabilities.features.crossDeviceSync || $capabilities.features.notifications}
+                {@render debugPanel()}
+              {/if}
             </section>
           {/if}
 
