@@ -1,0 +1,14 @@
+{
+  "email": "info@voorbeeldlyceum.example",
+  "leerjaar": 4,
+  "loopbaan": "havo",
+  "mentoren": ["Mentor Voorbeeld"],
+  "opleiding": "havo 4",
+  "plaats": "Voorbeeldstad",
+  "postcode": "1234 AB",
+  "schoolName": "Voorbeeldlyceum",
+  "stamgroep": "h4b",
+  "straat": "Voorbeeldlaan",
+  "telefoon": "010-0000000",
+  "vestiging": "Hoofdlocatie"
+}

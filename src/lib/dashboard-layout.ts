@@ -48,6 +48,11 @@ export interface DashboardContext {
   demo?: boolean;
   /** Mirrors `userSettings.gamesEnabled`; only games widgets follow it. */
   gamesEnabled?: boolean;
+  /**
+   * Provider capability allow-list (Stage 6). When present, widgets whose id
+   * is not in the list are unavailable: they neither render nor request data.
+   */
+  allowedWidgets?: readonly string[];
 }
 
 export interface DashboardWidgetDefinition {
@@ -309,6 +314,9 @@ export function isWidgetAvailable(
   id: DashboardWidgetId,
   ctx: DashboardContext = {},
 ): boolean {
+  if (ctx.allowedWidgets !== undefined && !ctx.allowedWidgets.includes(id)) {
+    return false;
+  }
   const widget = DASHBOARD_WIDGET_REGISTRY[id];
   if (!widget) return false;
   if (widget.availability === "games") {

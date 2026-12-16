@@ -40,6 +40,7 @@
  */
 
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { isSomtodayActive } from "./provider.ts";
 import {
   buildWidgetSnapshot,
   serializeWidgetSnapshot,
@@ -199,6 +200,8 @@ export function collectWidgetSnapshotInput(
 export async function writeWidgetSnapshot(
   input: WidgetSnapshotInput,
 ): Promise<boolean> {
+  // Somtoday v1 has no home-screen widget snapshots (capability: widgetSnapshots).
+  if (isSomtodayActive()) return false;
   try {
     const json = serializeWidgetSnapshot(buildWidgetSnapshot(input));
     const storedLocally = persistSnapshotJson(json);

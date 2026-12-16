@@ -20,6 +20,19 @@ export const NOTES_CHANGED_EVENT = "friday:ai-notes-changed";
 
 let dbPromise: Promise<IDBPDatabase> | null = null;
 
+/** Close this module's cached IndexedDB connection (full wipe/logout). */
+export async function closeFridayDb(): Promise<void> {
+  const pending = dbPromise;
+  dbPromise = null;
+  if (!pending) return;
+  try {
+    const db = await pending;
+    db?.close();
+  } catch {
+    // Connection already closed/unavailable; nothing to do.
+  }
+}
+
 function getDb(): Promise<IDBPDatabase> {
   if (!dbPromise) {
     dbPromise = openDB(DB_NAME, 1, {

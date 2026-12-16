@@ -1,0 +1,130 @@
+{
+  "items": [
+    {
+      "uniqueIdentifier": "afspraak-item-0001",
+      "beginDatumTijd": "2026-09-07T08:30:00.000+02:00",
+      "eindDatumTijd": "2026-09-07T09:20:00.000+02:00",
+      "beginLesuur": 1,
+      "eindLesuur": 1,
+      "titel": "Wiskunde B",
+      "omschrijving": "<p>Huiswerk: <strong>opgaven 1 t/m 12</strong></p><script>alert('synthetisch')</script>",
+      "locatie": "B2.14",
+      "vak": {
+        "naam": "Wiskunde B",
+        "afkorting": "wisB",
+        "UUID": "vak-wiskunde-b",
+        "links": [
+          { "id": 501, "rel": "self", "type": "onderwijsinrichting.RVak" }
+        ]
+      },
+      "docentNamen": ["A. Voorbeeld"],
+      "afspraakItemType": "ROOSTER",
+      "status": "ACTIEF",
+      "onlineDeelname": false,
+      "bijlagen": [
+        {
+          "links": [
+            { "id": 701, "rel": "self", "href": "/rest/v1/bijlagen/701" }
+          ],
+          "omschrijving": "Werkblad.pdf",
+          "bestand": {
+            "bestandsnaam": "werkblad.pdf",
+            "bestandsgrootte": 1234,
+            "publicUrl": "https://files.example/werkblad.pdf",
+            "bestanddataId": "bestanddata-701"
+          }
+        }
+      ]
+    },
+    {
+      "uniqueIdentifier": "afspraak-item-0002",
+      "beginDatumTijd": "2026-09-07T09:25:00.000+02:00",
+      "eindDatumTijd": "2026-09-07T10:15:00.000+02:00",
+      "beginLesuur": 2,
+      "eindLesuur": 2,
+      "titel": "Scheikunde",
+      "omschrijving": "<p>Deze les vervalt: mevrouw Voorbeeld is ziek.</p>",
+      "locatie": "P0.11",
+      "vak": {
+        "naam": "Scheikunde",
+        "afkorting": "schk",
+        "UUID": "vak-scheikunde"
+      },
+      "docentNamen": ["B. Voorbeeld"],
+      "afspraakItemType": "ROOSTER",
+      "status": "4007",
+      "statusNotifications": [{ "status": "4007", "message": "Uitgevallen" }]
+    },
+    {
+      "uniqueIdentifier": "afspraak-item-0003",
+      "beginDatumTijd": "2026-09-08T08:30:00+02:00",
+      "eindDatumTijd": "2026-09-08T09:20:00+02:00",
+      "beginLesuur": 1,
+      "eindLesuur": 1,
+      "titel": "Topografie Europa",
+      "omschrijving": "<p>Toets met atlas.</p>",
+      "locatie": "A2.12",
+      "vak": {
+        "naam": "Aardrijkskunde",
+        "afkorting": "ak",
+        "UUID": "vak-aardrijkskunde"
+      },
+      "docentNamen": ["C. Voorbeeld"],
+      "afspraakItemType": "ROOSTERTOETS",
+      "status": "ACTIEF"
+    },
+    {
+      "uniqueIdentifier": "afspraak-item-0004",
+      "beginDatumTijd": "2026-09-09T09:25:00+02:00",
+      "eindDatumTijd": "2026-09-09T10:15:00+02:00",
+      "beginLesuur": 2,
+      "eindLesuur": 2,
+      "titel": "Examen Nederlands",
+      "omschrijving": null,
+      "locatie": "A1.06",
+      "vak": {
+        "naam": "Nederlands",
+        "afkorting": "ne",
+        "UUID": "vak-nederlands"
+      },
+      "docentNamen": ["D. Voorbeeld"],
+      "afspraakItemType": "EXAMEN",
+      "status": "ACTIEF"
+    },
+    {
+      "uniqueIdentifier": "afspraak-item-0005",
+      "beginDatumTijd": "2026-11-07T22:20:13",
+      "eindDatumTijd": "2026-11-07T23:10:13",
+      "beginLesuur": 5,
+      "eindLesuur": 5,
+      "titel": "Frans",
+      "omschrijving": "<p>Woordjes unit 3.</p>",
+      "locatie": "A2.03",
+      "vak": {
+        "naf": null,
+        "naam": "Frans",
+        "afkorting": "fa",
+        "UUID": "vak-frans"
+      },
+      "docentNamen": ["E. Voorbeeld"],
+      "afspraakItemType": "ROOSTER",
+      "statusNotifications": [
+        { "status": "2002", "message": "Inschrijving in orde." }
+      ],
+      "onlineDeelname": true
+    },
+    {
+      "uniqueIdentifier": "afspraak-item-0006",
+      "afspraakItemType": "ONBEKEND",
+      "titel": ""
+    },
+    {
+      "beginDatumTijd": "2026-09-10T10:30:00+02:00",
+      "eindDatumTijd": "2026-09-10T11:20:00+02:00",
+      "afspraakItemType": "TOEKOMSTIG_ONBEKEND",
+      "titel": "Onbekend type",
+      "omschrijving": null,
+      "vak": { "naam": "Biologie", "afkorting": "bi" }
+    }
+  ]
+}

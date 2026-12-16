@@ -27,6 +27,7 @@
     handleAuthCallback,
     logout,
     getSyncHealth,
+    __clearSomtodayPersonIdCache,
     type RestoreSessionStatus,
   } from "#lib/api.ts";
   import { syncHealthBanner } from "#lib/sync-health.ts";
@@ -67,6 +68,8 @@
   import CalendarChangesDialog from "#lib/components/CalendarChangesDialog.svelte";
   import QuestToast from "#lib/components/QuestToast.svelte";
   import AIAssistant from "#lib/components/AIAssistant.svelte";
+  import ErrorLogDock from "#lib/components/ErrorLogDock.svelte";
+  import { installErrorLogCapture } from "#lib/error-log.ts";
   import Onboarding from "#lib/components/Onboarding.svelte";
   import WhatsNewSheet from "#lib/components/WhatsNewSheet.svelte";
   import UpdateDialog from "#lib/components/UpdateDialog.svelte";
@@ -85,7 +88,6 @@
     isAndroidTauri,
   } from "#lib/notify-adapters.ts";
   import {
-    clearNotifyState,
     createLiveNotifyEngine,
     notifySettingsFromUserSettings,
     type NotifyEngine,
@@ -99,6 +101,16 @@
   import DemoBanner from "#lib/components/DemoBanner.svelte";
   import { parsePlanDeepLink } from "#lib/plan-automation.ts";
   import { gradeRevealState } from "#lib/grade-reveal.ts";
+  import {
+    activeProvider,
+    capabilities,
+    setActiveProvider,
+    type CapabilityFeature,
+  } from "#lib/provider.ts";
+  import {
+    getSomtodaySessionSummary,
+    restoreSomtodaySession,
+  } from "#lib/somtoday-api.ts";
 
   let { children } = $props();
 
@@ -106,13 +118,30 @@
   // offline sync, notifications, update checks or native invoke paths.
   const demo = isDemoMode();
 
-  // Offline-opslag moet al aan/uit staan vóór de eerste api-aanroep.
-  setOfflineEnabled(!demo && get(userSettings).offlineStorage !== false);
-  let offlineWasOn = !demo && get(userSettings).offlineStorage !== false;
+  // Global error-log capture (SSR/test safe; idempotent).
+  if (typeof window !== "undefined") installErrorLogCapture();
+
+  /** Imperative capability check for non-reactive callbacks. */
+  function hasCapability(feature: CapabilityFeature): boolean {
+    return get(capabilities).features[feature];
+  }
+
+  // Offline-opslag moet al aan/uit staan vóór de eerste api-aanroep. Somtoday
+  // v1 has no offline save: keep every offline path disabled for it.
+  setOfflineEnabled(
+    !demo &&
+      get(capabilities).features.offlineSave &&
+      get(userSettings).offlineStorage !== false,
+  );
+  let offlineWasOn =
+    !demo &&
+    get(capabilities).features.offlineSave &&
+    get(userSettings).offlineStorage !== false;
   $effect(() => {
-    const on = !demo && $userSettings.offlineStorage !== false;
+    const allow = !demo && $capabilities.features.offlineSave;
+    const on = allow && $userSettings.offlineStorage !== false;
     setOfflineEnabled(on);
-    if (offlineWasOn && !on) void clearOffline(); // uitzetten wist de kopie
+    if (offlineWasOn && !on) void clearOffline(); // uitzetten/wisselen wist de kopie
     if (!offlineWasOn && on && $personId)
       void runOfflineSync($personId, { force: true });
     offlineWasOn = on;
@@ -123,6 +152,10 @@
     const pid = $personId;
     void $resumedAt;
     if (demo) return;
+    if (!$capabilities.features.crossDeviceSync) {
+      stopAutoSync();
+      return;
+    }
     if (pid != null) scheduleAutoSync(pid);
     else if (!$isLoggedIn) stopAutoSync();
   });
@@ -139,7 +172,7 @@
 
   /** Bewaar wie er is ingelogd, zodat de app ook zonder internet kan starten. */
   async function rememberIdentity() {
-    if (demo) return;
+    if (demo || !hasCapability("offlineSave")) return;
     const pid = get(personId);
     if (!pid) return;
     await saveIdentity({
@@ -154,6 +187,7 @@
    * app in, in plaats van op het "Geen verbinding"-scherm te blijven staan.
    */
   async function adoptOfflineIdentity(): Promise<boolean> {
+    if (demo || !hasCapability("offlineSave")) return false;
     if (get(isLoggedIn) && get(personId)) return true;
     const id = await loadIdentity();
     if (!id) return false;
@@ -177,10 +211,11 @@
   /** Na (her)verbinden: bewaar alles opnieuw, met een kleine pauze zodat de
    * pagina zelf eerst kan laden. */
   function scheduleOfflineSync(delayMs = 4000) {
-    if (demo) return;
+    if (demo || !hasCapability("offlineSave")) return;
     setTimeout(() => {
       const pid = get(personId);
-      if (pid && get(isLoggedIn)) void runOfflineSync(pid);
+      if (pid && get(isLoggedIn) && hasCapability("offlineSave"))
+        void runOfflineSync(pid);
     }, delayMs);
   }
   let loading = $state(true);
@@ -197,6 +232,7 @@
   /** Eén offline-banner voor browser-offline én server-down. */
   let showOfflineBanner = $derived(
     !demo &&
+      $capabilities.features.offlineSave &&
       $isLoggedIn &&
       (browserOffline || $webCircuit.status === "open" || $offlineStatus.stale),
   );
@@ -241,11 +277,57 @@
   let notifyEngine: NotifyEngine | null = null;
   let stopNotifyAdapter: (() => void) | null = null;
 
+  function startNotifyEngine(): void {
+    if (notifyEngine || !hasCapability("notifications")) return;
+    // One shared adapter: API test buttons and the engine must register the
+    // same desktop action/focus listener.
+    const adapter = getDefaultNotifyAdapter();
+    notifyEngine = createLiveNotifyEngine(
+      {
+        adapter,
+        personId: () => get(personId),
+        isLoggedIn: () => get(isLoggedIn),
+        isOffline: () =>
+          typeof navigator !== "undefined" && navigator.onLine === false,
+        isAndroid: () => isAndroidTauri(),
+      },
+      () => notifySettingsFromUserSettings(get(userSettings)),
+    );
+    void adapter
+      .onActivate((target) => {
+        if (!hasCapability("notifications")) return;
+        if (!target?.page) return;
+        currentPage.set(target.page);
+        mobileSidebarOpen = false;
+      })
+      .then((cleanup) => {
+        stopNotifyAdapter = cleanup;
+      })
+      .catch((e) => console.warn("[Notify] activate listener failed", e));
+    notifyEngine.start();
+  }
+
+  function stopNotifyEngine(): void {
+    notifyEngine?.stop();
+    notifyEngine = null;
+    stopNotifyAdapter?.();
+    stopNotifyAdapter = null;
+  }
+
+  function tickNotify(force = false): void {
+    if (!hasCapability("notifications")) return;
+    void notifyEngine?.tick(force);
+  }
+
   /**
    * Refresh the background-sync hint. Deliberately silent: this is a hint, not
    * an error path, and desktop/web report `supported: false` (no banner).
    */
   async function refreshSyncHealth() {
+    if (!hasCapability("notifications")) {
+      syncBanner = null;
+      return;
+    }
     try {
       syncBanner = syncHealthBanner(await getSyncHealth(), Date.now());
     } catch {
@@ -267,7 +349,7 @@
   let appliedCloseToTray: boolean | null = null;
   let appliedStartAtLogin: boolean | null = null;
   $effect(() => {
-    if (!isDesktopTauri) return;
+    if (!isDesktopTauri || !$capabilities.features.notifications) return;
     const enabled = $userSettings.notifyCloseToTray === true;
     if (appliedCloseToTray === enabled) return;
     appliedCloseToTray = enabled;
@@ -276,7 +358,7 @@
     );
   });
   $effect(() => {
-    if (!isDesktopTauri) return;
+    if (!isDesktopTauri || !$capabilities.features.notifications) return;
     const enabled = $userSettings.notifyStartAtLogin === true;
     if (appliedStartAtLogin === enabled) return;
     appliedStartAtLogin = enabled;
@@ -294,7 +376,7 @@
   // filter for grade tools reads it). Native app only — never web/demo.
   // Re-invoking with the same config is a no-op on the Rust side.
   $effect(() => {
-    if (!isTauri || demo) return;
+    if (!isTauri || demo || !$capabilities.features.mcp) return;
     const enabled = $userSettings.mcpEnabled === true;
     const token =
       typeof $userSettings.mcpToken === "string" ? $userSettings.mcpToken : "";
@@ -324,13 +406,35 @@
     }).catch((e) => console.warn("[MCP] server config failed", e));
   });
 
+  // Notification engine lifecycle is capability-gated and waits until the
+  // provider restore decided so a Somtoday session never starts Magister
+  // polling/notifications. Magister keeps its existing behavior.
+  $effect(() => {
+    const allowed =
+      !demo &&
+      !isAndroidTauri() &&
+      $capabilities.features.notifications &&
+      !loading;
+    if (!allowed) {
+      stopNotifyEngine();
+      return;
+    }
+    startNotifyEngine();
+    return () => stopNotifyEngine();
+  });
+
   // Start polling right after login (web login does not go through handleLogin).
   // The engine's own throttle collapses this with the restore/resume ticks.
   $effect(() => {
-    if ($isLoggedIn && $personId) void notifyEngine?.tick();
+    if (loading || demo || !$capabilities.features.notifications) return;
+    if ($isLoggedIn && $personId) tickNotify();
   });
 
   async function checkAiConfig() {
+    if (demo || !hasCapability("aiChat")) {
+      aiConfigured = false;
+      return;
+    }
     try {
       const config = await getAiConfig();
       aiConfigured = config.enabled && config.has_api_key;
@@ -339,13 +443,19 @@
     }
   }
 
+  $effect(() => {
+    if (!$capabilities.features.aiChat) aiConfigured = false;
+  });
+
   async function handleLogin(account: Account) {
+    setActiveProvider("magister");
     accountInfo.set(account);
     const pid = await getPersonId();
     personId.set(pid);
     isLoggedIn.set(true);
     // A friend link opened before login must still land on the Friends page.
-    if (get(pendingFriendLink)) currentPage.set("friends");
+    if (get(pendingFriendLink) && hasCapability("friends"))
+      currentPage.set("friends");
     try {
       const pic = await getProfilePicture(pid);
       profilePicture.set(pic);
@@ -353,7 +463,7 @@
     await checkAiConfig();
     await rememberIdentity();
     scheduleOfflineSync(2000);
-    void notifyEngine?.tick();
+    tickNotify();
   }
 
   async function attemptRestore(
@@ -361,6 +471,69 @@
   ): Promise<RestoreSessionStatus> {
     if (!isTauri) return attemptWebRestore();
     try {
+      // Somtoday desktop session detection (no network): summary reads the
+      // keyring only. Older/feature-disabled builds reject -> treated absent.
+      let somtodaySummary = null as Awaited<
+        ReturnType<typeof getSomtodaySessionSummary>
+      > | null;
+      try {
+        somtodaySummary = await getSomtodaySessionSummary();
+      } catch {
+        somtodaySummary = null;
+      }
+      if (somtodaySummary?.authenticated) {
+        setActiveProvider("somtoday");
+        let status: RestoreSessionStatus;
+        try {
+          status = await restoreSomtodaySession();
+        } catch (e) {
+          console.warn(
+            "restoreSomtodaySession threw, treating as unavailable",
+            e,
+          );
+          status = "unavailable";
+        }
+        restoreState = status;
+        restoreStatus.set(status);
+        if (status === "restored") {
+          isLoggedIn.set(true);
+          try {
+            const account = await getAccount();
+            accountInfo.set(account);
+          } catch (e) {
+            console.warn(
+              "getAccount after Somtoday restore failed (keeping stale cache)",
+              e,
+            );
+          }
+          try {
+            const pid = await getPersonId();
+            personId.set(pid);
+            try {
+              profilePicture.set(await getProfilePicture(pid));
+            } catch (_) {}
+          } catch (e) {
+            console.warn("getPersonId after Somtoday restore failed", e);
+          }
+          return status;
+        }
+        if (status === "logged_out") {
+          setActiveProvider("magister");
+          __clearSomtodayPersonIdCache();
+          isLoggedIn.set(false);
+          personId.set(null);
+          accountInfo.set(null);
+          profilePicture.set(null);
+          return status;
+        }
+        // unavailable: keep stored provider/tokens, retry on next resume.
+        console.warn(
+          "Somtoday session restore unavailable — will retry on next resume",
+        );
+        return status;
+      }
+
+      setActiveProvider("magister");
       const status = await restoreSession();
       restoreState = status;
       restoreStatus.set(status as any);
@@ -369,7 +542,7 @@
         // subsequent account/person fetches hit a transient network blip.
         // Only restoreSession itself determines 'unavailable' vs 'logged_out'.
         isLoggedIn.set(true);
-        void notifyEngine?.tick();
+        tickNotify();
         // Fetch account info best-effort – failures must NOT flip back to
         // 'unavailable' and hide the UI. Pages will show stale cache via
         // cacheGet fallback when fetchers throw.
@@ -435,12 +608,58 @@
         webRequestBytes,
         bytesToBase64,
       } = await import("#lib/web-session.ts");
+      const { sessionProvider } = await import("#lib/provider.ts");
+      const storedBefore = await loadWebSession();
+      const provider = sessionProvider(storedBefore);
+      setActiveProvider(provider);
+      if (provider === "somtoday") {
+        const status = await restoreWebSession();
+        restoreState = status;
+        restoreStatus.set(status);
+        if (status === "restored") {
+          setActiveProvider("somtoday");
+          isLoggedIn.set(true);
+          try {
+            const account = await getAccount();
+            accountInfo.set(account);
+          } catch (e) {
+            console.warn(
+              "getAccount after Somtoday restore failed (keeping stale cache)",
+              e,
+            );
+          }
+          try {
+            const pid = await getPersonId();
+            personId.set(pid);
+            try {
+              profilePicture.set(await getProfilePicture(pid));
+            } catch (_) {}
+          } catch (e) {
+            console.warn("getPersonId after Somtoday restore failed", e);
+          }
+          return status;
+        }
+        if (status === "logged_out") {
+          setActiveProvider("magister");
+          __clearSomtodayPersonIdCache();
+          isLoggedIn.set(false);
+          personId.set(null);
+          accountInfo.set(null);
+          profilePicture.set(null);
+          return status;
+        }
+        console.warn(
+          "Somtoday session restore unavailable (offline) — will retry on next resume",
+        );
+        return status;
+      }
+      setActiveProvider("magister");
       const status = await restoreWebSession();
       restoreState = status;
       restoreStatus.set(status as any);
       if (status === "restored") {
         isLoggedIn.set(true);
-        void notifyEngine?.tick();
+        tickNotify();
         try {
           const account = await webRequest("GET", "account?noCache=0");
           accountInfo.set(account as Account);
@@ -507,7 +726,8 @@
     try {
       await logout();
     } catch (_) {}
-    await clearNotifyState();
+    stopNotifyEngine();
+    setActiveProvider("magister");
     isLoggedIn.set(false);
     personId.set(null);
     accountInfo.set(null);
@@ -590,38 +810,12 @@
   });
 
   onMount(() => {
-    if (!demo && !isAndroidTauri()) {
-      // One shared adapter: API test buttons and the engine must register the
-      // same desktop action/focus listener.
-      const adapter = getDefaultNotifyAdapter();
-      notifyEngine = createLiveNotifyEngine(
-        {
-          adapter,
-          personId: () => get(personId),
-          isLoggedIn: () => get(isLoggedIn),
-          isOffline: () =>
-            typeof navigator !== "undefined" && navigator.onLine === false,
-          isAndroid: () => isAndroidTauri(),
-        },
-        () => notifySettingsFromUserSettings(get(userSettings)),
-      );
-      void adapter
-        .onActivate((target) => {
-          if (!target?.page) return;
-          currentPage.set(target.page);
-          mobileSidebarOpen = false;
-        })
-        .then((cleanup) => {
-          stopNotifyAdapter = cleanup;
-        })
-        .catch((e) => console.warn("[Notify] activate listener failed", e));
-      notifyEngine.start();
-      void notifyEngine.tick();
-    }
     // Friend links (QR scan / WhatsApp): https://fridayapp.nl/#friend=… — hand them to
     // the Friends page, which asks before adding anyone. The web app reads the URL
     // itself; the Android/desktop app gets it through the deep-link plugin.
+    // Gated by the capability map: Somtoday hides Friends and never handles links.
     const openFriendLink = (url: string | null | undefined) => {
+      if (!hasCapability("friends")) return;
       if (offerFriendLink(url)) {
         currentPage.set("friends");
         if (
@@ -644,17 +838,13 @@
       if (!link) return;
       try {
         if (link.kind === "plan_add") {
-          localStorage.setItem(
-            "friday_pending_plan_add",
-            JSON.stringify(link),
-          );
+          if (!hasCapability("aiSchedule")) return;
+          localStorage.setItem("friday_pending_plan_add", JSON.stringify(link));
           currentPage.set("ai-schedule");
           window.dispatchEvent(new CustomEvent("friday:pending-plan-add"));
         } else {
-          localStorage.setItem(
-            "friday_pending_todo_add",
-            JSON.stringify(link),
-          );
+          if (!hasCapability("todos")) return;
+          localStorage.setItem("friday_pending_todo_add", JSON.stringify(link));
           currentPage.set("todos");
           window.dispatchEvent(new CustomEvent("friday:pending-todo-add"));
         }
@@ -670,34 +860,6 @@
       openFriendLink(url);
       openPlanLink(url);
     };
-    handleDeepLink(location.href);
-    const onHashChange = () => openFriendLink(location.href);
-    window.addEventListener("hashchange", onHashChange);
-    if (isTauri) {
-      import("@tauri-apps/plugin-deep-link")
-        .then(async (dl) => {
-          (await dl.getCurrent())?.forEach(handleDeepLink);
-          await dl.onOpenUrl((urls) => urls.forEach(handleDeepLink));
-        })
-        .catch((e) => console.warn("Deep links niet beschikbaar:", e));
-
-      // Friend links that arrived during a cold start are queued in Rust
-      // (Tauri does not replay events to listeners that register late).
-      // Register the listener first, then drain the queue: both take from the
-      // same slot, so a URL is handled exactly once.
-      void (async () => {
-        try {
-          await listen("friend-link", async () => {
-            const url = await invoke<string | null>("take_friend_link");
-            if (url) openFriendLink(url);
-          });
-          const url = await invoke<string | null>("take_friend_link");
-          if (url) openFriendLink(url);
-        } catch (e) {
-          console.warn("Friend-link listener niet beschikbaar:", e);
-        }
-      })();
-    }
 
     if (!isTauri && !demo) {
       // Warm-up (web only): Render's free tier sleeps after ~15 min idle and
@@ -802,23 +964,9 @@
         // lib.rs emits the raw URL). Cold starts also arrive via the deep-link
         // plugin's getCurrent()/onOpenUrl above (handleDeepLink) once the
         // "friday" scheme is registered; the create path is idempotent.
-        unlistenPlanAdd = await listen<string>(
-          "external-plan-add",
-          (event) => openPlanLink(event.payload),
+        unlistenPlanAdd = await listen<string>("external-plan-add", (event) =>
+          openPlanLink(event.payload),
         );
-      }
-
-      // Desktop: JS timers can be throttled in a hidden webview, so Rust emits
-      // a tick every minute. The engine still applies the 15-minute setting
-      // (payload "manual" bypasses it for the tray's "Nu synchroniseren").
-      if (isDesktopTauri) {
-        try {
-          unlistenNotifyTick = await listen<string>("notify-tick", (event) => {
-            void notifyEngine?.tick(event.payload === "manual");
-          });
-        } catch (e) {
-          console.warn("[Notify] tick listener failed", e);
-        }
       }
 
       // A deep link that arrived before the listener above registered —
@@ -859,6 +1007,54 @@
           await checkAiConfig();
         } catch (_) {}
         loading = false;
+        // Desktop: JS timers can be throttled in a hidden webview, so Rust
+        // emits a tick every minute. The engine still applies the 15-minute
+        // setting (payload "manual" bypasses it). Registered after restore so
+        // a Somtoday session never starts it.
+        if (isDesktopTauri && get(capabilities).features.notifications) {
+          try {
+            unlistenNotifyTick = await listen<string>(
+              "notify-tick",
+              (event) => {
+                tickNotify(event.payload === "manual");
+              },
+            );
+          } catch (e) {
+            console.warn("[Notify] tick listener failed", e);
+          }
+        }
+        // Provider is known now: process deep/friend links only for providers
+        // that support them (Somtoday hides Friends and Friday's Plan).
+        handleDeepLink(location.href);
+        const onHashChange = () => openFriendLink(location.href);
+        window.addEventListener("hashchange", onHashChange);
+        if (isTauri) {
+          import("@tauri-apps/plugin-deep-link")
+            .then(async (dl) => {
+              (await dl.getCurrent())?.forEach(handleDeepLink);
+              await dl.onOpenUrl((urls) => urls.forEach(handleDeepLink));
+            })
+            .catch((e) => console.warn("Deep links niet beschikbaar:", e));
+
+          if (get(capabilities).features.friends) {
+            // Friend links that arrived during a cold start are queued in Rust
+            // (Tauri does not replay events to listeners that register late).
+            void (async () => {
+              try {
+                await listen("friend-link", async () => {
+                  if (!hasCapability("friends")) return;
+                  const url = await invoke<string | null>("take_friend_link");
+                  if (url) openFriendLink(url);
+                });
+                if (!hasCapability("friends")) return;
+                const url = await invoke<string | null>("take_friend_link");
+                if (url) openFriendLink(url);
+              } catch (e) {
+                console.warn("Friend-link listener niet beschikbaar:", e);
+              }
+            })();
+          }
+        }
         void refreshSyncHealth();
         // Silent GitHub update check (24h cache) — fire-and-forget, never blocks
         // startup. Demo makes zero network calls, so skip it there.
@@ -880,12 +1076,12 @@
         // signal after revalidation to avoid double-load on every resume.
         resumedAt.set(Date.now());
         scheduleOfflineSync();
-        checkNotificationTap();
+        if (get(capabilities).features.notifications) checkNotificationTap();
         void refreshSyncHealth();
-        void notifyEngine?.tick();
+        tickNotify();
       };
       document.addEventListener("visibilitychange", handleVisibilityChange);
-      checkNotificationTap();
+      if (get(capabilities).features.notifications) checkNotificationTap();
       // Internet terug: sessie opnieuw controleren, pagina's verversen en
       // de opslag bijwerken.
       const handleOnline = async () => {
@@ -897,7 +1093,7 @@
         resumedAt.set(Date.now());
         scheduleOfflineSync(2000);
         void refreshSyncHealth();
-        void notifyEngine?.tick();
+        tickNotify();
       };
       const handleOffline = () => {
         browserOffline = true;
@@ -906,7 +1102,7 @@
       window.addEventListener("offline", handleOffline);
       (window as any).__friday_online_handler = handleOnline;
       (window as any).__friday_offline_handler = handleOffline;
-      void loadLastSyncAt();
+      if (get(capabilities).features.offlineSave) void loadLastSyncAt();
       // Store for cleanup
       (window as any).__friday_visibility_handler = handleVisibilityChange;
 
@@ -982,8 +1178,7 @@
       if (unlistenBack) unlistenBack();
       if (unlistenNotifyTick) unlistenNotifyTick();
       if (unlistenPlanAdd) unlistenPlanAdd();
-      notifyEngine?.stop();
-      stopNotifyAdapter?.();
+      stopNotifyEngine();
       const hv = (window as any).__friday_visibility_handler;
       if (hv) document.removeEventListener("visibilitychange", hv);
       const oh = (window as any).__friday_online_handler;
@@ -1003,6 +1198,18 @@
     const cp = $currentPage;
     if (cp !== "dashboard") {
       window.history.pushState({ page: cp }, "");
+    }
+  });
+
+  // Route gate: hidden/unported pages (e.g. after a provider switch) fall
+  // back to the dashboard instead of loading a chunk the provider does not
+  // support.
+  $effect(() => {
+    const allowed = $capabilities.pages;
+    if (!allowed.includes($currentPage)) {
+      currentPage.set(
+        allowed.includes("dashboard") ? "dashboard" : "dashboard",
+      );
     }
   });
 
@@ -1138,45 +1345,48 @@
     },
   ];
 
+  const allowedPages = $derived($capabilities.pages);
+  const filteredNavGroups = $derived(
+    navGroups
+      .map((group) => ({
+        ...group,
+        items: group.items.filter((item) => allowedPages.includes(item.id)),
+      }))
+      .filter((group) => group.items.length > 0),
+  );
+  const filteredBottomNavItems = $derived(
+    bottomNavItems.filter(
+      (item) => item.id === "more" || allowedPages.includes(item.id),
+    ),
+  );
+
   async function handleLogout() {
     if (demo) {
       exitDemo();
       return;
     }
     try {
-      if (isTauri) {
-        await logout();
-      } else {
-        const { webBackend, loadWebSession, clearWebSession } =
-          await import("#lib/web-session.ts");
-        const tokens = await loadWebSession();
-        if (tokens) {
-          try {
-            await webBackend().logout(tokens);
-          } catch (_) {}
-        }
-        await clearWebSession();
-        // Todos are per-account too (api.ts logout() clears them on the
-        // Tauri path; this web path bypasses it): never leak them along.
-        try {
-          const { clearAllTodos } = await import("#lib/todos-store.ts");
-          await clearAllTodos();
-        } catch {}
-      }
+      // Full platform logout + local wipe (api.ts logout).
+      await logout();
     } catch (e) {
       console.error("Logout error:", e);
     }
-    await clearNotifyState();
+    stopAutoSync();
+    stopNotifyEngine();
+    setActiveProvider("magister");
     isLoggedIn.set(false);
     personId.set(null);
     accountInfo.set(null);
     profilePicture.set(null);
+    restoreState = "logged_out";
+    restoreStatus.set("logged_out");
     currentPage.set(getStartPage());
     aiConfigured = false;
     mobileSidebarOpen = false;
   }
 
   function navigate(page: string) {
+    if (!get(capabilities).pages.includes(page)) return;
     currentPage.set(page);
     mobileSidebarOpen = false;
   }
@@ -1194,7 +1404,9 @@
     if (id === "more")
       return (
         mobileSidebarOpen ||
-        !bottomNavItems.slice(0, 4).some((i) => i.id === $currentPage)
+        !filteredBottomNavItems
+          .filter((item) => item.id !== "more")
+          .some((i) => i.id === $currentPage)
       );
     return $currentPage === id;
   }
@@ -1227,8 +1439,10 @@
       </div>
       <p class="text-title-medium text-white">Geen verbinding</p>
       <p class="text-body-small text-gray-400 leading-relaxed">
-        Kon niet verbinden met Magister. Je opgeslagen sessie blijft behouden —
-        controleer je internet en probeer opnieuw.
+        Kon niet verbinden met {$capabilities.provider === "somtoday"
+          ? "Somtoday"
+          : "Magister"}. Je opgeslagen sessie blijft behouden — controleer je
+        internet en probeer opnieuw.
       </p>
       <button
         onclick={retryRestore}
@@ -1303,7 +1517,7 @@
             </IconButton>
           </div>
           <nav class="p-4 space-y-5 pb-6">
-            {#each navGroups as group}
+            {#each filteredNavGroups as group}
               <div class="space-y-1">
                 <h3 class="px-3 text-label-small text-gray-500 mb-2">
                   {group.label}
@@ -1325,18 +1539,46 @@
               </div>
             {/each}
             <!-- Profile at bottom of drawer -->
-            <div class="space-y-1 border-t border-surface-700/50 pt-4">
-              <button
-                onclick={() => navigate("profile")}
-                class="w-full flex items-center gap-3 px-4 py-3 rounded-m3-md text-label-large text-gray-400 hover:bg-surface-800 hover:text-gray-200 transition-all"
-              >
-                {#if $profilePicture}
-                  <img
-                    src={photoDataUrl($profilePicture) ?? ""}
-                    alt="Profiel"
-                    class="w-6 h-6 rounded-full object-cover shrink-0"
-                  />
-                {:else}
+            {#if allowedPages.includes("profile")}
+              <div class="space-y-1 border-t border-surface-700/50 pt-4">
+                <button
+                  onclick={() => navigate("profile")}
+                  class="w-full flex items-center gap-3 px-4 py-3 rounded-m3-md text-label-large text-gray-400 hover:bg-surface-800 hover:text-gray-200 transition-all"
+                >
+                  {#if $profilePicture}
+                    <img
+                      src={photoDataUrl($profilePicture) ?? ""}
+                      alt="Profiel"
+                      class="w-6 h-6 rounded-full object-cover shrink-0"
+                    />
+                  {:else}
+                    <span class="text-primary-400">
+                      <svg
+                        class="w-5 h-5"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2.5"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path
+                          d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"
+                        /><circle cx="12" cy="7" r="4" />
+                      </svg>
+                    </span>
+                  {/if}
+                  <span>Profiel</span>
+                </button>
+              </div>
+            {/if}
+            <!-- Settings inside drawer -->
+            {#if allowedPages.includes("settings")}
+              <div class="px-6 py-4 border-t border-surface-800/50 mt-auto">
+                <button
+                  onclick={() => navigate("settings")}
+                  class="w-full flex items-center gap-4 px-4 py-3 rounded-m3-md bg-surface-800/40 text-gray-300 hover:text-white transition-all border border-white/5 shadow-sm active:scale-95"
+                >
                   <span class="text-primary-400">
                     <svg
                       class="w-5 h-5"
@@ -1348,38 +1590,14 @@
                       stroke-linejoin="round"
                     >
                       <path
-                        d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"
-                      /><circle cx="12" cy="7" r="4" />
+                        d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+                      /><circle cx="12" cy="12" r="3" />
                     </svg>
                   </span>
-                {/if}
-                <span>Profiel</span>
-              </button>
-            </div>
-            <!-- Settings inside drawer -->
-            <div class="px-6 py-4 border-t border-surface-800/50 mt-auto">
-              <button
-                onclick={() => navigate("settings")}
-                class="w-full flex items-center gap-4 px-4 py-3 rounded-m3-md bg-surface-800/40 text-gray-300 hover:text-white transition-all border border-white/5 shadow-sm active:scale-95"
-              >
-                <span class="text-primary-400">
-                  <svg
-                    class="w-5 h-5"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2.5"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path
-                      d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
-                    /><circle cx="12" cy="12" r="3" />
-                  </svg>
-                </span>
-                <span class="text-label-large">Instellingen</span>
-              </button>
-            </div>
+                  <span class="text-label-large">Instellingen</span>
+                </button>
+              </div>
+            {/if}
 
             <button
               onclick={handleLogout}
@@ -1432,7 +1650,7 @@
         <nav
           class="flex-1 min-h-0 py-3 px-2 space-y-6 overflow-y-auto no-scrollbar"
         >
-          {#each navGroups as group}
+          {#each filteredNavGroups as group}
             <div class="space-y-1">
               {#if !sidebarCollapsed}
                 <h3 class="px-3 text-label-small text-gray-500 mb-2">
@@ -1463,69 +1681,73 @@
         </nav>
 
         <!-- Profile section -->
-        <button
-          onclick={() => navigate("profile")}
-          class="border-t border-surface-700/50 p-3 hover:bg-surface-800 transition-colors w-full text-left"
-        >
-          <div class="flex items-center gap-3">
-            {#if $profilePicture}
-              <img
-                src={photoDataUrl($profilePicture) ?? ""}
-                alt="Profielfoto"
-                class="w-8 h-8 rounded-full object-cover shrink-0"
-              />
-            {:else}
-              <div
-                class="w-8 h-8 rounded-full bg-primary-600 flex items-center justify-center text-on-fill text-xs font-semibold shrink-0"
-              >
-                {$accountInfo?.Persoon?.Roepnaam?.[0] ?? "?"}
-              </div>
-            {/if}
-            {#if !sidebarCollapsed}
-              <div class="min-w-0">
-                <p class="text-title-small text-gray-200 truncate">
-                  {$accountInfo?.Persoon?.Roepnaam ?? "Gebruiker"}
-                </p>
-                <p class="text-label-small text-gray-500 truncate">
-                  Profiel bekijken
-                </p>
-              </div>
-            {/if}
-          </div>
-        </button>
+        {#if allowedPages.includes("profile")}
+          <button
+            onclick={() => navigate("profile")}
+            class="border-t border-surface-700/50 p-3 hover:bg-surface-800 transition-colors w-full text-left"
+          >
+            <div class="flex items-center gap-3">
+              {#if $profilePicture}
+                <img
+                  src={photoDataUrl($profilePicture) ?? ""}
+                  alt="Profielfoto"
+                  class="w-8 h-8 rounded-full object-cover shrink-0"
+                />
+              {:else}
+                <div
+                  class="w-8 h-8 rounded-full bg-primary-600 flex items-center justify-center text-on-fill text-xs font-semibold shrink-0"
+                >
+                  {$accountInfo?.Persoon?.Roepnaam?.[0] ?? "?"}
+                </div>
+              {/if}
+              {#if !sidebarCollapsed}
+                <div class="min-w-0">
+                  <p class="text-title-small text-gray-200 truncate">
+                    {$accountInfo?.Persoon?.Roepnaam ?? "Gebruiker"}
+                  </p>
+                  <p class="text-label-small text-gray-500 truncate">
+                    Profiel bekijken
+                  </p>
+                </div>
+              {/if}
+            </div>
+          </button>
+        {/if}
 
         <!-- Settings button -->
-        <button
-          onclick={() => navigate("settings")}
-          class="w-full flex items-center gap-3 px-5 py-3 text-gray-400 hover:bg-surface-800 hover:text-gray-200 border-t border-surface-700/50 transition-all group"
-        >
-          <span
-            class="text-lg shrink-0 text-primary-400 group-hover:rotate-45 transition-transform duration-500"
+        {#if allowedPages.includes("settings")}
+          <button
+            onclick={() => navigate("settings")}
+            class="w-full flex items-center gap-3 px-5 py-3 text-gray-400 hover:bg-surface-800 hover:text-gray-200 border-t border-surface-700/50 transition-all group"
           >
-            <svg
-              class="w-5 h-5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
+            <span
+              class="text-lg shrink-0 text-primary-400 group-hover:rotate-45 transition-transform duration-500"
             >
-              <path
-                d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
-              /><circle cx="12" cy="12" r="3" />
-            </svg>
-          </span>
-          {#if !sidebarCollapsed}
-            <span class="truncate text-label-medium">Instellingen</span>
-          {/if}
-        </button>
+              <svg
+                class="w-5 h-5"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path
+                  d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+                /><circle cx="12" cy="12" r="3" />
+              </svg>
+            </span>
+            {#if !sidebarCollapsed}
+              <span class="truncate text-label-medium">Instellingen</span>
+            {/if}
+          </button>
+        {/if}
 
         <!-- Bottom Nav Items (Icons Only) -->
         <div
           class="p-3 border-t border-surface-800/50 flex items-center justify-around bg-surface-950/50"
         >
-          {#each bottomNavItems.slice(0, 4) as item}
+          {#each filteredBottomNavItems.slice(0, 4) as item}
             <button
               onclick={() => navigate(item.id)}
               class="p-2.5 rounded-full transition-all {$currentPage === item.id
@@ -1620,7 +1842,7 @@
           </span>
         </div>
       {/if}
-      {#if $isLoggedIn && syncBanner && !showOfflineBanner}
+      {#if $isLoggedIn && $capabilities.features.notifications && syncBanner && !showOfflineBanner}
         <button
           type="button"
           class="sticky top-0 z-30 w-full flex items-center gap-2 px-4 py-2 bg-amber-500/15 border-b border-amber-500/20 text-amber-300 text-label-medium backdrop-blur text-left"
@@ -1649,12 +1871,14 @@
     </main>
 
     {#if $isLoggedIn}
-      <CalendarChangesDialog />
+      {#if $capabilities.features.notifications}
+        <CalendarChangesDialog />
+      {/if}
       <QuestToast />
     {/if}
 
     <!-- AI Assistant floating button (available on all pages when configured) -->
-    {#if $isLoggedIn && aiConfigured}
+    {#if $isLoggedIn && aiConfigured && $capabilities.features.aiChat}
       <AIAssistant />
     {/if}
 
@@ -1664,10 +1888,14 @@
       <UpdateDialog />
     {/if}
 
+    {#if $isLoggedIn && $activeProvider === "somtoday"}
+      <ErrorLogDock />
+    {/if}
+
     <!-- ====== MOBILE: Fixed bottom tab bar ====== -->
     {#if $isLoggedIn}
       <BottomNav
-        items={bottomNavItems}
+        items={filteredBottomNavItems}
         isActive={isBottomActive}
         onselect={handleBottomNav}
       />

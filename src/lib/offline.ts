@@ -19,6 +19,12 @@ import { logWarn } from "./logger.ts";
 import { SERVER_UNREACHABLE_MESSAGE, WebApiError } from "./backend.ts";
 import { isWebServerDown } from "./web-circuit.ts";
 import { isDemoMode } from "./demo-mode.ts";
+import { activeProvider } from "./provider.ts";
+
+/** Somtoday v1 has no offline save: every offline wrapper stays live-only. */
+function offlineDisabledForProvider(): boolean {
+  return get(activeProvider) === "somtoday";
+}
 import {
   ASSIGNMENT_DAYS_BACK,
   CALENDAR_DAYS_BACK,
@@ -90,6 +96,19 @@ interface FileEntry {
 
 let enabled = true;
 let dbPromise: Promise<IDBPDatabase> | null = null;
+
+/** Close this module's cached IndexedDB connection (full wipe/logout). */
+export async function closeFridayDb(): Promise<void> {
+  const pending = dbPromise;
+  dbPromise = null;
+  if (!pending) return;
+  try {
+    const db = await pending;
+    db?.close();
+  } catch {
+    // Connection already closed/unavailable; nothing to do.
+  }
+}
 
 function getDb(): Promise<IDBPDatabase> {
   if (!dbPromise) {
@@ -287,6 +306,7 @@ async function putKvEntry<T>(key: string, data: T): Promise<void> {
 }
 
 async function kvPut<T>(key: string, data: T): Promise<boolean> {
+  if (offlineDisabledForProvider()) return false;
   try {
     await putKvEntry(key, data);
     offlineStorageState.update((s) =>
@@ -501,9 +521,10 @@ export async function withOfflineMeta<T>(
   fetcher: () => Promise<T>,
   opts: OfflineOptions<T> = {},
 ): Promise<OfflineResult<T>> {
-  // Demo: no offline copy and no real IndexedDB. The demo backend already
-  // keeps everything in memory, so a plain live read is the right behavior.
-  if (!enabled || isDemoMode()) return LIVE_RESULT(await fetcher());
+  // Demo and Somtoday: no offline copy and no real IndexedDB. The demo
+  // backend keeps everything in memory; Somtoday v1 is read-only live data.
+  if (!enabled || isDemoMode() || offlineDisabledForProvider())
+    return LIVE_RESULT(await fetcher());
 
   const stored = await kvGet<T>(key);
   const section = offlineSectionForKey(key);
@@ -591,6 +612,7 @@ export async function updateStored<T>(
   key: string,
   mutate: (v: T) => T,
 ): Promise<void> {
+  if (offlineDisabledForProvider()) return;
   const hit = await kvGet<T>(key);
   if (hit) await kvPut(key, mutate(hit.data));
 }
@@ -1102,7 +1124,7 @@ export async function withOfflineRangeMeta<T>(
   opts: OfflineRangeOptions<T>,
 ): Promise<OfflineResult<T[]>> {
   const { kind, pid, start, end, fetcher, idOf, dateOf } = opts;
-  if (!enabled) {
+  if (!enabled || offlineDisabledForProvider()) {
     const fresh = normalizeRangeFetch(await fetcher());
     return { ...LIVE_RESULT(fresh.items), complete: fresh.complete };
   }
@@ -1192,7 +1214,12 @@ export async function saveFile(
   name: string,
   owner = "",
 ): Promise<boolean> {
-  if (!enabled || blob.size > MAX_OFFLINE_FILE_BYTES) return false;
+  if (
+    !enabled ||
+    offlineDisabledForProvider() ||
+    blob.size > MAX_OFFLINE_FILE_BYTES
+  )
+    return false;
   const now = Date.now();
   try {
     const db = await getDb();
@@ -1342,11 +1369,12 @@ export async function hasFile(url: string): Promise<boolean> {
 
 /** Pad op schijf van een eerder gedownloade bijlage (desktop/Android). */
 export async function saveDownloadedPath(url: string, path: string) {
-  if (!enabled) return;
+  if (!enabled || offlineDisabledForProvider()) return;
   await kvPut(`filepath:${url}`, path);
 }
 
 export async function loadDownloadedPath(url: string): Promise<string | null> {
+  if (offlineDisabledForProvider()) return null;
   return (await kvGet<string>(`filepath:${url}`))?.data ?? null;
 }
 
@@ -1359,7 +1387,7 @@ export interface OfflineIdentity {
 }
 
 export async function saveIdentity(id: OfflineIdentity): Promise<void> {
-  if (!enabled) return;
+  if (!enabled || offlineDisabledForProvider()) return;
   await kvPut("identity", id);
   await kvPut("meta:lastPid", id.personId);
 }
@@ -1368,7 +1396,7 @@ export async function saveIdentity(id: OfflineIdentity): Promise<void> {
 let startupPruneDone = false;
 
 export async function loadIdentity(): Promise<OfflineIdentity | null> {
-  if (!enabled) return null;
+  if (!enabled || offlineDisabledForProvider()) return null;
   const id = (await kvGet<OfflineIdentity>("identity"))?.data ?? null;
   if (id?.personId && !startupPruneDone) {
     startupPruneDone = true;
@@ -1475,7 +1503,7 @@ export async function pruneOfflineByPolicy(
   pid: number,
   today = todayIso(),
 ): Promise<number> {
-  if (!enabled || !pid) return 0;
+  if (!enabled || !pid || offlineDisabledForProvider()) return 0;
   const calendar = await pruneItemsBefore(
     "calendar",
     pid,
@@ -1506,6 +1534,7 @@ const PERSIST_ASKED_KEY = "meta:persistRequested";
 export async function ensurePersistentStorage(
   force = false,
 ): Promise<boolean | null> {
+  if (offlineDisabledForProvider()) return null;
   const storage =
     typeof navigator !== "undefined" ? navigator.storage : undefined;
   if (!storage?.persist) {

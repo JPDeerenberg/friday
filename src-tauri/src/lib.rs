@@ -11,6 +11,7 @@ mod mcp_server;
 mod models;
 mod secure_store;
 mod share_file;
+mod somtoday;
 mod tls;
 
 #[cfg(target_os = "android")]
@@ -168,6 +169,7 @@ pub fn run() {
             Ok(())
         })
         .manage(PendingFriendLink::default())
+        .manage(somtoday::SomtodayState::new())
         .manage(desktop_notify::DesktopNotifyState::new(
             std::env::args().any(|arg| arg == "--hidden"),
         ))
@@ -184,6 +186,23 @@ pub fn run() {
             commands::auth::get_profile_picture,
             commands::auth::logout,
             commands::auth::restore_session,
+            // Somtoday desktop login/session commands (feature `somtoday`,
+            // off by default; commands return a clear error when disabled)
+            somtoday::start_somtoday_login,
+            somtoday::start_somtoday_paste_login,
+            somtoday::complete_somtoday_paste_login,
+            somtoday::restore_somtoday_session,
+            somtoday::get_somtoday_session_status,
+            somtoday::somtoday_session_summary,
+            somtoday::logout_somtoday,
+            somtoday::somtoday_call,
+            // Somtoday test mode (feature `somtoday-probe`, off by default;
+            // stubs return clear Dutch errors/false when disabled)
+            somtoday::somtoday_probe_available,
+            somtoday::somtoday_probe_run,
+            somtoday::somtoday_probe_failure_report,
+            somtoday::somtoday_probe_refresh,
+            somtoday::somtoday_probe_save,
             commands::auth::get_profile_info,
             commands::auth::get_profile_addresses,
             commands::auth::get_profile_authorization,

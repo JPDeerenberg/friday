@@ -1,0 +1,27 @@
+{
+  "items": [
+    {
+      "UUID": "placement-uuid-2026",
+      "huidig": true,
+      "leerjaar": 4,
+      "stamgroepnaam": "h4b",
+      "opleidingsnaam": "havo 4",
+      "schooljaar": { "naam": "2026/2027" },
+      "vestiging": { "naam": "Hoofdlocatie" },
+      "vanafDatum": "2026-08-01",
+      "totDatum": "2027-07-31",
+      "leerling": { "links": [{ "id": 1000001, "rel": "self" }] }
+    },
+    {
+      "UUID": "placement-uuid-2025",
+      "huidig": false,
+      "leerjaar": 3,
+      "stamgroepnaam": "h3b",
+      "opleidingsnaam": "havo 3",
+      "schooljaar": { "naam": "2025/2026" },
+      "vestiging": { "naam": "Hoofdlocatie" },
+      "vanafDatum": "2025-08-01",
+      "totDatum": "2026-07-31"
+    }
+  ]
+}

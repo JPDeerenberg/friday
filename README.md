@@ -10,13 +10,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="Licentie: MIT" /></a>
-  <img src="https://img.shields.io/badge/versie-2.27.0-blue" alt="Versie 2.27.0" />
+  <img src="https://img.shields.io/badge/versie-2.28.0-blue" alt="Versie 2.28.0" />
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Android%20%7C%20iOS%20%7C%20Web-6f42c1" alt="Windows, Linux, macOS, Android, iOS en web" />
 </p>
 
 <p align="center"><a href="#english-version"><strong>English version ↓</strong></a></p>
 
-> **Onofficiële client.** Friday is een open-source, onofficiële client en is niet verbonden met, goedgekeurd door of ondersteund door Magister of Iddink. Gebruik kan in strijd zijn met de voorwaarden van je school of van Magister; die afweging en verantwoordelijkheid zijn van jou.
+> **Onofficiële client.** Friday is een open-source, onofficiële client en is niet verbonden met, goedgekeurd door of ondersteund door Magister, Iddink, Somtoday of Topicus. Gebruik kan in strijd zijn met de voorwaarden van je school, Magister of Somtoday; die afweging en verantwoordelijkheid zijn van jou.
 
 ## Waarom Friday
 
@@ -29,6 +29,7 @@
 - **Snelle updates.** Friday laat weten wanneer er een nieuwe versie is (met release-opmerkingen) en werkt de webversie direct bij.
 - **Offline verder.** Recente agenda, cijfers, berichten en opdrachten blijven beschikbaar uit de cache, ook als het even niet lukt om Magister te bereiken.
 - **Alles van Magister.** Agenda, cijfers, berichten, opdrachten, afwezigheid, activiteiten, bronnen, leermiddelen en studiewijzers in één Nederlandse app.
+- **Ook Somtoday (web, alleen lezen).** Rooster, cijfers, huiswerk, berichten en afwezigheid van Somtoday met een eigen Somtoday-login; wijzigingen en niet-ondersteunde onderdelen blijven verborgen.
 - **Android-extra's.** Achtergrondsynchronisatie met meldingen voor nieuwe cijfers en huiswerk, plus automatische Niet storen tijdens lessen.
 - **Meldingen op desktop en web.** Op Windows en Linux krijg je systeemmeldingen voor nieuwe cijfers, berichten, deadlines en agendawijzigingen, met een systeemvakpictogram, optioneel starten bij inloggen en een optionele achtergrondservice die ook meldt als het venster dicht is. In de browser werken meldingen zolang Friday open is.
 - **Overal.** Windows, Linux, macOS, Android, iPhone (via Sideloadly) en de webversie/PWA.
@@ -113,7 +114,7 @@ MIT — zie [LICENSE](LICENSE). Copyright © 2024 Joris Deerenberg.
 
 An open-source Magister client for your timetable, grades, messages and homework — on Windows, Linux, macOS, Android, iPhone and in your browser.
 
-> **Unofficial client.** Friday is an open-source, unofficial client and is not affiliated with, endorsed by, or supported by Magister or Iddink. Using it may conflict with your school's or Magister's terms of service; that choice and responsibility are yours.
+> **Unofficial client.** Friday is an open-source, unofficial client and is not affiliated with, endorsed by, or supported by Magister, Iddink, Somtoday or Topicus. Using it may conflict with your school's, Magister's or Somtoday's terms of service; that choice and responsibility are yours.
 
 ### Why Friday
 
@@ -126,6 +127,7 @@ An open-source Magister client for your timetable, grades, messages and homework
 - **Update popup.** Friday tells you when a new version is available (with release notes) and updates the web version in place.
 - **Works offline.** Recent timetable, grades, messages and assignments stay available from the cache when Magister cannot be reached.
 - **All of Magister.** Timetable, grades, messages, assignments, absences, activities, sources, learning materials and study guides in one Dutch app.
+- **Also Somtoday (web, read-only).** Timetable, grades, homework, messages and absences from Somtoday with a separate Somtoday login; writes and unsupported sections stay hidden.
 - **Android extras.** Background sync with notifications for new grades and homework, plus automatic Do Not Disturb during lessons.
 - **Desktop and web notifications.** Windows and Linux get system notifications for new grades, messages, deadlines and timetable changes, plus a tray icon, optional start-at-login and an optional background service that keeps notifying when the window is closed. In the browser notifications work while Friday is open.
 - **Everywhere.** Windows, Linux, macOS, Android, iPhone (via Sideloadly) and the web version/PWA.

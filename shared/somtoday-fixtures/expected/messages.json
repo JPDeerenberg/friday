@@ -1,0 +1,102 @@
+[
+  {
+    "afzender": {
+      "id": 8519626371602441,
+      "naam": "Fien Voorbeeld"
+    },
+    "beantwoordOp": null,
+    "blindeKopieOntvangers": null,
+    "doorgestuurdOp": null,
+    "heeftBijlagen": false,
+    "heeftPrioriteit": true,
+    "id": 77,
+    "inhoud": "Dank u wel, ik kom.",
+    "isGelezen": true,
+    "kopieOntvangers": null,
+    "links": {
+      "bijlagen": null,
+      "map": {
+        "href": "berichten/mappen/2/berichten"
+      },
+      "self": {
+        "href": "berichten/berichten/77"
+      }
+    },
+    "mapId": 2,
+    "onderwerp": "Re: Ouderavond",
+    "ontvangers": [
+      {
+        "id": 401,
+        "mailGroep": null,
+        "type": null,
+        "weergavenaam": "Mentor Voorbeeld"
+      }
+    ],
+    "verzondenOp": "2026-11-09T10:00:00+01:00"
+  },
+  {
+    "afzender": {
+      "id": 401,
+      "naam": "Mentor Voorbeeld"
+    },
+    "beantwoordOp": null,
+    "blindeKopieOntvangers": null,
+    "doorgestuurdOp": null,
+    "heeftBijlagen": true,
+    "heeftPrioriteit": false,
+    "id": 1,
+    "inhoud": "Welkom op de ouderavond.",
+    "isGelezen": false,
+    "kopieOntvangers": null,
+    "links": {
+      "bijlagen": {
+        "href": "berichten/berichten/1/bijlagen"
+      },
+      "map": {
+        "href": "berichten/mappen/1/berichten"
+      },
+      "self": {
+        "href": "berichten/berichten/1"
+      }
+    },
+    "mapId": 1,
+    "onderwerp": "Ouderavond",
+    "ontvangers": [
+      {
+        "id": 1000001,
+        "mailGroep": null,
+        "type": null,
+        "weergavenaam": "Fien Voorbeeld"
+      }
+    ],
+    "verzondenOp": "2026-11-08T10:00:00+01:00"
+  },
+  {
+    "afzender": {
+      "id": 1134807394969643,
+      "naam": "Automatisch bericht"
+    },
+    "beantwoordOp": null,
+    "blindeKopieOntvangers": null,
+    "doorgestuurdOp": null,
+    "heeftBijlagen": false,
+    "heeftPrioriteit": false,
+    "id": 88,
+    "inhoud": null,
+    "isGelezen": true,
+    "kopieOntvangers": null,
+    "links": {
+      "bijlagen": null,
+      "map": {
+        "href": "berichten/mappen/1/berichten"
+      },
+      "self": {
+        "href": "berichten/berichten/88"
+      }
+    },
+    "mapId": 1,
+    "onderwerp": null,
+    "ontvangers": null,
+    "verzondenOp": null
+  }
+]

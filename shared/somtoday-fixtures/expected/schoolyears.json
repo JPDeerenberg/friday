@@ -1,0 +1,50 @@
+[
+  {
+    "begin": "2026-08-01",
+    "einde": "2027-07-31",
+    "groep": {
+      "code": "h4b",
+      "id": null,
+      "omschrijving": "h4b"
+    },
+    "id": 2704115537747205,
+    "indicatie": null,
+    "is_hoofd_aanmelding": null,
+    "is_zitten_blijver": null,
+    "lesperiode": {
+      "code": "2026/2027"
+    },
+    "opleiding_code": null,
+    "persoonlijke_mentor": null,
+    "profielen": [],
+    "studie": {
+      "code": "havo 4",
+      "id": null,
+      "omschrijving": "havo 4"
+    }
+  },
+  {
+    "begin": "2025-08-01",
+    "einde": "2026-07-31",
+    "groep": {
+      "code": "h3b",
+      "id": null,
+      "omschrijving": "h3b"
+    },
+    "id": 2700817002862572,
+    "indicatie": null,
+    "is_hoofd_aanmelding": null,
+    "is_zitten_blijver": null,
+    "lesperiode": {
+      "code": "2025/2026"
+    },
+    "opleiding_code": null,
+    "persoonlijke_mentor": null,
+    "profielen": [],
+    "studie": {
+      "code": "havo 3",
+      "id": null,
+      "omschrijving": "havo 3"
+    }
+  }
+]

@@ -1,0 +1,46 @@
+[package]
+name = "somtoday-core"
+version = "2.28.0"
+edition = "2021"
+description = "Shared Somtoday protocol logic for Friday: OAuth/PKCE, web form login, read-only REST client and (optional) local mock. No Tauri, no app state."
+license = "UNLICENSED"
+
+[[bin]]
+name = "somtoday-mock"
+path = "src/bin/somtoday-mock.rs"
+required-features = ["mock"]
+
+[features]
+# Off by default. `mock` is for tests/local rehearsals only (plan v5 §7 Stage 1);
+# never enable it in friend or release builds. It only adds a local in-process
+# HTTP mock server + synthetic fixtures (axum) and the tokio runtime pieces it
+# needs; production paths do not depend on `axum`.
+default = []
+mock = [
+    "dep:axum",
+    "tokio/rt-multi-thread",
+    "tokio/macros",
+    "tokio/net",
+]
+
+[dependencies]
+# Shared protocol helpers: manual cookie jar and bundled-root TLS builder.
+magister-core = { path = "../magister-core" }
+reqwest = { version = "0.13", features = ["json", "rustls-no-provider"], default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.23"
+sha2 = "0.11"
+rand = "0.10"
+url = "2"
+thiserror = "2"
+log = "0.4"
+# Mutex for per-session request serialization and sleep for Retry-After.
+# Runtime/network features are only pulled in through `mock`.
+tokio = { version = "1", features = ["sync", "time"] }
+axum = { version = "0.8", optional = true }
+
+[dev-dependencies]
+# Tests (mock_flow + the ignored live login-page inspection) need a runtime.
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

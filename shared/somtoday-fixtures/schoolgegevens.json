@@ -1,0 +1,14 @@
+{
+  "instellingsnaam": "Voorbeeldlyceum",
+  "huidigeVestiging": { "naam": "Hoofdlocatie", "uuid": "vestiging-1" },
+  "straat": "Voorbeeldlaan",
+  "postcode": "1234 AB",
+  "plaats": "Voorbeeldstad",
+  "telefoonnummer": "010-0000000",
+  "email": "info@voorbeeldlyceum.example",
+  "leerjaar": 4,
+  "loopbaan": "havo",
+  "opleidingNaam": "havo 4",
+  "stamgroepnaam": "h4b",
+  "mentoren": ["Mentor Voorbeeld"]
+}

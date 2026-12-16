@@ -1,0 +1,167 @@
+{
+  "items": [
+    {
+      "links": [
+        {
+          "id": 6001,
+          "rel": "self",
+          "type": "studiewijzer.RSWIAfspraakToekenning"
+        }
+      ],
+      "datumTijd": "2026-09-07T08:30:00+02:00",
+      "lesgroep": {
+        "naam": "h4b",
+        "vak": {
+          "UUID": "vak-wiskunde-b",
+          "naam": "Wiskunde B",
+          "afkorting": "wisB"
+        }
+      },
+      "studiewijzerItem": {
+        "links": [
+          {
+            "id": 7001,
+            "rel": "self",
+            "type": "studiewijzer.RStudiewijzerItem"
+          }
+        ],
+        "onderwerp": "Opgaven 1 t/m 12",
+        "huiswerkType": "HUISWERK",
+        "omschrijving": "<p>Maak opgaven 1 t/m 12.</p><script>alert('x')</script>",
+        "inlevermomenten": [
+          {
+            "startGeldigheid": "2026-09-07T08:30:00+02:00",
+            "eindGeldigheid": "2026-09-07T23:59:00+02:00",
+            "inleveringenAantal": 0,
+            "inleveringenVerwacht": 1
+          }
+        ],
+        "bijlagen": [
+          {
+            "links": [{ "id": 7101, "rel": "self" }],
+            "omschrijving": "Opgaven.pdf",
+            "assemblyResults": [
+              {
+                "assemblyFileType": "DOCUMENT",
+                "fileName": "opgaven.pdf",
+                "fileUrl": "https://files.example/opgaven.pdf",
+                "fileSize": 4096,
+                "contentType": "application/pdf"
+              }
+            ]
+          }
+        ]
+      },
+      "additionalObjects": {
+        "leerlingen": {
+          "items": [{ "links": [{ "id": 1000001, "rel": "self" }] }]
+        },
+        "leerlingenMetInleveringStatus": {
+          "items": [{ "leerlingId": 1000001, "status": "HEROPEND" }]
+        }
+      }
+    },
+    {
+      "links": [{ "id": 6002, "rel": "self" }],
+      "datumTijd": "2026-09-09T10:00:00+02:00",
+      "lesgroep": {
+        "naam": "h4b",
+        "vak": { "naam": "Engels", "afkorting": "en" }
+      },
+      "studiewijzerItem": {
+        "links": [{ "id": 7002, "rel": "self" }],
+        "onderwerp": "Woordjes unit 1",
+        "huiswerkType": "TOETS",
+        "omschrijving": "<p>Leer de woordjes.</p>"
+      }
+    },
+    {
+      "links": [{ "id": 6003, "rel": "self" }],
+      "datumTijd": "2026-09-10T10:00:00+02:00",
+      "lesgroep": {
+        "naam": "h4b",
+        "vak": { "naam": "Frans", "afkorting": "fa" }
+      },
+      "studiewijzerItem": {
+        "links": [{ "id": 7003, "rel": "self" }],
+        "onderwerp": "Grote toets unit 2",
+        "huiswerkType": "GROTE_TOETS",
+        "omschrijving": "Leren voor de grote toets."
+      }
+    },
+    {
+      "links": [{ "id": 6004, "rel": "self" }],
+      "datumTijd": "2026-09-11T10:00:00+02:00",
+      "lesgroep": {
+        "naam": "h4b",
+        "vak": { "naam": "Biologie", "afkorting": "bi" }
+      },
+      "studiewijzerItem": {
+        "links": [{ "id": 7004, "rel": "self" }],
+        "onderwerp": "Lesstof celbiologie",
+        "huiswerkType": "LESSTOF",
+        "omschrijving": "Doorgenomen in de les."
+      }
+    },
+    {
+      "links": [{ "id": 6005, "rel": "self" }],
+      "lesgroep": {
+        "naam": "h4b",
+        "vak": { "naam": "Aardrijkskunde", "afkorting": "ak" }
+      },
+      "studiewijzerItem": {
+        "links": [{ "id": 7005, "rel": "self" }],
+        "onderwerp": "Onbekend type",
+        "omschrijving": null
+      }
+    },
+    {
+      "links": [{ "id": 6006, "rel": "self" }],
+      "datumTijd": "2026-11-20T08:30:00+01:00",
+      "lesgroep": {
+        "naam": "h4b",
+        "vak": { "naam": "Nederlands", "afkorting": "ne" }
+      },
+      "studiewijzerItem": {
+        "links": [{ "id": 7006, "rel": "self" }],
+        "onderwerp": "Boekverslag",
+        "huiswerkType": "HUISWERK",
+        "omschrijving": "<p>Lever je boekverslag in als pdf.</p>",
+        "inlevermomenten": [
+          {
+            "startGeldigheid": "2026-11-01T08:00:00+01:00",
+            "eindGeldigheid": "2026-11-20T23:59:00+01:00",
+            "inleveringenAantal": 1,
+            "inleveringenVerwacht": 1
+          }
+        ],
+        "bijlagen": [
+          {
+            "links": [{ "id": 7106, "rel": "self" }],
+            "omschrijving": "Instructie.pdf",
+            "bestand": {
+              "bestandsnaam": "instructie.pdf",
+              "bestandsgrootte": 2048,
+              "publicUrl": "https://files.example/instructie.pdf",
+              "bestanddataId": "bestanddata-7106"
+            }
+          }
+        ]
+      },
+      "additionalObjects": {
+        "leerlingen": {
+          "items": [{ "links": [{ "id": 1000001, "rel": "self" }] }]
+        },
+        "leerlingenMetInleveringStatus": {
+          "items": [
+            {
+              "leerlingId": 1000001,
+              "status": "AKKOORD",
+              "verzendDatum": "2026-11-15T14:30:00+01:00"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

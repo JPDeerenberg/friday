@@ -1,0 +1,14 @@
+{
+  "items": [
+    {
+      "naam": "Herfstvakantie",
+      "beginDatum": "2026-10-10",
+      "eindDatum": "2026-10-18"
+    },
+    {
+      "naam": "Kerstvakantie",
+      "beginDatum": "2026-12-19",
+      "eindDatum": "2027-01-03"
+    }
+  ]
+}

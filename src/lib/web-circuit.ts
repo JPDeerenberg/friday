@@ -210,6 +210,12 @@ export interface HealthProbeOptions {
   fetchImpl?: typeof fetch;
   now?: number;
   timeoutMs?: number;
+  /**
+   * Probe regardless of the breaker schedule (used before spending a
+   * single-use Somtoday refresh token). Without this the probe only runs
+   * when the breaker is open and due for its scheduled health probe.
+   */
+  force?: boolean;
 }
 
 /**
@@ -222,7 +228,7 @@ export async function probeServerHealth(
   opts: HealthProbeOptions = {},
 ): Promise<boolean> {
   const now = opts.now ?? Date.now();
-  if (!isHealthProbeDue(current, now)) return false;
+  if (!opts.force && !isHealthProbeDue(current, now)) return false;
 
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? HEALTH_PROBE_TIMEOUT_MS;
@@ -245,7 +251,7 @@ export async function probeServerHealth(
       signal,
     });
   } catch (e) {
-    publish(recordWebProbeFailure(current, e));
+    publish(recordWebFailure(current, e));
     return false;
   }
 
@@ -255,7 +261,7 @@ export async function probeServerHealth(
   }
 
   publish(
-    recordWebProbeFailure(
+    recordWebFailure(
       current,
       Object.assign(new Error(`health HTTP ${res.status}`), {
         status: res.status,

@@ -8,7 +8,9 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY svelte.config.js vite.config.js tsconfig.json ./
 COPY src src
+COPY shared shared
 COPY static static
+ENV VITE_SOMTODAY=1
 RUN pnpm build
 
 FROM caddy:2-alpine

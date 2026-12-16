@@ -1,5 +1,6 @@
 import { writable } from "svelte/store";
 import { isDemoMode } from "./demo-mode.ts";
+import PACKAGE_JSON from "../../package.json" with { type: "json" };
 
 // GitHub repo hosting the published releases (assets: .exe/.msi/.deb/.AppImage/.apk).
 // NOTE: the local git remote still points at the old `agenda-tauri` name —
@@ -108,6 +109,11 @@ export interface UpdateAction {
 export function normalizeVersion(v: string): string {
   return (v ?? "").trim().replace(/^[vV]/, "").trim();
 }
+
+/** Build version from package.json (synchronous, safe in web/Node/tests). */
+export const APP_VERSION = normalizeVersion(
+  typeof PACKAGE_JSON?.version === "string" ? PACKAGE_JSON.version : "",
+);
 
 /**
  * Compare two version strings numerically per dot-separated part.

@@ -1,0 +1,24 @@
+[
+  {
+    "aantalOngelezen": 1,
+    "bovenliggendeId": 0,
+    "id": 1,
+    "links": {
+      "berichten": {
+        "href": "somtoday:berichten/1"
+      }
+    },
+    "naam": "Postvak IN"
+  },
+  {
+    "aantalOngelezen": 0,
+    "bovenliggendeId": 0,
+    "id": 2,
+    "links": {
+      "berichten": {
+        "href": "somtoday:berichten/2"
+      }
+    },
+    "naam": "Verzonden"
+  }
+]

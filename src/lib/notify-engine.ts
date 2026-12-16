@@ -117,6 +117,19 @@ const NOTIFY_DB = "friday-notify";
 const NOTIFY_STORE = "state";
 let dbPromise: Promise<IDBPDatabase> | null = null;
 
+/** Close this module's cached IndexedDB connection (full wipe/logout). */
+export async function closeFridayDb(): Promise<void> {
+  const pending = dbPromise;
+  dbPromise = null;
+  if (!pending) return;
+  try {
+    const db = await pending;
+    db?.close();
+  } catch {
+    // Connection already closed/unavailable; nothing to do.
+  }
+}
+
 function notifyDb(): Promise<IDBPDatabase> {
   if (!dbPromise) {
     dbPromise = openDB(NOTIFY_DB, 1, {

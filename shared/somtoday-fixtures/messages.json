@@ -1,0 +1,115 @@
+{
+  "items": [
+    {
+      "datumOudsteOngelezenBoodschap": "2026-11-08T10:00:00",
+      "boodschappen": [
+        {
+          "links": [
+            { "id": 3, "rel": "koppeling", "type": "boodschappen.RBoodschap" }
+          ],
+          "verzendDatum": "2026-11-08T10:00:00",
+          "onderwerp": "Ouderavond",
+          "inhoud": "<p>Welkom op de ouderavond.</p><script>alert('x')</script>",
+          "prioriteit": "NORMAAL",
+          "notificatieType": "Bericht",
+          "mimeType": "text/html",
+          "bijlages": [
+            {
+              "links": [{ "id": 801, "rel": "self" }],
+              "omschrijving": "Uitnodiging.pdf",
+              "assemblyResults": [
+                {
+                  "assemblyFileType": "DOCUMENT",
+                  "fileName": "uitnodiging.pdf",
+                  "fileUrl": "https://files.example/uitnodiging.pdf",
+                  "fileSize": 2048,
+                  "contentType": "application/pdf"
+                }
+              ]
+            }
+          ],
+          "additionalObjects": {
+            "verzondenDoorGebruiker": false,
+            "verzenderCorrespondent": {
+              "naam": "Mentor Voorbeeld",
+              "initialen": "MV",
+              "links": [
+                { "id": 401, "rel": "self", "type": "medewerker.RMedewerker" }
+              ]
+            },
+            "ontvangerCorrespondenten": {
+              "items": [
+                {
+                  "naam": "Fien Voorbeeld",
+                  "links": [{ "id": 1000001, "rel": "self" }]
+                }
+              ]
+            },
+            "actiefVoorGebruiker": true
+          }
+        },
+        {
+          "links": [
+            { "id": 1, "rel": "koppeling", "type": "boodschappen.RBoodschap" }
+          ],
+          "verzendDatum": "2026-11-01T09:00:00",
+          "onderwerp": "Ouderavond (eerste bericht)",
+          "inhoud": "<p>Eerste bericht in de thread.</p>",
+          "additionalObjects": {
+            "verzondenDoorGebruiker": false,
+            "verzenderCorrespondent": { "naam": "Mentor Voorbeeld" },
+            "actiefVoorGebruiker": true
+          }
+        }
+      ]
+    },
+    {
+      "boodschappen": [
+        {
+          "links": [{ "id": 77, "rel": "self" }],
+          "verzendDatum": "2026-11-09T10:00:00",
+          "onderwerp": "Re: Ouderavond",
+          "inhoud": "<p>Dank u wel, ik kom.</p>",
+          "prioriteit": "HOOG",
+          "mimeType": "text/html",
+          "additionalObjects": {
+            "verzondenDoorGebruiker": true,
+            "verzenderCorrespondent": { "naam": "Fien Voorbeeld" },
+            "ontvangerCorrespondenten": {
+              "items": [
+                {
+                  "naam": "Mentor Voorbeeld",
+                  "links": [{ "id": 401, "rel": "self" }]
+                }
+              ]
+            },
+            "actiefVoorGebruiker": true
+          }
+        }
+      ]
+    },
+    {
+      "boodschappen": [
+        {
+          "links": [{ "id": 55, "rel": "self" }],
+          "verzendDatum": "2026-11-02T12:00:00",
+          "onderwerp": "Verwijderd concept",
+          "inhoud": "Niet zichtbaar",
+          "draft": true,
+          "additionalObjects": { "actiefVoorGebruiker": false }
+        }
+      ]
+    },
+    {
+      "boodschappen": [
+        {
+          "links": [{ "id": 88, "rel": "koppeling" }],
+          "onderwerp": null,
+          "inhoud": null,
+          "verzendDatum": null,
+          "additionalObjects": {}
+        }
+      ]
+    }
+  ]
+}

@@ -17,6 +17,8 @@ mod net_guard;
 mod proxy;
 mod quotes;
 mod ratelimit;
+#[cfg(feature = "somtoday")]
+mod somtoday;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -78,6 +80,9 @@ struct AppState {
     quotes_cache: Arc<quotes::QuoteCache>,
     /// Request/failure budgets (login + all `/api/*` routes).
     limits: Arc<Mutex<ratelimit::Limiters>>,
+    /// 24 h in-memory runtime school list cache (feature `somtoday` only).
+    #[cfg(feature = "somtoday")]
+    somtoday_schools: Arc<somtoday::SchoolsCache>,
 }
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -596,6 +601,8 @@ fn build_state() -> AppState {
             .expect("quotes client build"),
         quotes_cache: Arc::new(quotes::QuoteCache::new()),
         limits: Arc::new(Mutex::new(ratelimit::Limiters::new())),
+        #[cfg(feature = "somtoday")]
+        somtoday_schools: Arc::new(somtoday::SchoolsCache::new()),
     }
 }
 
@@ -658,7 +665,12 @@ fn build_router(state: AppState, cors: CorsLayer) -> Router {
         .merge(ai_meta)
         .merge(ai_chat_route)
         .merge(magister_routes)
-        .merge(Router::new().route("/api/quotes", get(stock_quotes)))
+        .merge(Router::new().route("/api/quotes", get(stock_quotes)));
+    // Somtoday routes exist only with feature `somtoday` and sit inside the
+    // same global `/api/*` rate-limit + concurrency group.
+    #[cfg(feature = "somtoday")]
+    let api = api.merge(somtoday::routes());
+    let api = api
         .layer(ConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
         .layer(middleware::from_fn_with_state(state.clone(), api_rate_limit));
 
@@ -865,6 +877,25 @@ mod ref_tests {
         let resp = test_app(cors_layer(None)).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+
+    #[cfg(not(feature = "somtoday"))]
+    #[tokio::test]
+    async fn somtoday_routes_are_absent_without_feature() {
+        for (method, uri) in [
+            (Method::GET, "/api/somtoday/schools"),
+            (Method::POST, "/api/somtoday/call"),
+        ] {
+            let req = with_peer(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+            let resp = test_app(CorsLayer::new()).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
     }
 
     #[tokio::test]

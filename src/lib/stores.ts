@@ -22,6 +22,7 @@ import {
   type CompensationConfig,
 } from "./grades/compensation.ts";
 import { resetLayout, sanitizeLayout } from "./dashboard-layout.ts";
+import { activeProvider } from "./provider.ts";
 import { gradeRevealState } from "./grade-reveal.ts";
 import {
   isDesktopTauriRuntime,
@@ -235,9 +236,7 @@ export const DEFAULT_SETTINGS = {
     // Plan automation (Phase 4): "handmatig" | "voorstel" | "automatisch".
     // See plan-automation.ts; unknown values normalize to "handmatig".
     planAutomationLevel: "handmatig" as
-      | "handmatig"
-      | "voorstel"
-      | "automatisch",
+      "handmatig" | "voorstel" | "automatisch",
     // No auto block may end after this time ("HH:MM").
     cutoffTime: "21:00" as string,
     // Study blocks per upcoming test (auto level).
@@ -304,8 +303,7 @@ export function loadSettings() {
           typeof merged.aiSchedule.cutoffTime !== "string" ||
           !/^([01]\d|2[0-3]):[0-5]\d$/.test(merged.aiSchedule.cutoffTime)
         ) {
-          merged.aiSchedule.cutoffTime =
-            DEFAULT_SETTINGS.aiSchedule.cutoffTime;
+          merged.aiSchedule.cutoffTime = DEFAULT_SETTINGS.aiSchedule.cutoffTime;
         }
         const autoClamp = (
           value: unknown,
@@ -563,23 +561,20 @@ if (typeof window !== "undefined") {
 
   // Desktop notifier service reads notify_prefs.json every tick. Write it
   // whenever a notification setting or the opened-grade reveal state changes
-  // (fail-closed reveal boolean + opened ids travel with the prefs).
+  // (fail-closed reveal boolean + opened ids travel with the prefs). Somtoday
+  // has no desktop notifier (capability map), so never write prefs for it.
   if (isDesktopTauriRuntime()) {
-    userSettings.subscribe((val) => {
+    const syncDesktopPrefs = () => {
+      if (get(activeProvider) === "somtoday") return;
+      const val = get(userSettings);
       void syncDesktopNotifyPrefs(
         val,
         val.gradeReveal !== false,
         get(gradeRevealState).opened,
       );
-    });
-    gradeRevealState.subscribe((reveal) => {
-      const val = get(userSettings);
-      void syncDesktopNotifyPrefs(
-        val,
-        val.gradeReveal !== false,
-        reveal.opened,
-      );
-    });
+    };
+    userSettings.subscribe(syncDesktopPrefs);
+    gradeRevealState.subscribe(syncDesktopPrefs);
   }
 }
 

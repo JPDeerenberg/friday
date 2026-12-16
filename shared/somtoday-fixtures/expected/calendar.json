@@ -1,0 +1,312 @@
+[
+  {
+    "Aantekening": null,
+    "Afgerond": false,
+    "Afwezigheid": null,
+    "Bijlagen": [
+      {
+        "ContentType": "application/pdf",
+        "Grootte": 1234,
+        "Id": 701,
+        "Links": [
+          {
+            "Href": "/rest/v1/bijlagen/701",
+            "Rel": "Self"
+          }
+        ],
+        "Naam": "Werkblad.pdf"
+      }
+    ],
+    "Docenten": [
+      {
+        "Docentcode": null,
+        "Id": 1332397613966289,
+        "Naam": "A. Voorbeeld"
+      }
+    ],
+    "DuurtHeleDag": false,
+    "Einde": "2026-09-07T09:20:00+02:00",
+    "HeeftBijlagen": true,
+    "HerhaalStatus": null,
+    "Id": 4696155521849456,
+    "InfoType": 0,
+    "Inhoud": "Huiswerk: opgaven 1 t/m 12",
+    "IsOnlineDeelname": false,
+    "LesuurTotMet": 1,
+    "LesuurVan": 1,
+    "Links": null,
+    "Lokalen": [
+      {
+        "Naam": "B2.14"
+      }
+    ],
+    "Lokatie": "B2.14",
+    "Omschrijving": "Wiskunde B",
+    "OpdrachtId": null,
+    "Opmerking": null,
+    "Start": "2026-09-07T08:30:00+02:00",
+    "Status": 1,
+    "Subtype": null,
+    "Type": 13,
+    "Vakken": [
+      {
+        "Id": 501,
+        "Naam": "Wiskunde B"
+      }
+    ],
+    "WeergaveType": null,
+    "merged_absence": null,
+    "self_url": null
+  },
+  {
+    "Aantekening": null,
+    "Afgerond": false,
+    "Afwezigheid": null,
+    "Bijlagen": null,
+    "Docenten": [
+      {
+        "Docentcode": null,
+        "Id": 2099349708667170,
+        "Naam": "B. Voorbeeld"
+      }
+    ],
+    "DuurtHeleDag": false,
+    "Einde": "2026-09-07T10:15:00+02:00",
+    "HeeftBijlagen": false,
+    "HerhaalStatus": null,
+    "Id": 4699454056734089,
+    "InfoType": 0,
+    "Inhoud": "Deze les vervalt: mevrouw Voorbeeld is ziek.",
+    "IsOnlineDeelname": null,
+    "LesuurTotMet": 2,
+    "LesuurVan": 2,
+    "Links": null,
+    "Lokalen": [
+      {
+        "Naam": "P0.11"
+      }
+    ],
+    "Lokatie": "P0.11",
+    "Omschrijving": "Scheikunde",
+    "OpdrachtId": null,
+    "Opmerking": null,
+    "Start": "2026-09-07T09:25:00+02:00",
+    "Status": 5,
+    "Subtype": null,
+    "Type": 13,
+    "Vakken": [
+      {
+        "Id": 1650184917941541,
+        "Naam": "Scheikunde"
+      }
+    ],
+    "WeergaveType": null,
+    "merged_absence": null,
+    "self_url": null
+  },
+  {
+    "Aantekening": null,
+    "Afgerond": false,
+    "Afwezigheid": null,
+    "Bijlagen": null,
+    "Docenten": [
+      {
+        "Docentcode": null,
+        "Id": 2479166743749835,
+        "Naam": "C. Voorbeeld"
+      }
+    ],
+    "DuurtHeleDag": false,
+    "Einde": "2026-09-08T09:20:00+02:00",
+    "HeeftBijlagen": false,
+    "HerhaalStatus": null,
+    "Id": 4698354545105878,
+    "InfoType": 2,
+    "Inhoud": "Toets met atlas.",
+    "IsOnlineDeelname": null,
+    "LesuurTotMet": 1,
+    "LesuurVan": 1,
+    "Links": null,
+    "Lokalen": [
+      {
+        "Naam": "A2.12"
+      }
+    ],
+    "Lokatie": "A2.12",
+    "Omschrijving": "Topografie Europa",
+    "OpdrachtId": null,
+    "Opmerking": null,
+    "Start": "2026-09-08T08:30:00+02:00",
+    "Status": 1,
+    "Subtype": null,
+    "Type": 13,
+    "Vakken": [
+      {
+        "Id": 4114705501584824,
+        "Naam": "Aardrijkskunde"
+      }
+    ],
+    "WeergaveType": null,
+    "merged_absence": null,
+    "self_url": null
+  },
+  {
+    "Aantekening": null,
+    "Afgerond": false,
+    "Afwezigheid": null,
+    "Bijlagen": null,
+    "Docenten": [
+      {
+        "Docentcode": null,
+        "Id": 4933739030660868,
+        "Naam": "D. Voorbeeld"
+      }
+    ],
+    "DuurtHeleDag": false,
+    "Einde": "2026-09-09T10:15:00+02:00",
+    "HeeftBijlagen": false,
+    "HerhaalStatus": null,
+    "Id": 4701653079990511,
+    "InfoType": 3,
+    "Inhoud": null,
+    "IsOnlineDeelname": null,
+    "LesuurTotMet": 2,
+    "LesuurVan": 2,
+    "Links": null,
+    "Lokalen": [
+      {
+        "Naam": "A1.06"
+      }
+    ],
+    "Lokatie": "A1.06",
+    "Omschrijving": "Examen Nederlands",
+    "OpdrachtId": null,
+    "Opmerking": null,
+    "Start": "2026-09-09T09:25:00+02:00",
+    "Status": 1,
+    "Subtype": null,
+    "Type": 13,
+    "Vakken": [
+      {
+        "Id": 5243391299870106,
+        "Naam": "Nederlands"
+      }
+    ],
+    "WeergaveType": null,
+    "merged_absence": null,
+    "self_url": null
+  },
+  {
+    "Aantekening": null,
+    "Afgerond": false,
+    "Afwezigheid": null,
+    "Bijlagen": null,
+    "Docenten": null,
+    "DuurtHeleDag": false,
+    "Einde": "2026-09-10T11:20:00+02:00",
+    "HeeftBijlagen": false,
+    "HerhaalStatus": null,
+    "Id": 1945528750458186,
+    "InfoType": 0,
+    "Inhoud": null,
+    "IsOnlineDeelname": null,
+    "LesuurTotMet": null,
+    "LesuurVan": null,
+    "Links": null,
+    "Lokalen": null,
+    "Lokatie": null,
+    "Omschrijving": "Onbekend type",
+    "OpdrachtId": null,
+    "Opmerking": null,
+    "Start": "2026-09-10T10:30:00+02:00",
+    "Status": 1,
+    "Subtype": null,
+    "Type": 13,
+    "Vakken": [
+      {
+        "Id": 3279101638534583,
+        "Naam": "Biologie"
+      }
+    ],
+    "WeergaveType": null,
+    "merged_absence": null,
+    "self_url": null
+  },
+  {
+    "Aantekening": null,
+    "Afgerond": false,
+    "Afwezigheid": null,
+    "Bijlagen": null,
+    "Docenten": [
+      {
+        "Docentcode": null,
+        "Id": 5054263783733045,
+        "Naam": "E. Voorbeeld"
+      }
+    ],
+    "DuurtHeleDag": false,
+    "Einde": "2026-11-07T23:10:13+01:00",
+    "HeeftBijlagen": false,
+    "HerhaalStatus": null,
+    "Id": 4700553568362300,
+    "InfoType": 0,
+    "Inhoud": "Woordjes unit 3.",
+    "IsOnlineDeelname": true,
+    "LesuurTotMet": 5,
+    "LesuurVan": 5,
+    "Links": null,
+    "Lokalen": [
+      {
+        "Naam": "A2.03"
+      }
+    ],
+    "Lokatie": "A2.03",
+    "Omschrijving": "Frans",
+    "OpdrachtId": null,
+    "Opmerking": null,
+    "Start": "2026-11-07T22:20:13+01:00",
+    "Status": 1,
+    "Subtype": null,
+    "Type": 13,
+    "Vakken": [
+      {
+        "Id": 8254781240291500,
+        "Naam": "Frans"
+      }
+    ],
+    "WeergaveType": null,
+    "merged_absence": null,
+    "self_url": null
+  },
+  {
+    "Aantekening": null,
+    "Afgerond": false,
+    "Afwezigheid": null,
+    "Bijlagen": null,
+    "Docenten": null,
+    "DuurtHeleDag": false,
+    "Einde": "",
+    "HeeftBijlagen": false,
+    "HerhaalStatus": null,
+    "Id": 4703852103246933,
+    "InfoType": 0,
+    "Inhoud": null,
+    "IsOnlineDeelname": null,
+    "LesuurTotMet": null,
+    "LesuurVan": null,
+    "Links": null,
+    "Lokalen": null,
+    "Lokatie": null,
+    "Omschrijving": null,
+    "OpdrachtId": null,
+    "Opmerking": null,
+    "Start": "",
+    "Status": 1,
+    "Subtype": null,
+    "Type": 13,
+    "Vakken": null,
+    "WeergaveType": null,
+    "merged_absence": null,
+    "self_url": null
+  }
+]

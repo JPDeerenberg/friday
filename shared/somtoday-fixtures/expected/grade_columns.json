@@ -1,0 +1,93 @@
+[
+  {
+    "HeeftOnderliggendeKolommen": false,
+    "Id": 44,
+    "IsDocentKolom": false,
+    "IsHerkansingKolom": false,
+    "IsPTAKolom": false,
+    "KolomKop": "Proefwerk",
+    "KolomNaam": "Hoofdstuk 1",
+    "KolomNummer": "44",
+    "KolomOmschrijving": "Hoofdstuk 1",
+    "KolomSoort": 1,
+    "KolomVolgNummer": "44"
+  },
+  {
+    "HeeftOnderliggendeKolommen": false,
+    "Id": 45,
+    "IsDocentKolom": false,
+    "IsHerkansingKolom": false,
+    "IsPTAKolom": false,
+    "KolomKop": "Toetskolom",
+    "KolomNaam": "Vrijstelling",
+    "KolomNummer": "45",
+    "KolomOmschrijving": "Vrijstelling",
+    "KolomSoort": 1,
+    "KolomVolgNummer": "45"
+  },
+  {
+    "HeeftOnderliggendeKolommen": true,
+    "Id": 46,
+    "IsDocentKolom": false,
+    "IsHerkansingKolom": true,
+    "IsPTAKolom": false,
+    "KolomKop": "Herkansing",
+    "KolomNaam": "Herkansing H1",
+    "KolomNummer": "46",
+    "KolomOmschrijving": "Herkansing H1",
+    "KolomSoort": 1,
+    "KolomVolgNummer": "46"
+  },
+  {
+    "HeeftOnderliggendeKolommen": false,
+    "Id": 47,
+    "IsDocentKolom": false,
+    "IsHerkansingKolom": false,
+    "IsPTAKolom": false,
+    "KolomKop": "Toetskolom",
+    "KolomNaam": "Telt niet mee",
+    "KolomNummer": "47",
+    "KolomOmschrijving": "Telt niet mee",
+    "KolomSoort": 1,
+    "KolomVolgNummer": "47"
+  },
+  {
+    "HeeftOnderliggendeKolommen": false,
+    "Id": 48,
+    "IsDocentKolom": false,
+    "IsHerkansingKolom": false,
+    "IsPTAKolom": false,
+    "KolomKop": "Toetskolom",
+    "KolomNaam": "Niet gemaakt",
+    "KolomNummer": "48",
+    "KolomOmschrijving": "Niet gemaakt",
+    "KolomSoort": 1,
+    "KolomVolgNummer": "48"
+  },
+  {
+    "HeeftOnderliggendeKolommen": false,
+    "Id": 5488732019686869,
+    "IsDocentKolom": false,
+    "IsHerkansingKolom": false,
+    "IsPTAKolom": false,
+    "KolomKop": null,
+    "KolomNaam": null,
+    "KolomNummer": null,
+    "KolomOmschrijving": null,
+    "KolomSoort": 1,
+    "KolomVolgNummer": null
+  },
+  {
+    "HeeftOnderliggendeKolommen": false,
+    "Id": 49,
+    "IsDocentKolom": false,
+    "IsHerkansingKolom": false,
+    "IsPTAKolom": false,
+    "KolomKop": "Advieskolom",
+    "KolomNaam": "Advies",
+    "KolomNummer": "49",
+    "KolomOmschrijving": "Advies",
+    "KolomSoort": 1,
+    "KolomVolgNummer": "49"
+  }
+]
