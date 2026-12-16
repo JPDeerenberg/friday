@@ -659,9 +659,6 @@
             <p class="text-sm font-medium text-gray-200">
               Inloggen met Somtoday
             </p>
-            <p class="text-xs text-amber-300/90">
-              Onofficieel en niet verbonden met Somtoday of Topicus.
-            </p>
             {#if somtodayDesktopAvailable}
               <p class="text-xs text-gray-400 leading-relaxed">
                 Je logt in op Somtoday's eigen pagina. Je wachtwoord komt nooit

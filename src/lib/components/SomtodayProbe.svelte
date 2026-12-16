@@ -298,9 +298,6 @@
           test
         </span>
       </div>
-      <p class="text-xs text-amber-300/90">
-        Onofficieel en niet verbonden met Somtoday of Topicus.
-      </p>
       <ul
         class="text-xs text-gray-300 space-y-1 list-disc pl-4 leading-relaxed"
       >
