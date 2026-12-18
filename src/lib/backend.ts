@@ -269,6 +269,7 @@ async function recordSomtodayFetchOutcome(
     }
     let errorText = `HTTP ${res.status}`;
     let ref: string | undefined;
+    let detail: string | undefined;
     try {
       if (typeof res.clone === "function") {
         const snippet = await readResponseSnippet(res.clone(), 4096);
@@ -286,6 +287,12 @@ async function recordSomtodayFetchOutcome(
               if (typeof record["ref"] === "string" && record["ref"].trim()) {
                 ref = record["ref"].trim();
               }
+              if (
+                typeof record["detail"] === "string" &&
+                record["detail"].trim()
+              ) {
+                detail = record["detail"].trim();
+              }
             }
           } catch {
             // Non-JSON/HTML bodies are intentionally not logged.
@@ -295,6 +302,7 @@ async function recordSomtodayFetchOutcome(
     } catch {
       // Cloning/parsing must never affect the caller's response.
     }
+    if (detail) errorText = `${errorText} [${detail}]`;
     recordSomtodayRequest({
       method,
       path: url,
