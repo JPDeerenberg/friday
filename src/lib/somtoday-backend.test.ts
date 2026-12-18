@@ -305,6 +305,44 @@ test("somtoday sso exchange never retries a rejected code and skips POST when he
   }
 });
 
+test("somtoday call surfaces an upstream 502 as non-retryable instead of a cold start", async () => {
+  __resetWebCircuitForTests();
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: "Somtoday is niet bereikbaar of had een tijdelijke storing.",
+          ref: "ref-upstream",
+          detail:
+            "op=grades class=transient reason=upstream_http_status upstream=503",
+        }),
+        {
+          status: 502,
+          headers: {
+            "Content-Type": "application/json",
+            "x-friday-upstream": "somtoday",
+          },
+        },
+      )) as typeof fetch;
+    const be = new WebBackend("https://api.test/api");
+    await assert.rejects(
+      () => be.somtodayCall(somtodaySession(), "grades", {}),
+      (e: unknown) =>
+        e instanceof WebApiError &&
+        e.status === 502 &&
+        e.ref === "ref-upstream" &&
+        e.nonRetryable === true &&
+        e.message.includes("Somtoday is niet bereikbaar"),
+    );
+    assert.equal(getWebCircuit().failures, 0);
+    assert.equal(getWebCircuit().status, "closed");
+  } finally {
+    globalThis.fetch = original;
+    __resetWebCircuitForTests();
+  }
+});
+
 test("somtoday refresh probes health first and never calls refresh when probe fails", async () => {
   __resetWebCircuitForTests();
   const original = globalThis.fetch;

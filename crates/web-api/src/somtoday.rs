@@ -375,7 +375,7 @@ async fn resolve_student_id(state: &AppState, tokens: &TokenSet) -> Result<Strin
 }
 
 fn error_json_with_detail(status: StatusCode, message: &str, cref: &str, detail: &str) -> Response {
-    (
+    let mut response = (
         status,
         Json(serde_json::json!({
             "error": message,
@@ -383,7 +383,15 @@ fn error_json_with_detail(status: StatusCode, message: &str, cref: &str, detail:
             "detail": detail,
         })),
     )
-        .into_response()
+        .into_response();
+    // Lets the web client distinguish an upstream Somtoday failure (our
+    // backend answered) from a Render cold-start/edge 502. The browser must
+    // not trip its server-reachability breaker or retry as a cold start.
+    response.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-friday-upstream"),
+        HeaderValue::from_static("somtoday"),
+    );
+    response
 }
 
 /// Safe branch summary for an unexpected SSO classification (host/path and
@@ -1273,12 +1281,12 @@ async fn somtoday_call(
         Err(error) => {
             let cref = new_ref();
             let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let detail = format!("op={op} {}", error.diagnostic());
             eprintln!(
-                "[{cref}] somtoday call failed (HTTP {}, {})",
-                status.as_u16(),
-                error.class()
+                "[{cref}] somtoday call failed (HTTP {}, {detail})",
+                status.as_u16()
             );
-            error_json(status, error.message(), &cref)
+            error_json_with_detail(status, error.message(), &cref, &detail)
         }
     }
 }
