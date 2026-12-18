@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::constants::{
     user_agent, Endpoints, CLAIMS, NATIVE_CLIENT_ID, REDIRECT_URI, SCOPE, SESSION_NO,
+    WEB_CLIENT_ID, WEB_REDIRECT_URI,
 };
 use crate::trace::{safe_host_path, token_response_trace, TokenResponseTrace};
 
@@ -337,6 +338,41 @@ pub fn build_authorize_url(
         query
             .append_pair("session", SESSION_NO)
             .append_pair("claims", CLAIMS);
+    }
+    url.to_string()
+}
+
+/// Build the browser SSO authorize URL for the public web learner client.
+///
+/// Mirrors the official Somtoday web client (PKCE S256, openid + claims,
+/// `tenant_uuid`) and requests `response_mode=fragment` so the authorization
+/// code lands in the URL fragment. Somtoday's own HTTPS callback page consumes
+/// query parameters, but leaves the fragment in the address bar, which makes
+/// the code available to Friday's paste step without a custom-scheme redirect.
+pub fn build_web_sso_authorize_url(
+    authorize_url: &str,
+    code_challenge: &str,
+    state: &str,
+    tenant_uuid: Option<&str>,
+) -> String {
+    let Ok(mut url) = url::Url::parse(authorize_url) else {
+        return authorize_url.to_string();
+    };
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("response_type", "code")
+            .append_pair("client_id", WEB_CLIENT_ID)
+            .append_pair("redirect_uri", WEB_REDIRECT_URI)
+            .append_pair("scope", SCOPE)
+            .append_pair("code_challenge", code_challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", state)
+            .append_pair("response_mode", "fragment");
+        if let Some(tenant) = tenant_uuid.map(str::trim).filter(|t| !t.is_empty()) {
+            query.append_pair("tenant_uuid", tenant);
+        }
+        query.append_pair("claims", CLAIMS);
     }
     url.to_string()
 }
@@ -1032,21 +1068,24 @@ fn token_trace_from_json(
     )
 }
 
-pub(crate) async fn exchange_code_into(
+async fn exchange_code_for_client(
     http: &reqwest::Client,
     endpoints: &Endpoints,
     code: &str,
     verifier: &str,
     tenant_uuid: Option<&str>,
+    client_id: &str,
+    redirect_uri: &str,
+    retry_with_session_no_session: bool,
     trace: &mut LoginTrace,
 ) -> Result<TokenSet, AuthError> {
     let tenant = tenant_uuid.map(str::trim).filter(|t| !t.is_empty());
     let base_fields = [
         ("grant_type", "authorization_code"),
         ("code", code),
-        ("redirect_uri", REDIRECT_URI),
+        ("redirect_uri", redirect_uri),
         ("code_verifier", verifier),
-        ("client_id", NATIVE_CLIENT_ID),
+        ("client_id", client_id),
         ("scope", SCOPE),
         ("claims", CLAIMS),
     ];
@@ -1067,7 +1106,7 @@ pub(crate) async fn exchange_code_into(
             reason: TransientReason::Parse,
         })?;
         trace.token = Some(token_trace_from_json(endpoints, &first, Some(json), None));
-        let tokens = parse_token_response_json(json, NATIVE_CLIENT_ID, None, endpoints)?;
+        let tokens = parse_token_response_json(json, client_id, None, endpoints)?;
         tokens.require_student()?;
         return Ok(tokens);
     }
@@ -1083,6 +1122,12 @@ pub(crate) async fn exchange_code_into(
         first.status,
         first.oauth_error.as_deref().unwrap_or("")
     );
+    if !retry_with_session_no_session {
+        return Err(AuthError::Token(classify_token_http_status(
+            first.status,
+            first.oauth_error.clone(),
+        )));
+    }
 
     let mut retry_fields: Vec<(&str, &str)> = base_fields.to_vec();
     retry_fields.push(("session", SESSION_NO));
@@ -1105,7 +1150,7 @@ pub(crate) async fn exchange_code_into(
             reason: TransientReason::Parse,
         })?;
         trace.token = Some(token_trace_from_json(endpoints, &retry, Some(json), None));
-        let tokens = parse_token_response_json(json, NATIVE_CLIENT_ID, None, endpoints)?;
+        let tokens = parse_token_response_json(json, client_id, None, endpoints)?;
         tokens.require_student()?;
         return Ok(tokens);
     }
@@ -1125,6 +1170,52 @@ pub(crate) async fn exchange_code_into(
         retry.status,
         retry.oauth_error.clone(),
     )))
+}
+
+pub(crate) async fn exchange_code_into(
+    http: &reqwest::Client,
+    endpoints: &Endpoints,
+    code: &str,
+    verifier: &str,
+    tenant_uuid: Option<&str>,
+    trace: &mut LoginTrace,
+) -> Result<TokenSet, AuthError> {
+    exchange_code_for_client(
+        http,
+        endpoints,
+        code,
+        verifier,
+        tenant_uuid,
+        NATIVE_CLIENT_ID,
+        REDIRECT_URI,
+        true,
+        trace,
+    )
+    .await
+}
+
+/// Exchange a browser SSO authorization code from the public web learner
+/// client (PKCE S256, HTTPS redirect URI). Exactly one token POST; an
+/// authorization code is single-use, so there is no automatic retry.
+pub async fn exchange_web_sso_code(
+    http: &reqwest::Client,
+    endpoints: &Endpoints,
+    code: &str,
+    verifier: &str,
+) -> Result<TokenSet, AuthError> {
+    let mut trace = LoginTrace::default();
+    exchange_code_for_client(
+        http,
+        endpoints,
+        code,
+        verifier,
+        None,
+        WEB_CLIENT_ID,
+        WEB_REDIRECT_URI,
+        false,
+        &mut trace,
+    )
+    .await
 }
 
 /// Exchange an authorization code for tokens, recording a safe [`LoginTrace`].
@@ -1271,6 +1362,47 @@ mod tests {
         let header = b64(br#"{"alg":"none","typ":"JWT"}"#);
         let payload = b64(claims.to_string().as_bytes());
         format!("{header}.{payload}.fixture")
+    }
+
+    #[test]
+    fn web_sso_authorize_url_uses_public_client_pkce_and_fragment_mode() {
+        let url = build_web_sso_authorize_url(
+            "https://inloggen.somtoday.nl/oauth2/authorize",
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            "state-marker",
+            Some("tenant-marker"),
+        );
+        let parsed = url::Url::parse(&url).unwrap();
+        let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("response_type").map(String::as_str), Some("code"));
+        assert_eq!(
+            pairs.get("client_id").map(String::as_str),
+            Some(WEB_CLIENT_ID)
+        );
+        assert_eq!(
+            pairs.get("redirect_uri").map(String::as_str),
+            Some(WEB_REDIRECT_URI)
+        );
+        assert_eq!(pairs.get("scope").map(String::as_str), Some("openid"));
+        assert_eq!(
+            pairs.get("code_challenge").map(String::as_str),
+            Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+        );
+        assert_eq!(
+            pairs.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(pairs.get("state").map(String::as_str), Some("state-marker"));
+        assert_eq!(
+            pairs.get("response_mode").map(String::as_str),
+            Some("fragment")
+        );
+        assert_eq!(
+            pairs.get("tenant_uuid").map(String::as_str),
+            Some("tenant-marker")
+        );
+        assert_eq!(pairs.get("claims").map(String::as_str), Some(CLAIMS));
+        assert!(!pairs.contains_key("session"));
     }
 
     #[test]

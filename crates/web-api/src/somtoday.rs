@@ -61,6 +61,9 @@ const REFRESH_FAILED_MESSAGE: &str = "Verversen mislukt, controleer je verbindin
 const SCHOOLS_FAILED_MESSAGE: &str =
     "Scholenlijst kon niet worden opgehaald. Probeer het later opnieuw.";
 const NO_REFRESH_TOKEN_MESSAGE: &str = "Geen refresh-token meegegeven.";
+const SSO_INCOMPLETE_MESSAGE: &str = "De Somtoday-login is onvolledig. Open de login opnieuw.";
+const SSO_EXPIRED_MESSAGE: &str =
+    "De Somtoday-login is verlopen of al gebruikt. Open de login opnieuw.";
 
 /// One school entry returned to the browser (`{ uuid, naam, plaats }`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -787,6 +790,132 @@ async fn refresh(State(state): State<AppState>, Json(body): Json<SomtodayRefresh
 /// Stage 4 test-mode routes: compiled only with `somtoday-probe` AND active
 /// only when runtime env `SOMTODAY_PROBE=1`. Otherwise every probe route
 /// answers 404 (test/dev only; never enabled by default or in release).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SomtodaySsoExchangeBody {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default, alias = "code_verifier")]
+    code_verifier: Option<String>,
+}
+
+fn valid_pkce_verifier(value: &str) -> bool {
+    (43..=128).contains(&value.len())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+}
+
+fn classify_sso_exchange_error(error: &AuthError) -> LoginFailure {
+    match error {
+        AuthError::NotStudent => LoginFailure {
+            status: StatusCode::FORBIDDEN,
+            message: NOT_STUDENT_MESSAGE,
+            reason: "not_student",
+            count_failure: false,
+        },
+        AuthError::Token(TokenError::Transient {
+            status: Some(429), ..
+        }) => LoginFailure {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: THROTTLED_MESSAGE,
+            reason: "token_throttled",
+            count_failure: false,
+        },
+        AuthError::Token(TokenError::Transient { .. }) => LoginFailure {
+            status: StatusCode::BAD_GATEWAY,
+            message: NETWORK_MESSAGE,
+            reason: "token_transient",
+            count_failure: false,
+        },
+        AuthError::Token(TokenError::Rejected { .. }) | AuthError::OAuthError(_) => LoginFailure {
+            status: StatusCode::BAD_REQUEST,
+            message: SSO_EXPIRED_MESSAGE,
+            reason: "sso_code_rejected",
+            count_failure: false,
+        },
+        AuthError::StateMismatch
+        | AuthError::MissingCode
+        | AuthError::LoginPage
+        | AuthError::InvalidCallbackUrl
+        | AuthError::InvalidIdToken => LoginFailure {
+            status: StatusCode::BAD_GATEWAY,
+            message: UNEXPECTED_MESSAGE,
+            reason: "auth_flow",
+            count_failure: false,
+        },
+    }
+}
+
+/// `POST /api/somtoday/sso/exchange`: stateless browser-SSO code exchange for
+/// the public web learner client. Body: `{ code, codeVerifier }` (snake_case
+/// aliases accepted). No password or token is stored/logged; the single code
+/// exchange runs against fixed Somtoday endpoints and returns the normal
+/// browser session shape. The client verifies `state` before calling, and
+/// PKCE binds the code to this attempt.
+async fn sso_exchange(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<SomtodaySsoExchangeBody>,
+) -> Response {
+    let code = body.code.unwrap_or_default();
+    let code = code.trim();
+    let verifier = body.code_verifier.unwrap_or_default();
+    let verifier = verifier.trim();
+    if code.is_empty()
+        || verifier.is_empty()
+        || code.len() > 8192
+        || code.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !valid_pkce_verifier(verifier)
+    {
+        let cref = new_ref();
+        return error_json(StatusCode::BAD_REQUEST, SSO_INCOMPLETE_MESSAGE, &cref);
+    }
+
+    let ip = client_ip(&headers, addr);
+    let blocked = {
+        let mut limits = state.limits.lock().await;
+        limits
+            .login_ip
+            .check_with_retry(&format!("somtoday-sso-ip:{ip}"))
+            .err()
+    };
+    if let Some(retry) = blocked {
+        return rate_limited(
+            retry,
+            "Te veel inlogpogingen, probeer het later opnieuw.",
+            "somtoday-sso-ip",
+        );
+    }
+
+    let endpoints = default_endpoints();
+    let result = auth::exchange_web_sso_code(&state.no_redirect, &endpoints, code, verifier).await;
+    match result {
+        Ok(tokens) => match resolve_student_id(&state, &tokens).await {
+            Ok(student_id) => {
+                let out = session_out(&tokens, Some(student_id));
+                (StatusCode::OK, Json(serde_json::to_value(&out).unwrap())).into_response()
+            }
+            Err(message) => {
+                let cref = new_ref();
+                eprintln!("[{cref}] somtoday sso exchange failed (HTTP 502, student_id)");
+                error_json(StatusCode::BAD_GATEWAY, &message, &cref)
+            }
+        },
+        Err(error) => {
+            let failure = classify_sso_exchange_error(&error);
+            let cref = new_ref();
+            eprintln!(
+                "[{cref}] somtoday sso exchange failed (HTTP {}, {})",
+                failure.status.as_u16(),
+                failure.reason
+            );
+            error_json(failure.status, failure.message, &cref)
+        }
+    }
+}
+
 #[cfg(feature = "somtoday-probe")]
 pub const PROBE_BODY_LIMIT: usize = 256 * 1024;
 #[cfg(feature = "somtoday-probe")]
@@ -1160,6 +1289,7 @@ pub fn routes() -> Router<AppState> {
     let base = Router::new()
         .route("/api/somtoday/schools", get(schools))
         .route("/api/somtoday/login", post(login))
+        .route("/api/somtoday/sso/exchange", post(sso_exchange))
         .route("/api/somtoday/refresh", post(refresh))
         .route_layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
         .route_layer(TimeoutLayer::with_status_code(
@@ -1544,6 +1674,46 @@ mod tests {
     }
 
     #[test]
+    fn sso_exchange_validates_verifier_and_body_aliases() {
+        assert!(valid_pkce_verifier(&"a".repeat(43)));
+        assert!(valid_pkce_verifier(&"A-z_0.~".repeat(9)));
+        assert!(!valid_pkce_verifier(&"a".repeat(42)));
+        assert!(!valid_pkce_verifier(&"a".repeat(129)));
+        assert!(!valid_pkce_verifier(
+            "has space in the verifier ................................"
+        ));
+        let camel: SomtodaySsoExchangeBody = serde_json::from_value(serde_json::json!({
+            "code": "auth-code-marker",
+            "codeVerifier": "verifier-marker"
+        }))
+        .unwrap();
+        assert_eq!(camel.code.as_deref(), Some("auth-code-marker"));
+        assert_eq!(camel.code_verifier.as_deref(), Some("verifier-marker"));
+        let snake: SomtodaySsoExchangeBody = serde_json::from_value(serde_json::json!({
+            "code": "auth-code-marker",
+            "code_verifier": "verifier-marker"
+        }))
+        .unwrap();
+        assert_eq!(snake.code.as_deref(), Some("auth-code-marker"));
+        assert_eq!(snake.code_verifier.as_deref(), Some("verifier-marker"));
+        let not_student = classify_sso_exchange_error(&AuthError::NotStudent);
+        assert_eq!(not_student.status, StatusCode::FORBIDDEN);
+        assert_eq!(not_student.message, NOT_STUDENT_MESSAGE);
+        let rejected = classify_sso_exchange_error(&AuthError::Token(TokenError::Rejected {
+            status: 400,
+            oauth_error: Some("invalid_grant".into()),
+        }));
+        assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+        assert_eq!(rejected.message, SSO_EXPIRED_MESSAGE);
+        assert!(!rejected.count_failure);
+        let throttled = classify_sso_exchange_error(&AuthError::Token(TokenError::Transient {
+            status: Some(429),
+            reason: somtoday_core::auth::TransientReason::RateLimited,
+        }));
+        assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
     fn login_and_refresh_bodies_accept_camel_and_snake_case() {
         let camel: SomtodayLoginBody = serde_json::from_value(serde_json::json!({
             "schoolUuid": "u-1", "username": "user", "password": "pw"
@@ -1624,6 +1794,46 @@ mod tests {
             Some("https://api.somtoday.nl")
         );
         assert_eq!(snake.student_id.as_deref(), Some("4242"));
+    }
+
+    fn sso_post(body: Vec<u8>) -> axum::extract::Request {
+        use axum::extract::ConnectInfo;
+        let mut request = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/api/somtoday/sso/exchange")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo(
+            "203.0.113.5:443".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        request
+    }
+
+    #[tokio::test]
+    async fn sso_exchange_route_rejects_malformed_requests_without_network() {
+        use tower::ServiceExt;
+        let app = call_test_app();
+        let verifier = "a".repeat(64);
+        let cases = [
+            serde_json::json!({}),
+            serde_json::json!({"code": "auth-code-marker", "codeVerifier": "short"}),
+            serde_json::json!({"code": "has space", "codeVerifier": verifier}),
+            serde_json::json!({"codeVerifier": verifier}),
+        ];
+        for body in cases {
+            let response = app
+                .clone()
+                .oneshot(sso_post(serde_json::to_vec(&body).unwrap()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let value = response_json(response).await;
+            assert_eq!(value["error"], SSO_INCOMPLETE_MESSAGE);
+            assert!(value["ref"].as_str().is_some());
+            assert!(!value.to_string().contains("auth-code-marker"));
+            assert!(!value.to_string().contains(&"a".repeat(43)));
+        }
     }
 
     fn call_test_app() -> axum::Router {

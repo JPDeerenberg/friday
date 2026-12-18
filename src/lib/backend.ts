@@ -962,6 +962,59 @@ export class WebBackend implements Backend {
   }
 
   /**
+   * Complete a browser SSO attempt: exchange the authorization code from the
+   * public web learner client for tokens via `POST /somtoday/sso/exchange`.
+   * Health-check first so a sleeping free-tier server never receives a
+   * single-use code; then exactly one exchange POST (no automatic retry).
+   */
+  async somtodaySsoExchange(
+    code: string,
+    codeVerifier: string,
+  ): Promise<PasswordLoginResult> {
+    const healthy = await probeServerHealth(apiHealthUrl(this.base), {
+      force: true,
+    });
+    if (!healthy) throw new WebApiError(503, SERVER_STARTING_MESSAGE);
+    let res: Response;
+    try {
+      res = await apiFetch(
+        `${this.base}/somtoday/sso/exchange`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code, codeVerifier }),
+        },
+        { timeoutMs: 65_000, bypassBreaker: true },
+      );
+    } catch (e) {
+      if (e instanceof WebApiError) throw e;
+      throw new WebApiError(
+        0,
+        "De server is niet bereikbaar. Probeer het opnieuw.",
+      );
+    }
+    if (!res.ok) {
+      const fallback = isServerStartingStatus(res.status)
+        ? SERVER_STARTING_MESSAGE
+        : res.status === 429
+          ? "Te veel inlogpogingen, probeer het later opnieuw."
+          : `Somtoday-login voltooien mislukt (HTTP ${res.status})`;
+      await throwApiError(res, fallback);
+    }
+    const tokens = parseSomtodaySessionTokens(await parseJsonResponse(res));
+    if (!tokens) {
+      throw new WebApiError(
+        502,
+        "Onverwacht antwoord van de server. Probeer het opnieuw.",
+      );
+    }
+    return {
+      tokens,
+      accountId: tokens.studentId ?? "",
+    };
+  }
+
+  /**
    * Somtoday test mode: check whether the server has probe routes enabled
    * (`SOMTODAY_PROBE=1` + feature `somtoday-probe`). Single GET, never
    * retried; any failure/404 hides the test-mode UI.

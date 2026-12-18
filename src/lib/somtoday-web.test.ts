@@ -2,11 +2,25 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  SOMTODAY_AUTHORIZE_URL,
   SOMTODAY_NATIVE_CLIENT_ID,
+  SOMTODAY_SSO_ATTEMPT_KEY,
+  SOMTODAY_SSO_TTL_MS,
+  SOMTODAY_WEB_CLAIMS,
+  SOMTODAY_WEB_CLIENT_ID,
+  SOMTODAY_WEB_REDIRECT_URI,
+  buildSomtodayWebSsoUrl,
+  clearSomtodaySsoAttempt,
+  createSomtodaySsoStart,
+  createSomtodaySsoVerifier,
   filterSomtodaySchools,
   formatSomtodayWebError,
+  loadSomtodaySsoAttempt,
   normalizeSomtodaySchools,
   parseSomtodaySessionTokens,
+  parseSomtodaySsoCallback,
+  saveSomtodaySsoAttempt,
+  somtodaySsoCodeChallenge,
   studentIdToPersonId,
 } from "./somtoday-web.ts";
 
@@ -175,4 +189,151 @@ test("SSO error text is surfaced verbatim with em dash", () => {
     formatSomtodayWebError(null),
     "Somtoday-login is mislukt. Probeer het opnieuw.",
   );
+});
+
+test("web SSO start builds PKCE authorize URL with fragment response mode", async () => {
+  assert.equal(createSomtodaySsoVerifier().length, 64);
+  assert.equal(
+    await somtodaySsoCodeChallenge(
+      "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+    ),
+    "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+  );
+  const start = await createSomtodaySsoStart(
+    " school-uuid ",
+    "Fixture College",
+    1_000,
+  );
+  assert.equal(start.attempt.schoolUuid, "school-uuid");
+  assert.equal(start.attempt.schoolName, "Fixture College");
+  assert.equal(start.attempt.createdAt, 1_000);
+  assert.ok(start.attempt.verifier.length >= 43);
+  assert.ok(start.attempt.state.length >= 24);
+  const url = new URL(start.url);
+  assert.equal(`${url.origin}${url.pathname}`, SOMTODAY_AUTHORIZE_URL);
+  assert.equal(url.searchParams.get("response_type"), "code");
+  assert.equal(url.searchParams.get("client_id"), SOMTODAY_WEB_CLIENT_ID);
+  assert.equal(url.searchParams.get("redirect_uri"), SOMTODAY_WEB_REDIRECT_URI);
+  assert.equal(url.searchParams.get("scope"), "openid");
+  assert.equal(
+    url.searchParams.get("code_challenge"),
+    await somtodaySsoCodeChallenge(start.attempt.verifier),
+  );
+  assert.equal(url.searchParams.get("code_challenge_method"), "S256");
+  assert.equal(url.searchParams.get("state"), start.attempt.state);
+  assert.equal(url.searchParams.get("response_mode"), "fragment");
+  assert.equal(url.searchParams.get("tenant_uuid"), "school-uuid");
+  assert.equal(url.searchParams.get("claims"), SOMTODAY_WEB_CLAIMS);
+
+  const supplied = buildSomtodayWebSsoUrl({
+    schoolUuid: "u",
+    state: "s",
+    codeChallenge: "c",
+    authorizeUrl: "https://example.test/authorize?existing=1",
+  });
+  const suppliedUrl = new URL(supplied);
+  assert.equal(suppliedUrl.searchParams.get("existing"), "1");
+  assert.equal(suppliedUrl.searchParams.get("tenant_uuid"), "u");
+});
+
+test("web SSO callback parser accepts fragment URLs and enforces host/state", () => {
+  const full =
+    "https://leerling.somtoday.nl/oauth/callback#code=auth-code-marker&state=state-marker";
+  assert.deepEqual(parseSomtodaySsoCallback(full, "state-marker"), {
+    code: "auth-code-marker",
+    state: "state-marker",
+  });
+  assert.deepEqual(
+    parseSomtodaySsoCallback("  #code=auth-code-marker&state=state-marker\n"),
+    { code: "auth-code-marker", state: "state-marker" },
+  );
+  assert.deepEqual(
+    parseSomtodaySsoCallback(
+      "leerling.somtoday.nl/oauth/callback?code=query-code&state=query-state",
+    ),
+    { code: "query-code", state: "query-state" },
+  );
+  assert.throws(
+    () =>
+      parseSomtodaySsoCallback(
+        "https://evil.example/oauth/callback#code=auth-code-marker&state=state-marker",
+      ),
+    /geen Somtoday-loginlink/,
+  );
+  assert.throws(
+    () =>
+      parseSomtodaySsoCallback(
+        "https://leerling.somtoday.nl/other#code=auth-code-marker&state=state-marker",
+      ),
+    /geen Somtoday-loginlink/,
+  );
+  assert.throws(
+    () =>
+      parseSomtodaySsoCallback(
+        "https://leerling.somtoday.nl/oauth/callback#state=state-marker",
+      ),
+    /geen inlogcode/,
+  );
+  assert.throws(
+    () =>
+      parseSomtodaySsoCallback(
+        "https://leerling.somtoday.nl/oauth/callback#code=auth-code-marker",
+      ),
+    /geen controlecode/,
+  );
+  assert.throws(
+    () =>
+      parseSomtodaySsoCallback(
+        "https://leerling.somtoday.nl/oauth/callback#error=access_denied&state=state-marker",
+      ),
+    /geweigerd \(access_denied\)/,
+  );
+  try {
+    parseSomtodaySsoCallback(full, "other-state");
+    assert.fail("state mismatch must throw");
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    assert.match(message, /hoort niet bij de huidige inlogpoging/);
+    assert.ok(!message.includes("auth-code-marker"));
+    assert.ok(!message.includes("state-marker"));
+  }
+});
+
+test("web SSO attempt is session-stored with expiry and cleared on demand", () => {
+  const original = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "sessionStorage",
+  );
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+      removeItem: (key: string) => store.delete(key),
+    },
+  });
+  try {
+    const attempt = {
+      schoolUuid: "u-1",
+      schoolName: "Fixture College",
+      verifier: "v".repeat(64),
+      state: "state-marker",
+      createdAt: 10_000,
+    };
+    saveSomtodaySsoAttempt(attempt);
+    assert.deepEqual(loadSomtodaySsoAttempt(10_000), attempt);
+    assert.ok(store.has(SOMTODAY_SSO_ATTEMPT_KEY));
+    assert.equal(
+      loadSomtodaySsoAttempt(10_000 + SOMTODAY_SSO_TTL_MS + 1),
+      null,
+    );
+    assert.equal(store.has(SOMTODAY_SSO_ATTEMPT_KEY), false);
+    saveSomtodaySsoAttempt(attempt);
+    clearSomtodaySsoAttempt();
+    assert.equal(loadSomtodaySsoAttempt(10_000), null);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
+  }
 });

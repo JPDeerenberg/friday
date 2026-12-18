@@ -18,7 +18,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Map, Value};
 
 use crate::auth::challenge_from_verifier;
-use crate::constants::{Endpoints, CLAIMS, NATIVE_CLIENT_ID, REDIRECT_URI, SCOPE, SESSION_NO};
+use crate::constants::{
+    Endpoints, CLAIMS, NATIVE_CLIENT_ID, REDIRECT_URI, SCOPE, SESSION_NO, WEB_CLIENT_ID,
+    WEB_REDIRECT_URI,
+};
 use crate::password::{PASSWORD_FIELD, USERNAME_FIELD};
 
 const SESSION_COOKIE: &str = "MOCKSESSION";
@@ -168,6 +171,8 @@ struct SessionState {
     authorize_challenge: String,
     authorize_state: String,
     redirect_uri: String,
+    client_id: String,
+    response_mode: Option<String>,
     tenant_uuid: Option<String>,
     username: Option<String>,
 }
@@ -176,6 +181,7 @@ struct SessionState {
 struct IssuedCode {
     challenge: String,
     redirect_uri: String,
+    client_id: String,
     tenant_uuid: Option<String>,
     used: bool,
 }
@@ -349,6 +355,7 @@ impl MockState {
         inner: &mut Inner,
         include_id_token: bool,
         include_refresh: bool,
+        client_id: &str,
     ) -> (String, Option<String>, Option<String>) {
         inner.next_id += 1;
         let id = inner.next_id;
@@ -360,7 +367,7 @@ impl MockState {
                 token.clone(),
                 RefreshState {
                     used: false,
-                    client_id: NATIVE_CLIENT_ID.to_string(),
+                    client_id: client_id.to_string(),
                 },
             );
             Some(token)
@@ -375,9 +382,14 @@ impl MockState {
         (access_token, refresh_token, id_token)
     }
 
-    fn token_json(inner: &mut Inner, include_id_token: bool, include_refresh: bool) -> Value {
+    fn token_json(
+        inner: &mut Inner,
+        include_id_token: bool,
+        include_refresh: bool,
+        client_id: &str,
+    ) -> Value {
         let (access_token, refresh_token, id_token) =
-            Self::issue_tokens(inner, include_id_token, include_refresh);
+            Self::issue_tokens(inner, include_id_token, include_refresh, client_id);
         inner.counters.token_successes += 1;
         let mut body = Map::new();
         body.insert("access_token".into(), json!(access_token));
@@ -572,13 +584,19 @@ fn callback_location(inner: &mut Inner, session: &SessionState) -> String {
         IssuedCode {
             challenge: session.authorize_challenge.clone(),
             redirect_uri: session.redirect_uri.clone(),
+            client_id: session.client_id.clone(),
             tenant_uuid: session.tenant_uuid.clone(),
             used: false,
         },
     );
+    let separator = if session.response_mode.as_deref() == Some("fragment") {
+        "#"
+    } else {
+        "?"
+    };
     format!(
-        "{}?code={}&state={}",
-        session.redirect_uri, code, session.authorize_state
+        "{}{}code={}&state={}",
+        session.redirect_uri, separator, code, session.authorize_state
     )
 }
 
@@ -604,9 +622,24 @@ async fn authorize_handler(
     inner.counters.authorize_gets += 1;
     inner.counters.authorize_user_agent = header_str(&headers, header::USER_AGENT);
 
+    let client_id = params.get("client_id").map(String::as_str);
+    let redirect_uri = params.get("redirect_uri").map(String::as_str);
+    let client_ok = matches!(
+        (client_id, redirect_uri),
+        (Some(NATIVE_CLIENT_ID), Some(REDIRECT_URI))
+            | (Some(WEB_CLIENT_ID), Some(WEB_REDIRECT_URI))
+    );
+    let session_ok = client_id != Some(NATIVE_CLIENT_ID)
+        || params.get("session").map(String::as_str) == Some(SESSION_NO);
+    let response_mode = params.get("response_mode").cloned();
+    let response_mode_ok = response_mode
+        .as_deref()
+        .map(|mode| mode == "fragment" || mode == "query")
+        .unwrap_or(true);
     let valid = params.get("response_type").map(String::as_str) == Some("code")
-        && params.get("client_id").map(String::as_str) == Some(NATIVE_CLIENT_ID)
-        && params.get("redirect_uri").map(String::as_str) == Some(REDIRECT_URI)
+        && client_ok
+        && session_ok
+        && response_mode_ok
         && params.get("scope").map(String::as_str) == Some(SCOPE)
         && params
             .get("code_challenge")
@@ -617,7 +650,6 @@ async fn authorize_handler(
             .get("state")
             .map(|value| !value.is_empty())
             .unwrap_or(false)
-        && params.get("session").map(String::as_str) == Some(SESSION_NO)
         && params
             .get("claims")
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -634,6 +666,8 @@ async fn authorize_handler(
         authorize_challenge: params.get("code_challenge").cloned().unwrap_or_default(),
         authorize_state: params.get("state").cloned().unwrap_or_default(),
         redirect_uri: params.get("redirect_uri").cloned().unwrap_or_default(),
+        client_id: client_id.unwrap_or("").to_string(),
+        response_mode,
         tenant_uuid: params.get("tenant_uuid").cloned(),
         username: None,
     };
@@ -798,10 +832,14 @@ async fn token_handler(
 }
 
 fn handle_code_exchange(inner: &mut Inner, form: &HashMap<String, String>) -> Response {
-    let client_ok = form.get("client_id").map(String::as_str) == Some(NATIVE_CLIENT_ID);
-    let redirect_ok = form.get("redirect_uri").map(String::as_str) == Some(REDIRECT_URI);
+    let client_id = form.get("client_id").map(String::as_str).unwrap_or("");
+    let redirect_uri = form.get("redirect_uri").map(String::as_str).unwrap_or("");
+    let client_ok = matches!(
+        (client_id, redirect_uri),
+        (NATIVE_CLIENT_ID, REDIRECT_URI) | (WEB_CLIENT_ID, WEB_REDIRECT_URI)
+    );
     let scope_ok = form.get("scope").map(String::as_str) == Some(SCOPE);
-    if !client_ok || !redirect_ok || !scope_ok || !claims_match(form) {
+    if !client_ok || !scope_ok || !claims_match(form) {
         return json_response(
             StatusCode::BAD_REQUEST,
             &json!({"error": "invalid_request"}),
@@ -834,6 +872,7 @@ fn handle_code_exchange(inner: &mut Inner, form: &HashMap<String, String>) -> Re
     if issued.used
         || challenge_from_verifier(verifier) != issued.challenge
         || form.get("redirect_uri").map(String::as_str) != Some(issued.redirect_uri.as_str())
+        || issued.client_id != client_id
     {
         return json_response(
             StatusCode::BAD_REQUEST,
@@ -855,7 +894,7 @@ fn handle_code_exchange(inner: &mut Inner, form: &HashMap<String, String>) -> Re
     if let Some(issued) = inner.codes.get_mut(code) {
         issued.used = true;
     }
-    let body = MockState::token_json(inner, true, true);
+    let body = MockState::token_json(inner, true, true, client_id);
     json_response(StatusCode::OK, &body, &[])
 }
 
@@ -908,7 +947,7 @@ fn handle_refresh(inner: &mut Inner, form: &HashMap<String, String>) -> Response
         }
     }
     let include_id = inner.config.refresh_includes_id_token;
-    let body = MockState::token_json(inner, include_id, true);
+    let body = MockState::token_json(inner, include_id, true, &client_id);
     json_response(StatusCode::OK, &body, &[])
 }
 

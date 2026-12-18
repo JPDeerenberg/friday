@@ -3,9 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use somtoday_core::auth::{refresh_access_token, TokenError};
+use somtoday_core::auth::{
+    build_web_sso_authorize_url, challenge_from_verifier, exchange_web_sso_code, generate_state,
+    generate_verifier, refresh_access_token, TokenError,
+};
 use somtoday_core::client::{ApiClient, ClientError, GetAllOptions, GetOptions, StaticTokenSource};
-use somtoday_core::constants::NATIVE_CLIENT_ID;
+use somtoday_core::constants::{user_agent, NATIVE_CLIENT_ID, WEB_CLIENT_ID};
 use somtoday_core::mock::{LoginMode, MockApiFailure, MockConfig, MockServer, TokenFailure};
 use somtoday_core::password::{inspect_login_page, password_login, PasswordLoginError};
 
@@ -529,5 +532,115 @@ async fn token_set_and_errors_never_leak_marker_secrets() {
     assert!(!format!("{error} {error:?}").contains("MARKER-PASSWORD-WRONG"));
     assert!(!format!("{error} {error:?}").contains("MARKER-PASSWORD-ABC"));
     assert!(!format!("{error} {error:?}").contains("code="));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn web_sso_authorize_fragment_and_code_exchange_with_pkce() {
+    let server = MockServer::start().await;
+    let config = server.state().config();
+    let endpoints = server.endpoints();
+    let verifier = generate_verifier();
+    let state = generate_state();
+    let authorize = build_web_sso_authorize_url(
+        &endpoints.authorize_url,
+        &challenge_from_verifier(&verifier),
+        &state,
+        Some(&config.tenant_uuid),
+    );
+    // Manual redirects only: never follow the external web callback host.
+    let flow_client = magister_core::tls::client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let response = flow_client
+        .get(&authorize)
+        .header(reqwest::header::USER_AGENT, user_agent())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let cookie = response
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|raw| raw.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let html = response.text().await.unwrap();
+    assert!(html.contains("signInForm"));
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("loginLink", "x");
+    serializer.append_pair(
+        somtoday_core::password::USERNAME_FIELD,
+        &config.valid_username,
+    );
+    serializer.append_pair(
+        somtoday_core::password::PASSWORD_FIELD,
+        &config.valid_password,
+    );
+    let posted = flow_client
+        .post(format!("{}/login/submit", server.base_url()))
+        .header(reqwest::header::USER_AGENT, user_agent())
+        .header(reqwest::header::COOKIE, cookie)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(serializer.finish())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(posted.status().as_u16(), 302);
+    let location = posted
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        location.starts_with("https://leerling.somtoday.nl/oauth/callback#code="),
+        "unexpected web callback location: {location}"
+    );
+    let fragment = location.split_once('#').unwrap().1;
+    let pairs: std::collections::HashMap<_, _> = url::form_urlencoded::parse(fragment.as_bytes())
+        .into_owned()
+        .collect();
+    let code = pairs.get("code").expect("code in fragment").clone();
+    assert_eq!(pairs.get("state").map(String::as_str), Some(state.as_str()));
+
+    let tokens = exchange_web_sso_code(&http_client(), &endpoints, &code, &verifier)
+        .await
+        .expect("web code exchange succeeds");
+    assert_eq!(tokens.client_id, WEB_CLIENT_ID);
+    assert_eq!(
+        tokens.tenant_uuid.as_deref(),
+        Some(config.tenant_uuid.as_str())
+    );
+    assert!(tokens.is_student());
+
+    // The web client's single-use refresh token rotates under its own client id.
+    let refreshed = refresh_access_token(
+        &http_client(),
+        &endpoints,
+        &tokens.refresh_token,
+        WEB_CLIENT_ID,
+    )
+    .await
+    .expect("web refresh succeeds");
+    assert_eq!(refreshed.client_id, WEB_CLIENT_ID);
+
+    // A spent code is rejected on a single exchange attempt (no retry).
+    let requests_before = server.state().counters().token_requests;
+    let error = exchange_web_sso_code(&http_client(), &endpoints, &code, &verifier)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, somtoday_core::auth::AuthError::Token(_)));
+    assert_eq!(
+        server.state().counters().token_requests,
+        requests_before + 1
+    );
     server.shutdown().await;
 }

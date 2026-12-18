@@ -12,6 +12,14 @@ pub const NATIVE_CLIENT_ID: &str = "somtoday-leerling-native";
 /// Custom-scheme redirect used by the native client.
 pub const REDIRECT_URI: &str = "somtoday://nl.topicus.somtoday.leerling/oauth/callback";
 
+/// Web learner OAuth client id (public client, PKCE).
+pub const WEB_CLIENT_ID: &str = "somtoday-leerling-web";
+
+/// HTTPS redirect registered for the web learner client. Somtoday owns this
+/// domain; Friday cannot use it as a callback endpoint, so the browser SSO
+/// flow uses response_mode=fragment and a user paste step.
+pub const WEB_REDIRECT_URI: &str = "https://leerling.somtoday.nl/oauth/callback";
+
 /// Production authorize endpoint.
 pub const AUTHORIZE_URL: &str = "https://inloggen.somtoday.nl/oauth2/authorize";
 /// Production token endpoint.
@@ -182,6 +190,11 @@ mod tests {
         assert_eq!(
             REDIRECT_URI,
             "somtoday://nl.topicus.somtoday.leerling/oauth/callback"
+        );
+        assert_eq!(WEB_CLIENT_ID, "somtoday-leerling-web");
+        assert_eq!(
+            WEB_REDIRECT_URI,
+            "https://leerling.somtoday.nl/oauth/callback"
         );
         assert_eq!(
             AUTHORIZE_URL,

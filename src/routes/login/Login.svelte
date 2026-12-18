@@ -31,8 +31,13 @@
     type SomtodaySummary,
   } from "#lib/somtoday-api.ts";
   import {
+    clearSomtodaySsoAttempt,
+    createSomtodaySsoStart,
     filterSomtodaySchools,
     formatSomtodayWebError,
+    loadSomtodaySsoAttempt,
+    parseSomtodaySsoCallback,
+    saveSomtodaySsoAttempt,
     type SomtodaySchool,
   } from "#lib/somtoday-web.ts";
   import { sessionProvider, setActiveProvider } from "#lib/provider.ts";
@@ -113,6 +118,14 @@
   let somtodayWebError = $state("");
   let somtodayWebStatus = $state("");
   let somtodayWebSummary = $state<SomtodaySummary | null>(null);
+  let somtodayWebSsoOpen = $state(false);
+  let somtodayWebSsoLoading = $state(false);
+  let somtodayWebSsoExchanging = $state(false);
+  let somtodayWebSsoUrl = $state("");
+  let somtodayWebSsoPaste = $state("");
+  let somtodayWebSsoError = $state("");
+  let somtodayWebSsoStatus = $state("");
+  let somtodayWebSsoNotice = $state("");
   // Somtoday test mode (Stage 4b): UI only when VITE_SOMTODAY=1 AND the
   // backend probe capability is available (desktop feature / web feature +
   // SOMTODAY_PROBE=1). Default off, so the existing UI is unchanged.
@@ -139,6 +152,13 @@
     somtodayWebError = "";
     somtodayWebUsername = "";
     somtodayWebPassword = "";
+    somtodayWebSsoOpen = false;
+    clearSomtodaySsoAttempt();
+    somtodayWebSsoUrl = "";
+    somtodayWebSsoPaste = "";
+    somtodayWebSsoError = "";
+    somtodayWebSsoStatus = "";
+    somtodayWebSsoNotice = "";
     somtodayProbeAuthEvent = null;
   }
 
@@ -150,6 +170,13 @@
     somtodayWebSummary = null;
     somtodayWebStatus = "";
     somtodayWebError = "";
+    somtodayWebSsoOpen = false;
+    clearSomtodaySsoAttempt();
+    somtodayWebSsoUrl = "";
+    somtodayWebSsoPaste = "";
+    somtodayWebSsoError = "";
+    somtodayWebSsoStatus = "";
+    somtodayWebSsoNotice = "";
   }
 
   /**
@@ -364,17 +391,172 @@
   });
 
   function selectSomtodaySchool(school: SomtodaySchool) {
+    const changed = somtodaySchoolUuid !== school.uuid;
     somtodaySchoolUuid = school.uuid;
     somtodaySchoolName = school.naam;
     somtodaySchoolPlaats = school.plaats;
     somtodaySchoolQuery = "";
     somtodayWebError = "";
+    if (changed) {
+      clearSomtodaySsoAttempt();
+      somtodayWebSsoUrl = "";
+      somtodayWebSsoPaste = "";
+      somtodayWebSsoError = "";
+      somtodayWebSsoStatus = "";
+      somtodayWebSsoNotice = "";
+      if (somtodayWebSsoOpen) void prepareSomtodayWebSso();
+    }
   }
 
   function clearSomtodaySchool() {
     somtodaySchoolUuid = "";
     somtodaySchoolName = "";
     somtodaySchoolPlaats = "";
+    somtodayWebSsoOpen = false;
+    clearSomtodaySsoAttempt();
+    somtodayWebSsoUrl = "";
+    somtodayWebSsoPaste = "";
+    somtodayWebSsoError = "";
+    somtodayWebSsoStatus = "";
+    somtodayWebSsoNotice = "";
+  }
+
+  async function prepareSomtodayWebSso(): Promise<void> {
+    if (!somtodaySchoolUuid) {
+      somtodayWebSsoError = "Kies eerst je school.";
+      return;
+    }
+    somtodayWebSsoLoading = true;
+    somtodayWebSsoError = "";
+    somtodayWebSsoStatus = "";
+    somtodayWebSsoUrl = "";
+    clearSomtodaySsoAttempt();
+    try {
+      const { attempt, url } = await createSomtodaySsoStart(
+        somtodaySchoolUuid,
+        somtodaySchoolName,
+      );
+      saveSomtodaySsoAttempt(attempt);
+      somtodayWebSsoUrl = url;
+    } catch (e) {
+      somtodayWebSsoError =
+        e instanceof Error && e.message.trim()
+          ? e.message.trim()
+          : "Somtoday-login voorbereiden is mislukt.";
+    } finally {
+      somtodayWebSsoLoading = false;
+    }
+  }
+
+  function openSomtodayWebSsoPanel(): void {
+    if (!somtodaySchoolUuid) {
+      somtodayWebError = "Kies eerst je school.";
+      return;
+    }
+    somtodayWebError = "";
+    somtodayWebSsoOpen = true;
+    somtodayWebSsoNotice = "";
+    somtodayWebSsoPaste = "";
+    somtodayWebSsoError = "";
+    somtodayWebSsoStatus = "";
+    void prepareSomtodayWebSso();
+  }
+
+  function closeSomtodayWebSsoPanel(): void {
+    somtodayWebSsoOpen = false;
+    somtodayWebSsoNotice = "";
+    clearSomtodaySsoAttempt();
+    somtodayWebSsoUrl = "";
+    somtodayWebSsoPaste = "";
+    somtodayWebSsoError = "";
+    somtodayWebSsoStatus = "";
+  }
+
+  async function regenerateSomtodayWebSso(): Promise<void> {
+    somtodayWebSsoPaste = "";
+    await prepareSomtodayWebSso();
+  }
+
+  async function pasteSomtodayWebSsoClipboard(): Promise<void> {
+    if (somtodayWebSsoExchanging) return;
+    let text = "";
+    try {
+      if (!navigator.clipboard?.readText)
+        throw new Error("clipboard unavailable");
+      text = await navigator.clipboard.readText();
+    } catch {
+      somtodayWebSsoError =
+        "Automatisch plakken lukte niet. Houd de link in het Somtoday-tabblad ingedrukt, kies Kopieer en plak hieronder.";
+      return;
+    }
+    if (!text.trim()) {
+      somtodayWebSsoError =
+        "Het klembord is leeg. Kopieer eerst de link uit het Somtoday-tabblad.";
+      return;
+    }
+    somtodayWebSsoPaste = text.trim();
+    await completeSomtodayWebSso(text.trim());
+  }
+
+  function onSomtodayWebSsoPaste(e: ClipboardEvent): void {
+    const text = e.clipboardData?.getData("text") ?? "";
+    if (!text.trim()) return;
+    e.preventDefault();
+    somtodayWebSsoPaste = text.trim();
+    void completeSomtodayWebSso(text.trim());
+  }
+
+  async function completeSomtodayWebSso(inputOverride?: string): Promise<void> {
+    if (somtodayWebSsoExchanging) return;
+    const input = inputOverride ?? somtodayWebSsoPaste;
+    somtodayWebSsoError = "";
+    somtodayWebSsoStatus = "";
+    if (!input.trim()) {
+      somtodayWebSsoError = "Plak eerst de link uit het Somtoday-tabblad.";
+      return;
+    }
+    const attempt = loadSomtodaySsoAttempt();
+    if (!attempt) {
+      somtodayWebSsoPaste = "";
+      somtodayWebSsoError =
+        "Deze inlogpoging is verlopen. Klik op 'Nieuwe loginlink' en probeer het opnieuw.";
+      return;
+    }
+    let parsed: { code: string; state: string };
+    try {
+      parsed = parseSomtodaySsoCallback(input, attempt.state);
+    } catch (e) {
+      somtodayWebSsoError =
+        e instanceof Error && e.message.trim()
+          ? e.message.trim()
+          : "Ongeldige Somtoday-link.";
+      return;
+    }
+    somtodayWebSsoExchanging = true;
+    try {
+      const result = await webBackend().somtodaySsoExchange(
+        parsed.code,
+        attempt.verifier,
+      );
+      await saveWebSession(result.tokens);
+      clearSomtodaySsoAttempt();
+      somtodayWebSsoPaste = "";
+      somtodayWebSsoUrl = "";
+      somtodayWebSummary = {
+        schoolName: result.tokens.schoolName ?? (somtodaySchoolName || null),
+        studentId: result.tokens.studentId ?? null,
+        tenantUuid: result.tokens.tenantUuid ?? null,
+        authenticated: true,
+      };
+      somtodayWebStatus = "Somtoday-login geslaagd";
+      somtodayWebSsoStatus = "Somtoday-login geslaagd";
+      somtodayWebError = "";
+      await enterSomtodayApp();
+    } catch (e) {
+      somtodayWebSsoError = formatSomtodayWebError(e);
+    } finally {
+      somtodayWebSsoExchanging = false;
+    }
   }
 
   async function startSomtodayWebLogin() {
@@ -436,16 +618,30 @@
         await enterSomtodayApp();
       }
     } catch (e) {
-      // Server Dutch message (including the SSO em-dash text) verbatim.
-      somtodayWebError = formatSomtodayWebError(e);
-      if (somtodayProbeMode()) {
-        const failure = extractWebProbeFailure(e);
-        signalSomtodayProbeAuth({
-          kind: "error",
-          message: somtodayWebError,
-          failureReport: failure.report ?? undefined,
-          loginTrace: failure.loginTrace,
-        });
+      const message = formatSomtodayWebError(e);
+      if (message.toLocaleLowerCase("nl").includes("single sign-on")) {
+        // The school/account uses SSO: switch directly to the guided browser
+        // flow instead of showing a dead-end password error.
+        somtodayWebError = "";
+        somtodayWebSsoOpen = true;
+        somtodayWebSsoNotice =
+          "Deze school gebruikt single sign-on. Log hieronder in via je school.";
+        somtodayWebSsoPaste = "";
+        somtodayWebSsoError = "";
+        somtodayWebSsoStatus = "";
+        await prepareSomtodayWebSso();
+      } else {
+        // Server Dutch message mapped to a safe user-facing error.
+        somtodayWebError = message;
+        if (somtodayProbeMode()) {
+          const failure = extractWebProbeFailure(e);
+          signalSomtodayProbeAuth({
+            kind: "error",
+            message: somtodayWebError,
+            failureReport: failure.report ?? undefined,
+            loginTrace: failure.loginTrace,
+          });
+        }
       }
     } finally {
       somtodayWebLoading = false;
@@ -931,66 +1127,217 @@
                         {/if}
                       {/if}
                     </div>
-                    <div>
-                      <label
-                        for="somtoday-username"
-                        class="block text-xs text-gray-400 mb-1"
+                    {#if somtodayWebSsoOpen}
+                      <div
+                        class="rounded-xl border border-surface-600 bg-surface-900/70 p-3 space-y-3"
                       >
-                        Gebruikersnaam
-                      </label>
-                      <input
-                        id="somtoday-username"
-                        type="text"
-                        bind:value={somtodayWebUsername}
-                        placeholder="Gebruikersnaam"
-                        autocomplete="username"
-                        class="w-full px-3 py-2.5 rounded-lg bg-surface-900 border border-surface-600 text-gray-200 placeholder-gray-600 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/50 text-sm"
-                        onkeydown={(e) =>
-                          e.key === "Enter" && startSomtodayWebLogin()}
-                      />
-                    </div>
-                    <div>
-                      <label
-                        for="somtoday-password"
-                        class="block text-xs text-gray-400 mb-1"
-                      >
-                        Wachtwoord
-                      </label>
-                      <div class="relative">
+                        <div class="space-y-0.5">
+                          <p class="text-sm font-medium text-gray-200">
+                            Inloggen via je school
+                          </p>
+                          <p class="text-xs text-gray-400">
+                            Google, Microsoft of een andere school-login
+                          </p>
+                        </div>
+                        {#if somtodayWebSsoNotice}
+                          <p
+                            class="rounded-lg bg-amber-500/10 border border-amber-500/20 px-3 py-2 text-xs text-amber-200"
+                          >
+                            {somtodayWebSsoNotice}
+                          </p>
+                        {/if}
+                        <ol
+                          class="text-xs text-gray-300 space-y-1.5 list-decimal pl-4 leading-relaxed"
+                        >
+                          <li>
+                            Klik op <strong>Open Somtoday-login</strong> en log in
+                            met je schoolaccount.
+                          </li>
+                          <li>
+                            Somtoday toont daarna
+                            <em>
+                              “Tijdens het inloggen is er iets mis gegaan”
+                            </em>. Dat hoort erbij; negeer de melding.
+                          </li>
+                          <li>
+                            Kopieer de <strong>hele link</strong> uit de
+                            adresbalk. Op iPhone: houd de adresbalk ingedrukt →
+                            <strong>Kopieer</strong>, of gebruik
+                            <strong>Deel → Kopieer link</strong>.
+                          </li>
+                        </ol>
+                        <div class="space-y-1.5">
+                          {#if somtodayWebSsoLoading}
+                            <div
+                              class="w-full h-10 rounded-m3-lg-inc flex items-center justify-center bg-surface-800 text-xs text-gray-400"
+                            >
+                              Loginlink maken...
+                            </div>
+                          {:else if somtodayWebSsoUrl}
+                            <a
+                              href={somtodayWebSsoUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              class="btn relative inline-flex items-center justify-center gap-2 motion-press h-10 px-6 rounded-m3-lg-inc text-label-large bg-[var(--m3-primary)] text-on-primary hover:brightness-110 active:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-950 w-full"
+                            >
+                              Open Somtoday-login
+                            </a>
+                            <button
+                              type="button"
+                              onclick={() => void regenerateSomtodayWebSso()}
+                              disabled={somtodayWebSsoLoading ||
+                                somtodayWebSsoExchanging}
+                              class="w-full text-[11px] text-gray-400 hover:text-gray-200 disabled:opacity-40"
+                            >
+                              Nieuwe loginlink
+                            </button>
+                          {:else}
+                            <Button
+                              variant="tonal"
+                              onclick={() => void prepareSomtodayWebSso()}
+                              disabled={somtodayWebSsoLoading}
+                              class="w-full"
+                            >
+                              Open Somtoday-login
+                            </Button>
+                          {/if}
+                        </div>
+                        <div class="space-y-2">
+                          <label
+                            for="somtoday-sso-callback"
+                            class="block text-xs text-gray-400"
+                          >
+                            Plak hier de link uit het Somtoday-tabblad
+                          </label>
+                          <textarea
+                            id="somtoday-sso-callback"
+                            rows="3"
+                            bind:value={somtodayWebSsoPaste}
+                            onpaste={onSomtodayWebSsoPaste}
+                            placeholder="https://leerling.somtoday.nl/oauth/callback#code=...&state=..."
+                            class="w-full px-3 py-2 rounded-lg bg-surface-950 border border-surface-600 text-gray-200 placeholder-gray-600 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/50 text-[11px] font-mono"
+                          ></textarea>
+                          <div class="flex gap-2">
+                            <button
+                              type="button"
+                              onclick={() =>
+                                void pasteSomtodayWebSsoClipboard()}
+                              disabled={somtodayWebSsoExchanging}
+                              class="px-3 py-2 rounded-lg border border-surface-600 text-xs text-gray-300 hover:bg-surface-800 disabled:opacity-40"
+                            >
+                              Plakken
+                            </button>
+                            <Button
+                              onclick={() => void completeSomtodayWebSso()}
+                              disabled={somtodayWebSsoExchanging ||
+                                !somtodayWebSsoPaste.trim()}
+                              class="flex-1"
+                            >
+                              {somtodayWebSsoExchanging
+                                ? "Bezig..."
+                                : "Inloggen voltooien"}
+                            </Button>
+                          </div>
+                        </div>
+                        {#if somtodayWebSsoStatus}
+                          <p class="text-xs text-emerald-300">
+                            {somtodayWebSsoStatus}
+                          </p>
+                        {/if}
+                        {#if somtodayWebSsoError}
+                          <div
+                            class="p-2.5 rounded-lg bg-red-500/10 border border-red-500/20 text-xs text-red-400"
+                          >
+                            {somtodayWebSsoError}
+                          </div>
+                        {/if}
+                      </div>
+                    {:else}
+                      <div>
+                        <label
+                          for="somtoday-username"
+                          class="block text-xs text-gray-400 mb-1"
+                        >
+                          Gebruikersnaam
+                        </label>
                         <input
-                          id="somtoday-password"
-                          type={showPassword ? "text" : "password"}
-                          bind:value={somtodayWebPassword}
-                          placeholder="Wachtwoord"
-                          autocomplete="current-password"
-                          class="w-full px-3 py-2.5 pr-12 rounded-lg bg-surface-900 border border-surface-600 text-gray-200 placeholder-gray-600 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/50 text-sm"
+                          id="somtoday-username"
+                          type="text"
+                          bind:value={somtodayWebUsername}
+                          placeholder="Gebruikersnaam"
+                          autocomplete="username"
+                          class="w-full px-3 py-2.5 rounded-lg bg-surface-900 border border-surface-600 text-gray-200 placeholder-gray-600 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/50 text-sm"
                           onkeydown={(e) =>
                             e.key === "Enter" && startSomtodayWebLogin()}
                         />
-                        <button
-                          type="button"
-                          onclick={() => (showPassword = !showPassword)}
-                          class="absolute right-2 top-1/2 -translate-y-1/2 px-2 py-1 text-xs text-gray-400 hover:text-gray-200"
-                          aria-label={showPassword
-                            ? "Wachtwoord verbergen"
-                            : "Wachtwoord tonen"}
-                        >
-                          {showPassword ? "Verberg" : "Toon"}
-                        </button>
                       </div>
-                    </div>
+                      <div>
+                        <label
+                          for="somtoday-password"
+                          class="block text-xs text-gray-400 mb-1"
+                        >
+                          Wachtwoord
+                        </label>
+                        <div class="relative">
+                          <input
+                            id="somtoday-password"
+                            type={showPassword ? "text" : "password"}
+                            bind:value={somtodayWebPassword}
+                            placeholder="Wachtwoord"
+                            autocomplete="current-password"
+                            class="w-full px-3 py-2.5 pr-12 rounded-lg bg-surface-900 border border-surface-600 text-gray-200 placeholder-gray-600 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/50 text-sm"
+                            onkeydown={(e) =>
+                              e.key === "Enter" && startSomtodayWebLogin()}
+                          />
+                          <button
+                            type="button"
+                            onclick={() => (showPassword = !showPassword)}
+                            class="absolute right-2 top-1/2 -translate-y-1/2 px-2 py-1 text-xs text-gray-400 hover:text-gray-200"
+                            aria-label={showPassword
+                              ? "Wachtwoord verbergen"
+                              : "Wachtwoord tonen"}
+                          >
+                            {showPassword ? "Verberg" : "Toon"}
+                          </button>
+                        </div>
+                      </div>
+                    {/if}
                   </div>
-                  <Button
-                    onclick={startSomtodayWebLogin}
-                    disabled={somtodayWebLoading}
-                    class="w-full"
-                  >
-                    {somtodayWebLoading ? "Bezig..." : "Inloggen"}
-                  </Button>
-                  <p class="text-xs text-gray-600 text-center leading-relaxed">
-                    Je wachtwoord gaat één keer via onze server naar Somtoday en
-                    wordt niet opgeslagen.
-                  </p>
+                  {#if somtodayWebSsoOpen}
+                    <button
+                      type="button"
+                      onclick={closeSomtodayWebSsoPanel}
+                      disabled={somtodayWebSsoExchanging}
+                      class="w-full text-xs text-gray-400 hover:text-gray-200 disabled:opacity-40"
+                    >
+                      Inloggen met wachtwoord
+                    </button>
+                  {:else}
+                    <Button
+                      onclick={startSomtodayWebLogin}
+                      disabled={somtodayWebLoading}
+                      class="w-full"
+                    >
+                      {somtodayWebLoading ? "Bezig..." : "Inloggen"}
+                    </Button>
+                    <p
+                      class="text-xs text-gray-600 text-center leading-relaxed"
+                    >
+                      Je wachtwoord gaat één keer via onze server naar Somtoday
+                      en wordt niet opgeslagen.
+                    </p>
+                    <div
+                      class="pt-2 border-t border-surface-700/40 text-center"
+                    >
+                      <button
+                        type="button"
+                        onclick={openSomtodayWebSsoPanel}
+                        class="text-xs text-primary-400 hover:text-primary-300"
+                      >
+                        Log in via je school (Google/Microsoft)
+                      </button>
+                    </div>
+                  {/if}
                 {/if}
                 {#if somtodayWebError}
                   <div

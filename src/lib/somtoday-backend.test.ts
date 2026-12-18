@@ -220,6 +220,91 @@ test("somtoday login success maps provider, metadata and numeric personId", asyn
   }
 });
 
+test("somtoday sso exchange probes health then sends one code/verifier POST", async () => {
+  __resetWebCircuitForTests();
+  const original = globalThis.fetch;
+  const urls: string[] = [];
+  const bodies: unknown[] = [];
+  try {
+    globalThis.fetch = (async (
+      url: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const value = String(url);
+      urls.push(value);
+      if (value.endsWith("/health")) return new Response("ok", { status: 200 });
+      bodies.push(init?.body ? JSON.parse(String(init.body)) : undefined);
+      return jsonResponse(
+        somtodayTokens({
+          clientId: "somtoday-leerling-web",
+        }),
+      );
+    }) as typeof fetch;
+    const be = new WebBackend("https://api.test/api");
+    const result = await be.somtodaySsoExchange(
+      "auth-code-marker",
+      "v".repeat(64),
+    );
+    assert.deepEqual(urls, [
+      "https://api.test/api/health",
+      "https://api.test/api/somtoday/sso/exchange",
+    ]);
+    assert.deepEqual(bodies, [
+      { code: "auth-code-marker", codeVerifier: "v".repeat(64) },
+    ]);
+    assert.equal(result.tokens.clientId, "somtoday-leerling-web");
+    assert.equal(result.tokens.provider, "somtoday");
+  } finally {
+    globalThis.fetch = original;
+    __resetWebCircuitForTests();
+  }
+});
+
+test("somtoday sso exchange never retries a rejected code and skips POST when health fails", async () => {
+  __resetWebCircuitForTests();
+  const original = globalThis.fetch;
+  try {
+    let exchangeCalls = 0;
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      if (String(url).endsWith("/health"))
+        return new Response("ok", { status: 200 });
+      exchangeCalls += 1;
+      return jsonResponse(
+        {
+          error: "De Somtoday-login is verlopen of al gebruikt.",
+          ref: "r-sso",
+        },
+        400,
+      );
+    }) as typeof fetch;
+    const be = new WebBackend("https://api.test/api");
+    await assert.rejects(
+      () => be.somtodaySsoExchange("used-code", "v".repeat(64)),
+      (e: unknown) =>
+        e instanceof WebApiError &&
+        e.status === 400 &&
+        e.ref === "r-sso" &&
+        e.message.includes("verlopen"),
+    );
+    assert.equal(exchangeCalls, 1);
+
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      if (String(url).endsWith("/health"))
+        return new Response("down", { status: 503 });
+      exchangeCalls += 1;
+      return jsonResponse({}, 200);
+    }) as typeof fetch;
+    await assert.rejects(
+      () => be.somtodaySsoExchange("fresh-code", "v".repeat(64)),
+      (e: unknown) => e instanceof WebApiError && e.status === 503,
+    );
+    assert.equal(exchangeCalls, 1);
+  } finally {
+    globalThis.fetch = original;
+    __resetWebCircuitForTests();
+  }
+});
+
 test("somtoday refresh probes health first and never calls refresh when probe fails", async () => {
   __resetWebCircuitForTests();
   const original = globalThis.fetch;
