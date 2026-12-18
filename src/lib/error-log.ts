@@ -72,7 +72,9 @@ const SENSITIVE_KV_RE = new RegExp(
 const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 const JWT_RE =
   /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,})?\b/g;
-const TOKEN_LIKE_RE = /\b[A-Za-z0-9_+/=-]{24,}\b/g;
+// Do not include `/` here: otherwise long URL paths such as
+// `/api/somtoday/probe/available` collapse into a single `[token]`.
+const TOKEN_LIKE_RE = /\b[A-Za-z0-9_+=-]{24,}\b/g;
 
 function truncate(value: string, max: number): string {
   if (value.length <= max) return value;

@@ -107,6 +107,10 @@ test("redacts secrets, tokens, OAuth codes, e-mail, queries, URLs and HTML", () 
   assert.ok(!redactText("wachtwoord: geheim123").includes("geheim123"));
   assert.ok(!redactText("https://a:b@host.test/x?y=1#z").includes("b@"));
   assert.ok(!redactText("<div>raw body</div>").includes("raw body"));
+  assert.equal(
+    redactText("GET /api/somtoday/probe/available -> 404"),
+    "GET /api/somtoday/probe/available -> 404",
+  );
 });
 
 test("ring buffer keeps the newest entries up to the limit and truncates long text", () => {
@@ -231,6 +235,9 @@ test("WebBackend apiFetch choke point logs Somtoday success and failure with ref
           headers: { "Content-Type": "application/json" },
         });
       }
+      if (url.includes("/somtoday/probe/available")) {
+        return new Response(null, { status: 404 });
+      }
       return new Response(
         JSON.stringify({ error: "Inloggen mislukt", ref: "ref-login" }),
         {
@@ -259,7 +266,15 @@ test("WebBackend apiFetch choke point logs Somtoday success and failure with ref
       },
     );
 
+    assert.equal(await backend.somtodayProbeAvailable(), false);
+
     const entries = getErrorLogEntries();
+    assert.equal(
+      entries.some((e) =>
+        (e.meta?.path ?? e.message).includes("/somtoday/probe/available"),
+      ),
+      false,
+    );
     const success = entries.find((e) =>
       e.message.includes("GET /api/somtoday/schools"),
     );

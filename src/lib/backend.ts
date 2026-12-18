@@ -320,7 +320,11 @@ async function recordSomtodayFetchOutcome(
 async function apiFetch(
   input: Parameters<typeof fetch>[0],
   init: RequestInit = {},
-  opts: { timeoutMs?: number | null; bypassBreaker?: boolean } = {},
+  opts: {
+    timeoutMs?: number | null;
+    bypassBreaker?: boolean;
+    logSomtoday?: boolean;
+  } = {},
 ): Promise<Response> {
   // Login is an explicit user action and keeps its own cold-start retries;
   // every other call fails fast while the breaker is open.
@@ -334,7 +338,7 @@ async function apiFetch(
   let somtodayTarget: { method: string; url: string } | null = null;
   try {
     const url = requestUrlString(input);
-    if (url.includes("/somtoday/")) {
+    if (opts.logSomtoday !== false && url.includes("/somtoday/")) {
       somtodayTarget = { method: requestMethodString(input, init), url };
     }
   } catch {
@@ -959,7 +963,7 @@ export class WebBackend implements Backend {
       const res = await apiFetch(
         `${this.base}/somtoday/probe/available`,
         { method: "GET" },
-        { timeoutMs: 10_000, bypassBreaker: true },
+        { timeoutMs: 10_000, bypassBreaker: true, logSomtoday: false },
       );
       if (!res.ok) return false;
       const data = (await res.json().catch(() => null)) as Record<
