@@ -361,7 +361,9 @@ async function apiFetch(
     try {
       noteServerDateHeader(res.headers?.get("date"));
     } catch {}
-    if (isServerStartingStatus(res.status)) {
+    const upstreamSomtodayError =
+      res.headers?.get?.("x-friday-upstream") === "somtoday";
+    if (!upstreamSomtodayError && isServerStartingStatus(res.status)) {
       noteWebServerFailure(
         new WebApiError(res.status, SERVER_UNREACHABLE_MESSAGE),
       );
@@ -882,8 +884,27 @@ export class WebBackend implements Backend {
       if (e instanceof WebApiError) throw e;
       throw new WebApiError(0, SERVER_STARTING_MESSAGE);
     }
-    if (isServerStartingStatus(res.status))
-      throw new WebApiError(res.status, SERVER_STARTING_MESSAGE);
+    const upstreamError =
+      res.headers?.get?.("x-friday-upstream") === "somtoday";
+    if (isServerStartingStatus(res.status)) {
+      if (!upstreamError)
+        throw new WebApiError(res.status, SERVER_STARTING_MESSAGE);
+      let data: Record<string, unknown> = {};
+      try {
+        const parsed: unknown = await res.json();
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+          data = parsed as Record<string, unknown>;
+      } catch {
+        // Fall through to the safe fallback message.
+      }
+      const message =
+        typeof data["error"] === "string" && data["error"].trim()
+          ? data["error"].trim()
+          : `Somtoday-verzoek mislukt (HTTP ${res.status})`;
+      throw new WebApiError(res.status, message, errorRef(data), undefined, {
+        nonRetryable: true,
+      });
+    }
     if (!res.ok)
       await throwApiError(res, `Somtoday-verzoek mislukt (HTTP ${res.status})`);
     return (await parseJsonResponse(res)) as T;

@@ -87,6 +87,10 @@ pub struct OpsError {
     class: &'static str,
     message: &'static str,
     status: u16,
+    /// Fixed safe sub-class for diagnostics (never contains upstream data).
+    reason: &'static str,
+    /// Upstream HTTP status when the failure came from Somtoday's API.
+    upstream_status: Option<u16>,
 }
 
 impl OpsError {
@@ -105,12 +109,45 @@ impl OpsError {
         self.status
     }
 
+    /// Safe diagnostic sub-class (for error logs, never user data).
+    pub fn reason(&self) -> &'static str {
+        self.reason
+    }
+
+    /// Upstream HTTP status when the failure came from Somtoday's API.
+    pub fn upstream_status(&self) -> Option<u16> {
+        self.upstream_status
+    }
+
+    /// Secret-free one-line summary for server logs / Foutlog detail.
+    pub fn diagnostic(&self) -> String {
+        match self.upstream_status {
+            Some(code) => format!(
+                "class={} reason={} upstream={code}",
+                self.class, self.reason
+            ),
+            None => format!("class={} reason={}", self.class, self.reason),
+        }
+    }
+
     fn new(class: &'static str, message: &'static str, status: u16) -> Self {
         Self {
             class,
             message,
             status,
+            reason: class,
+            upstream_status: None,
         }
+    }
+
+    fn with_reason(mut self, reason: &'static str) -> Self {
+        self.reason = reason;
+        self
+    }
+
+    fn with_upstream(mut self, status: Option<u16>) -> Self {
+        self.upstream_status = status;
+        self
     }
 
     fn invalid_args(message: &'static str) -> Self {
@@ -185,17 +222,30 @@ impl std::error::Error for OpsError {}
 
 fn map_client_error(error: ClientError) -> OpsError {
     match error {
-        ClientError::ApiNotAvailable { status } => OpsError::not_available(status),
-        ClientError::TokenRejected { .. } => OpsError::token_rejected(),
-        ClientError::RefreshRejected { .. } => OpsError::refresh_rejected(),
-        ClientError::RateLimited { .. } | ClientError::TooManyConsecutiveRejections { .. } => {
-            OpsError::rate_limited()
-        }
-        ClientError::InvalidApiBase => OpsError::invalid_base(),
-        ClientError::ServerError { .. }
-        | ClientError::Network
-        | ClientError::Decode
-        | ClientError::HttpStatus { .. } => OpsError::transient(),
+        ClientError::ApiNotAvailable { status } => OpsError::not_available(status)
+            .with_reason("api_not_available")
+            .with_upstream(Some(status)),
+        ClientError::TokenRejected { status } => OpsError::token_rejected()
+            .with_reason("token_rejected")
+            .with_upstream(Some(status)),
+        ClientError::RefreshRejected { status, .. } => OpsError::refresh_rejected()
+            .with_reason("refresh_rejected")
+            .with_upstream(status),
+        ClientError::RateLimited { status, .. } => OpsError::rate_limited()
+            .with_reason("rate_limited")
+            .with_upstream(Some(status)),
+        ClientError::TooManyConsecutiveRejections { status } => OpsError::rate_limited()
+            .with_reason("too_many_consecutive_rejections")
+            .with_upstream(Some(status)),
+        ClientError::InvalidApiBase => OpsError::invalid_base().with_reason("invalid_base"),
+        ClientError::ServerError { status } => OpsError::transient()
+            .with_reason("upstream_server_error")
+            .with_upstream(Some(status)),
+        ClientError::HttpStatus { status } => OpsError::transient()
+            .with_reason("upstream_http_status")
+            .with_upstream(Some(status)),
+        ClientError::Network => OpsError::transient().with_reason("network"),
+        ClientError::Decode => OpsError::transient().with_reason("decode"),
     }
 }
 

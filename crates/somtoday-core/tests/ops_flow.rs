@@ -732,5 +732,11 @@ async fn unknown_op_invalid_args_and_error_mapping_are_secret_free() {
         .expect_err("transient");
     assert_eq!(transient.class(), "transient");
     assert_eq!(transient.status(), 502);
+    assert_eq!(transient.reason(), "upstream_server_error");
+    assert_eq!(transient.upstream_status(), Some(500));
+    assert_eq!(
+        transient.diagnostic(),
+        "class=transient reason=upstream_server_error upstream=500"
+    );
     assert!(!format!("{transient:?} {transient}").contains("MARKER_500"));
 }
