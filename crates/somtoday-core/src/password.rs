@@ -41,6 +41,10 @@ pub struct ParsedLoginPage {
     pub action: String,
     pub has_username: bool,
     pub has_password: bool,
+    /// Exact `name` attribute to submit for the username field when present.
+    pub username_field: Option<String>,
+    /// Exact `name` attribute to submit for the password field when present.
+    pub password_field: Option<String>,
     pub sso_providers: Vec<String>,
     pub error: Option<String>,
 }
@@ -405,6 +409,112 @@ fn extract_error(document: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct InputTag {
+    name: Option<String>,
+    input_type: String,
+    id: String,
+    disabled: bool,
+}
+
+fn valid_field_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 120
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-' | '.'))
+}
+
+fn extract_input_tags(document: &str) -> Vec<InputTag> {
+    let mut inputs = Vec::new();
+    let mut search_from = 0usize;
+    loop {
+        let Some(relative) = find_ci(&document[search_from..], "<input") else {
+            break;
+        };
+        let start = search_from + relative;
+        let after_name = start + 6;
+        if !matches!(
+            document.as_bytes().get(after_name),
+            Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
+        ) {
+            search_from = after_name;
+            continue;
+        }
+        let Some(end) = find_tag_end(&document, start) else {
+            break;
+        };
+        let tag = &document[start..=end];
+        let name = attr_value(tag, "name")
+            .map(|value| value.trim().to_string())
+            .filter(|value| valid_field_name(value));
+        let input_type = attr_value(tag, "type")
+            .unwrap_or_else(|| "text".to_string())
+            .trim()
+            .to_ascii_lowercase();
+        let id = attr_value(tag, "id").unwrap_or_default();
+        let disabled = attr_value(tag, "disabled").is_some();
+        inputs.push(InputTag {
+            name,
+            input_type,
+            id,
+            disabled,
+        });
+        search_from = end + 1;
+    }
+    inputs
+}
+
+fn find_credential_fields(document: &str) -> (Option<String>, Option<String>) {
+    let inputs = extract_input_tags(document);
+    let username = inputs
+        .iter()
+        .find(|input| !input.disabled && input.name.as_deref() == Some(USERNAME_FIELD))
+        .and_then(|input| input.name.clone())
+        .or_else(|| {
+            inputs.iter().find_map(|input| {
+                if input.disabled {
+                    return None;
+                }
+                let name = input.name.as_deref()?;
+                let lower = name.to_ascii_lowercase();
+                let id = input.id.to_ascii_lowercase();
+                let looks_like_user = lower.contains("username")
+                    || lower.contains("gebruikersnaam")
+                    || id.contains("usernamefield")
+                    || input.input_type == "email";
+                if looks_like_user && !lower.contains("remember") {
+                    Some(name.to_string())
+                } else {
+                    None
+                }
+            })
+        });
+    let password = inputs
+        .iter()
+        .find(|input| !input.disabled && input.name.as_deref() == Some(PASSWORD_FIELD))
+        .and_then(|input| input.name.clone())
+        .or_else(|| {
+            inputs.iter().find_map(|input| {
+                if input.disabled {
+                    return None;
+                }
+                let name = input.name.as_deref()?;
+                let lower = name.to_ascii_lowercase();
+                let looks_like_password = input.input_type == "password"
+                    || lower.contains("password")
+                    || lower.contains("wachtwoord");
+                if looks_like_password && !lower.contains("remember") && !lower.contains("forgot") {
+                    Some(name.to_string())
+                } else {
+                    None
+                }
+            })
+        });
+    (username, password)
+}
+
 /// Parse a Somtoday sign-in page. `<script>` blocks are stripped first, the
 /// form is taken from `<form id="signInForm">` (or the first `<form>`), its
 /// `action` is resolved relative to `page_url`, fields and `ssoLink` provider
@@ -426,10 +536,14 @@ pub fn parse_login_page(page_url: &str, html: &str) -> ParsedLoginPage {
         })
         .unwrap_or_else(|| page_url.to_string());
 
+    let (username_field, password_field) = find_credential_fields(&document);
+
     ParsedLoginPage {
         action,
-        has_username: document.contains(USERNAME_FIELD),
-        has_password: document.contains(PASSWORD_FIELD),
+        has_username: username_field.is_some(),
+        has_password: password_field.is_some(),
+        username_field,
+        password_field,
         sso_providers: extract_sso_providers(&document),
         error: extract_error(&document),
     }
@@ -981,12 +1095,22 @@ async fn password_login_into(
         }
 
         let send_password = page.has_password && !password_sent;
+        let username_field = page.username_field.clone();
+        let password_field = page.password_field.clone();
         let mut fields: Vec<(&str, &str)> = vec![("loginLink", "x")];
         if page.has_username {
-            fields.push((USERNAME_FIELD, username));
+            if let Some(field) = username_field.as_deref() {
+                fields.push((field, username));
+            } else {
+                fields.push((USERNAME_FIELD, username));
+            }
         }
         if send_password {
-            fields.push((PASSWORD_FIELD, password));
+            if let Some(field) = password_field.as_deref() {
+                fields.push((field, password));
+            } else {
+                fields.push((PASSWORD_FIELD, password));
+            }
             // Mark before sending: a network/HTTP failure never retries it.
             password_sent = true;
         }
@@ -1103,6 +1227,22 @@ mod tests {
         assert_eq!(page.sso_providers, vec!["School & Co SSO"]);
         assert_eq!(page.error, None);
         assert!(!page.is_sso_only());
+    }
+
+    #[test]
+    fn parses_alternative_credential_field_names() {
+        let html = r#"
+            <form id="signInForm" method="post" action="/login">
+              <input type="text" name="loginUsername" />
+              <input type="password" name="loginSecret" />
+              <a href="/oauth2/ssoLink?provider=x"><span>School SSO</span></a>
+            </form>
+        "#;
+        let page = parse_login_page("https://inloggen.somtoday.nl/", html);
+        assert!(page.has_username);
+        assert!(page.has_password);
+        assert_eq!(page.username_field.as_deref(), Some("loginUsername"));
+        assert_eq!(page.password_field.as_deref(), Some("loginSecret"));
     }
 
     #[test]

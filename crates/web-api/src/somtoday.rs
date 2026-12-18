@@ -30,7 +30,8 @@ use somtoday_core::client::{ApiClient, ClientError, GetOptions, StaticTokenSourc
 use somtoday_core::constants::{default_endpoints, NATIVE_CLIENT_ID};
 use somtoday_core::password::{self, PasswordLoginError};
 #[cfg(feature = "somtoday-probe")]
-use somtoday_core::probe::{run_probe_with_login, LoginTrace, ProbeOptions};
+use somtoday_core::probe::{run_probe_with_login, ProbeOptions};
+use somtoday_core::trace::LoginTrace;
 
 use crate::{
     client_ip, error_json, login_keys, new_ref, rate_limited, AppState, AUTH_BODY_LIMIT,
@@ -370,6 +371,61 @@ async fn resolve_student_id(state: &AppState, tokens: &TokenSet) -> Result<Strin
         .ok_or_else(|| "Geen leerling-id gevonden bij dit Somtoday-account.".to_string())
 }
 
+fn error_json_with_detail(status: StatusCode, message: &str, cref: &str, detail: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({
+            "error": message,
+            "ref": cref,
+            "detail": detail,
+        })),
+    )
+        .into_response()
+}
+
+/// Safe branch summary for an unexpected SSO classification (host/path and
+/// field names only; never form values, cookies, query strings or bodies).
+fn sso_diagnostic(trace: &LoginTrace) -> String {
+    if let Some((idx, event)) = trace
+        .events
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, event)| event.note.as_deref() == Some("external_sso"))
+    {
+        let after = trace.events[..idx]
+            .iter()
+            .rev()
+            .find(|event| event.kind == "post" || event.kind == "get")
+            .map(|event| format!(" after={}:{}", event.kind, event.host_path))
+            .unwrap_or_default();
+        return format!("external_redirect={}{}", event.host_path, after);
+    }
+    if let Some(page) = trace.login_pages.last() {
+        let host_path = trace
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.kind == "page")
+            .map(|event| event.host_path.as_str())
+            .unwrap_or("?");
+        let fields = if page.field_names.is_empty() {
+            "none".to_string()
+        } else {
+            page.field_names.join("|")
+        };
+        let mut out = format!(
+            "page={host_path} has_user={} has_pass={} sso_providers={} fields={fields}",
+            page.has_username, page.has_password, page.sso_provider_count
+        );
+        if out.chars().count() > 320 {
+            out = out.chars().take(319).collect::<String>() + "…";
+        }
+        return out;
+    }
+    "no_trace".to_string()
+}
+
 struct LoginFailure {
     status: StatusCode,
     message: &'static str,
@@ -587,35 +643,10 @@ async fn login(
     }
 
     let endpoints = default_endpoints();
-    #[cfg(feature = "somtoday-probe")]
-    let (login_result, login_trace): (
-        Result<TokenSet, PasswordLoginError>,
-        Option<LoginTrace>,
-    ) = if probe_requested {
-        let (result, trace) = password::password_login_traced(
-            &state.no_redirect,
-            &endpoints,
-            school_trim,
-            username_trim,
-            &password,
-        )
-        .await;
-        (result, Some(trace))
-    } else {
-        (
-            password::password_login(
-                &state.no_redirect,
-                &endpoints,
-                school_trim,
-                username_trim,
-                &password,
-            )
-            .await,
-            None,
-        )
-    };
-    #[cfg(not(feature = "somtoday-probe"))]
-    let login_result: Result<TokenSet, PasswordLoginError> = password::password_login(
+    // Always collect the safe, redacted login trace: test mode returns it in
+    // probe reports, and production uses a tiny branch summary for SSO
+    // diagnostics (never passwords, tokens, cookies or query strings).
+    let (login_result, login_trace) = password::password_login_traced(
         &state.no_redirect,
         &endpoints,
         school_trim,
@@ -634,11 +665,12 @@ async fn login(
                 #[cfg(feature = "somtoday-probe")]
                 let value = {
                     let mut value = serde_json::to_value(&out).unwrap();
-                    if let Some(trace) = &login_trace {
+                    if probe_requested {
                         if let Some(obj) = value.as_object_mut() {
                             obj.insert(
                                 "loginTrace".to_string(),
-                                serde_json::to_value(trace).unwrap_or(serde_json::Value::Null),
+                                serde_json::to_value(&login_trace)
+                                    .unwrap_or(serde_json::Value::Null),
                             );
                         }
                     }
@@ -652,8 +684,8 @@ async fn login(
                 let cref = new_ref();
                 eprintln!("[{cref}] somtoday login failed (HTTP 502, student_id)");
                 #[cfg(feature = "somtoday-probe")]
-                if let Some(trace) = &login_trace {
-                    let mut trace = trace.clone();
+                if probe_requested {
+                    let mut trace = login_trace.clone();
                     trace.finish_error("student_id_unavailable");
                     return login_failure_with_probe(
                         StatusCode::BAD_GATEWAY,
@@ -683,13 +715,21 @@ async fn login(
                 failure.reason
             );
             #[cfg(feature = "somtoday-probe")]
-            if let Some(trace) = &login_trace {
+            if probe_requested {
                 return login_failure_with_probe(
                     failure.status,
                     failure.message,
                     &cref,
-                    trace,
+                    &login_trace,
                     &password::password_error_class(&error),
+                );
+            }
+            if matches!(error, PasswordLoginError::SsoRequired) {
+                return error_json_with_detail(
+                    failure.status,
+                    failure.message,
+                    &cref,
+                    &sso_diagnostic(&login_trace),
                 );
             }
             error_json(failure.status, failure.message, &cref)

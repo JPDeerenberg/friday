@@ -239,7 +239,11 @@ test("WebBackend apiFetch choke point logs Somtoday success and failure with ref
         return new Response(null, { status: 404 });
       }
       return new Response(
-        JSON.stringify({ error: "Inloggen mislukt", ref: "ref-login" }),
+        JSON.stringify({
+          error: "Inloggen mislukt",
+          ref: "ref-login",
+          detail: "external_redirect=login.example.test/oauth2",
+        }),
         {
           status: 400,
           headers: { "Content-Type": "application/json" },
@@ -289,6 +293,11 @@ test("WebBackend apiFetch choke point logs Somtoday success and failure with ref
     assert.equal(failure!.meta?.status, 400);
     assert.equal(failure!.meta?.ref, "ref-login");
     assert.ok(failure!.message.includes("Inloggen mislukt"));
+    assert.ok(
+      failure!.meta?.error?.includes(
+        "external_redirect=login.example.test/oauth2",
+      ),
+    );
 
     const report = buildErrorLogReport({
       provider: "somtoday",
