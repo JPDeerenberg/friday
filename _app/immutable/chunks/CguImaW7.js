@@ -1,0 +1,1 @@
+import{fi as e}from"./DG4bLXrW.js";async function t(t,n){await e(`plugin:opener|open_url`,{url:t,with:n})}export{t};
