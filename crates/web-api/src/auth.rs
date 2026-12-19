@@ -57,8 +57,12 @@ impl LoginError {
         match self {
             LoginError::BadRequest(m) => m,
             LoginError::Unauthorized(m) => m,
-            LoginError::UpstreamThrottled => "Magister is druk, probeer het over een minuut opnieuw.",
-            LoginError::Upstream(_) => "Magister gaf een onverwacht antwoord, probeer het later opnieuw.",
+            LoginError::UpstreamThrottled => {
+                "Magister is druk, probeer het over een minuut opnieuw."
+            }
+            LoginError::Upstream(_) => {
+                "Magister gaf een onverwacht antwoord, probeer het later opnieuw."
+            }
         }
     }
 }
@@ -67,11 +71,20 @@ impl LoginError {
 /// from a diagnostic string. Passwords and tokens never appear in URLs.
 fn redact_query_values(msg: &str) -> String {
     let mut out = msg.to_string();
-    for param in ["sessionId", "returnUrl", "code", "code_verifier", "state", "nonce"] {
+    for param in [
+        "sessionId",
+        "returnUrl",
+        "code",
+        "code_verifier",
+        "state",
+        "nonce",
+    ] {
         let mut search_from = 0;
         loop {
             let needle = format!("{param}=");
-            let Some(rel) = out[search_from..].find(&needle) else { break };
+            let Some(rel) = out[search_from..].find(&needle) else {
+                break;
+            };
             let val_start = search_from + rel + needle.len();
             let val_end = out[val_start..]
                 .find(|c: char| c == '&' || c == '"' || c == '\'' || c == ' ' || c == ')')
@@ -192,7 +205,9 @@ fn header_location(resp: &reqwest::Response) -> Result<String, LoginError> {
         .get(reqwest::header::LOCATION)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
-        .ok_or_else(|| LoginError::Upstream(format!("no Location header (HTTP {})", resp.status())))?;
+        .ok_or_else(|| {
+            LoginError::Upstream(format!("no Location header (HTTP {})", resp.status()))
+        })?;
     Ok(url::Url::parse(resp.url().as_str())
         .map_err(|e| LoginError::upstream_redacted(e.to_string()))?
         .join(&raw)
@@ -202,7 +217,10 @@ fn header_location(resp: &reqwest::Response) -> Result<String, LoginError> {
 
 fn fragment_access_token(location: &str) -> Option<String> {
     let parsed = url::Url::parse(&location.replace('#', "?")).ok()?;
-    parsed.query_pairs().find(|(k, _)| k == "access_token").map(|(_, v)| v.to_string())
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "access_token")
+        .map(|(_, v)| v.to_string())
 }
 
 fn subdomain_of(host: &str) -> Option<String> {
@@ -245,9 +263,14 @@ pub async fn password_login(
     password: &str,
 ) -> Result<LoginOk, LoginError> {
     if school.trim().is_empty() || username.trim().is_empty() || password.is_empty() {
-        return Err(LoginError::BadRequest("Vul school, gebruikersnaam en wachtwoord in."));
+        return Err(LoginError::BadRequest(
+            "Vul school, gebruikersnaam en wachtwoord in.",
+        ));
     }
-    let mut sess = Session { client: http.clone(), jar: Jar::default() };
+    let mut sess = Session {
+        client: http.clone(),
+        jar: Jar::default(),
+    };
 
     // 1. Enter via M6LOAPP authorize; follow 302s to /account/login?sessionId&returnUrl.
     let entry = AuthFlow::new();
@@ -261,17 +284,40 @@ pub async fn password_login(
         r = sess.get(&loc).await?;
     }
     let final_url = r.url().to_string();
-    let query: HashMap<String, String> =
-        url::Url::parse(&final_url).map_err(|e| LoginError::upstream_redacted(e.to_string()))?.query_pairs().into_owned().collect();
-    let session_id = query.get("sessionId").cloned().ok_or(LoginError::Upstream("no sessionId".into()))?;
-    let return_url = query.get("returnUrl").cloned().ok_or(LoginError::Upstream("no returnUrl".into()))?;
+    let query: HashMap<String, String> = url::Url::parse(&final_url)
+        .map_err(|e| LoginError::upstream_redacted(e.to_string()))?
+        .query_pairs()
+        .into_owned()
+        .collect();
+    let session_id = query
+        .get("sessionId")
+        .cloned()
+        .ok_or(LoginError::Upstream("no sessionId".into()))?;
+    let return_url = query
+        .get("returnUrl")
+        .cloned()
+        .ok_or(LoginError::Upstream("no returnUrl".into()))?;
 
     // SSO early-out: password challenges cannot work for federated schools.
     // (challenges/current reports the login capabilities of this session.)
-    if let Ok(resp) = sess.post_json(&format!("{ACCOUNTS}/challenges/current"), &serde_json::json!({})).await {
+    if let Ok(resp) = sess
+        .post_json(
+            &format!("{ACCOUNTS}/challenges/current"),
+            &serde_json::json!({}),
+        )
+        .await
+    {
         if let Ok(body) = resp.json::<serde_json::Value>().await {
-            let idps = body.get("externalIdPs").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-            let has_authcode = body.get("authCode").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+            let idps = body
+                .get("externalIdPs")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let has_authcode = body
+                .get("authCode")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
             if idps > 0 && !has_authcode {
                 return Err(LoginError::BadRequest(
                     "Deze school logt in via single sign-on — gebruik de desktop-app.",
@@ -280,7 +326,17 @@ pub async fn password_login(
             if has_authcode {
                 // Lucky path: session already carries an authcode, skip JS scrape.
                 if let Some(a) = body.get("authCode").and_then(|v| v.as_str()) {
-                    return finish_with_authcode(http, &mut sess, a, &session_id, &return_url, school, username, password).await;
+                    return finish_with_authcode(
+                        http,
+                        &mut sess,
+                        a,
+                        &session_id,
+                        &return_url,
+                        school,
+                        username,
+                        password,
+                    )
+                    .await;
                 }
             }
         }
@@ -290,11 +346,28 @@ pub async fn password_login(
     let html = sess.get(&final_url).await?.text().await?;
     let script_src = jsparser::extract_defer_script_src(&html)
         .ok_or_else(|| LoginError::Upstream("login page changed shape".into()))?;
-    let js_url = if script_src.starts_with("http") { script_src } else { format!("{ACCOUNTS}/{script_src}") };
+    let js_url = if script_src.starts_with("http") || script_src.starts_with("//") {
+        script_src
+    } else if script_src.starts_with('/') {
+        format!("{ACCOUNTS}{script_src}")
+    } else {
+        format!("{ACCOUNTS}/{script_src}")
+    };
     let js = sess.get(&js_url).await?.text().await?;
-    let authcode = jsparser::extract_authcode(&js).map_err(|e| LoginError::upstream_redacted(e.to_string()))?;
+    let authcode = jsparser::extract_authcode(&js)
+        .map_err(|e| LoginError::upstream_redacted(e.to_string()))?;
 
-    finish_with_authcode(http, &mut sess, &authcode, &session_id, &return_url, school, username, password).await
+    finish_with_authcode(
+        http,
+        &mut sess,
+        &authcode,
+        &session_id,
+        &return_url,
+        school,
+        username,
+        password,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -325,31 +398,39 @@ async fn finish_with_authcode(
         .await?;
     check_throttle(search_resp.status())?;
     let search_text = search_resp.text().await?;
-    let search: serde_json::Value =
-        serde_json::from_str(&search_text).map_err(|_| LoginError::Unauthorized("School niet gevonden."))?;
+    let search: serde_json::Value = serde_json::from_str(&search_text)
+        .map_err(|_| LoginError::Unauthorized("School niet gevonden."))?;
     let tenant_id = search
         .get(0)
         .and_then(|t| t.get("id"))
         .and_then(|v| v.as_str())
         .ok_or(LoginError::Unauthorized("School niet gevonden."))?;
     payload["tenant"] = serde_json::Value::String(tenant_id.to_string());
-    let r = sess.post_json(&format!("{ACCOUNTS}/challenges/tenant"), &payload).await?;
+    let r = sess
+        .post_json(&format!("{ACCOUNTS}/challenges/tenant"), &payload)
+        .await?;
     check_throttle(r.status())?;
     if !r.status().is_success() {
         return Err(LoginError::Unauthorized("School niet gevonden."));
     }
     payload["username"] = serde_json::Value::String(username.to_string());
-    let r = sess.post_json(&format!("{ACCOUNTS}/challenges/username"), &payload).await?;
+    let r = sess
+        .post_json(&format!("{ACCOUNTS}/challenges/username"), &payload)
+        .await?;
     check_throttle(r.status())?;
     if !r.status().is_success() {
         return Err(LoginError::Unauthorized("Onbekende gebruikersnaam."));
     }
     payload["password"] = serde_json::Value::String(password.to_string());
     payload["userWantsToPairSoftToken"] = serde_json::Value::Bool(false);
-    let r = sess.post_json(&format!("{ACCOUNTS}/challenges/password"), &payload).await?;
+    let r = sess
+        .post_json(&format!("{ACCOUNTS}/challenges/password"), &payload)
+        .await?;
     check_throttle(r.status())?;
     if !r.status().is_success() {
-        return Err(LoginError::Unauthorized("Onjuist wachtwoord, of even wachten bij te vaak proberen."));
+        return Err(LoginError::Unauthorized(
+            "Onjuist wachtwoord, of even wachten bij te vaak proberen.",
+        ));
     }
     // HTTP 200 is not the whole story: Magister can demand an out-of-band
     // action (e.g. forced password change) while leaving the session
@@ -368,7 +449,11 @@ async fn finish_with_authcode(
     let profile_token = fragment_access_token(&header_location(&r)?)
         .ok_or_else(|| LoginError::Upstream("profile token missing".into()))?;
     let meta: serde_json::Value = sess
-        .get_with("https://magister.net/.well-known/host-meta.json", &[], Some(&profile_token))
+        .get_with(
+            "https://magister.net/.well-known/host-meta.json",
+            &[],
+            Some(&profile_token),
+        )
         .await?
         .json()
         .await?;
@@ -388,7 +473,10 @@ async fn finish_with_authcode(
             &format!("{ACCOUNTS}/connect/authorize"),
             &[
                 ("client_id", format!("M6-{sub}.magister.net").as_str()),
-                ("redirect_uri", format!("https://{sub}.magister.net/oidc/redirect_callback.html").as_str()),
+                (
+                    "redirect_uri",
+                    format!("https://{sub}.magister.net/oidc/redirect_callback.html").as_str(),
+                ),
                 ("response_type", "id_token token"),
                 ("scope", "openid profile"),
                 ("state", "web"),
@@ -402,26 +490,49 @@ async fn finish_with_authcode(
         .ok_or_else(|| LoginError::Upstream("app token missing".into()))?;
 
     let current: serde_json::Value = sess
-        .get_with(&format!("{api_url}/sessions/current"), &[], Some(&app_token))
+        .get_with(
+            &format!("{api_url}/sessions/current"),
+            &[],
+            Some(&app_token),
+        )
         .await?
         .json()
         .await?;
-    let account_href = current["links"]["account"]["href"].as_str().unwrap_or_default().to_string();
-    let account_id = account_href.rsplit('/').next().unwrap_or_default().to_string();
+    let account_href = current["links"]["account"]["href"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let account_id = account_href
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string();
     if account_id.is_empty() {
         return Err(LoginError::Upstream("account lookup failed".into()));
     }
     let acc: serde_json::Value = sess
-        .get_with(&format!("{api_url}/accounts/{account_id}"), &[], Some(&app_token))
+        .get_with(
+            &format!("{api_url}/accounts/{account_id}"),
+            &[],
+            Some(&app_token),
+        )
         .await?
         .json()
         .await?;
     let person_id: i64 = if let Some(h) = acc["links"]["leerling"]["href"].as_str() {
-        h.rsplit('/').next().unwrap_or_default().parse().unwrap_or(0)
+        h.rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .parse()
+            .unwrap_or(0)
     } else if let Some(h) = acc["links"]["ouder"]["href"].as_str() {
         let parent_id = h.rsplit('/').next().unwrap_or_default();
         let kids: serde_json::Value = sess
-            .get_with(&format!("{api_url}/personen/{parent_id}/kinderen"), &[], Some(&app_token))
+            .get_with(
+                &format!("{api_url}/personen/{parent_id}/kinderen"),
+                &[],
+                Some(&app_token),
+            )
             .await?
             .json()
             .await?;
@@ -435,26 +546,41 @@ async fn finish_with_authcode(
 
     // 5. Spike-0 exchange: warm session cookies + M6LOAPP PKCE → refresh_token.
     // Attempt 1: desktop-identical. Attempt 2: with tenant acr + login hint.
-    for (tenant, login_hint) in [(None, None), (Some(format!("{sub}.magister.net")), Some(username.to_string()))] {
+    for (tenant, login_hint) in [
+        (None, None),
+        (
+            Some(format!("{sub}.magister.net")),
+            Some(username.to_string()),
+        ),
+    ] {
         let auth = AuthFlow::new();
         let url = auth.generate_login_url(tenant.as_deref(), login_hint.as_deref());
         let resp = sess.get(&url).await?;
         if !resp.status().is_redirection() {
             continue;
         }
-        let Ok(loc) = header_location(&resp) else { continue };
+        let Ok(loc) = header_location(&resp) else {
+            continue;
+        };
         if !loc.starts_with("m6loapp://") {
             continue;
         }
-        auth.verify_state(&loc).map_err(|e| LoginError::upstream_redacted(e.to_string()))?;
-        let tok = auth.exchange_code(&loc).await.map_err(|e| LoginError::upstream_redacted(e.to_string()))?;
-        auth.verify_id_token_nonce(&tok.id_token).map_err(|e| LoginError::upstream_redacted(e.to_string()))?;
+        auth.verify_state(&loc)
+            .map_err(|e| LoginError::upstream_redacted(e.to_string()))?;
+        let tok = auth
+            .exchange_code(&loc)
+            .await
+            .map_err(|e| LoginError::upstream_redacted(e.to_string()))?;
+        auth.verify_id_token_nonce(&tok.id_token)
+            .map_err(|e| LoginError::upstream_redacted(e.to_string()))?;
         let mut ts = TokenSet::from_response(&tok, &api_url);
         ts.person_id = Some(person_id);
         ts.account_uuid = Some(account_id.clone());
         return Ok(LoginOk::from_token_set(ts, account_id));
     }
-    Err(LoginError::Upstream("sessie aanmaken mislukt, probeer het opnieuw".into()))
+    Err(LoginError::Upstream(
+        "sessie aanmaken mislukt, probeer het opnieuw".into(),
+    ))
 }
 
 #[cfg(test)]
@@ -474,19 +600,36 @@ mod tests {
     #[test]
     fn forced_action_detection() {
         assert!(forced_action_message(&serde_json::json!({})).is_none());
-        assert!(forced_action_message(&serde_json::json!({ "action": "changepassword" }))
-            .unwrap()
-            .contains("nieuw wachtwoord"));
-        assert!(forced_action_message(&serde_json::json!({ "action": "something-else" }))
-            .unwrap()
-            .contains("extra stap"));
+        assert!(
+            forced_action_message(&serde_json::json!({ "action": "changepassword" }))
+                .unwrap()
+                .contains("nieuw wachtwoord")
+        );
+        assert!(
+            forced_action_message(&serde_json::json!({ "action": "something-else" }))
+                .unwrap()
+                .contains("extra stap")
+        );
     }
 
     #[test]
-    fn error_status_mapping() {        assert_eq!(LoginError::BadRequest("x").status(), axum::http::StatusCode::BAD_REQUEST);
-        assert_eq!(LoginError::Unauthorized("x").status(), axum::http::StatusCode::UNAUTHORIZED);
-        assert_eq!(LoginError::UpstreamThrottled.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(LoginError::Upstream("x".into()).status(), axum::http::StatusCode::BAD_GATEWAY);
+    fn error_status_mapping() {
+        assert_eq!(
+            LoginError::BadRequest("x").status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            LoginError::Unauthorized("x").status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            LoginError::UpstreamThrottled.status(),
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            LoginError::Upstream("x".into()).status(),
+            axum::http::StatusCode::BAD_GATEWAY
+        );
     }
 
     #[test]
