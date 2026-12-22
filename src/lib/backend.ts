@@ -29,6 +29,10 @@ import {
   parseSomtodaySessionTokens,
   type SomtodaySchool,
 } from "./somtoday-web.ts";
+import {
+  normalizeMagisterSchools,
+  type MagisterSchool,
+} from "./magister-web.ts";
 
 // Tokens live in the browser (IndexedDB via cache.ts patterns). The backend
 // never sees them except as a per-request Authorization header.
@@ -509,6 +513,7 @@ export interface Backend {
     school: string,
     username: string,
     password: string,
+    tenantId?: string,
   ): Promise<PasswordLoginResult>;
   /** Tier-A passthrough: one authenticated Magister call. */
   magister<T>(
@@ -530,6 +535,7 @@ export class TauriBackend implements Backend {
     _school: string,
     _username: string,
     _password: string,
+    _tenantId?: string,
   ): Promise<PasswordLoginResult> {
     // Desktop keeps the OAuth system-browser flow (startLoginFlow +
     // deep-link callback in +layout.svelte). Password login is web-only.
@@ -583,6 +589,7 @@ export class WebBackend implements Backend {
     school: string,
     username: string,
     password: string,
+    tenantId?: string,
   ): Promise<PasswordLoginResult> {
     // Cold start: the free-tier instance may be asleep, so this POST can meet
     // a 502/503/504 from Render's edge or a refused connection while the
@@ -601,7 +608,12 @@ export class WebBackend implements Backend {
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ school, username, password }),
+            body: JSON.stringify({
+              school,
+              username,
+              password,
+              ...(tenantId ? { tenantId } : {}),
+            }),
           },
           { timeoutMs: 30_000, bypassBreaker: true },
         );
@@ -908,6 +920,31 @@ export class WebBackend implements Backend {
     if (!res.ok)
       await throwApiError(res, `Somtoday-verzoek mislukt (HTTP ${res.status})`);
     return (await parseJsonResponse(res)) as T;
+  }
+
+  /**
+   * Live Magister school search for the web login picker. The web-api proxies
+   * the same public tenant search Magister's own login page uses; safe GET, so
+   * cold-start retries go through `withServerStartingRetry`.
+   */
+  async magisterSchools(query: string): Promise<MagisterSchool[]> {
+    const trimmed = query.trim();
+    if (trimmed.length < 3) return [];
+    return withServerStartingRetry(async () => {
+      const res = await apiFetch(
+        `${this.base}/auth/schools?q=${encodeURIComponent(trimmed)}`,
+        {},
+        { timeoutMs: 15_000 },
+      );
+      if (isServerStartingStatus(res.status))
+        throw new WebApiError(res.status, SERVER_STARTING_MESSAGE);
+      if (!res.ok)
+        await throwApiError(
+          res,
+          `Scholen ophalen mislukt (HTTP ${res.status})`,
+        );
+      return normalizeMagisterSchools(await parseJsonResponse(res));
+    });
   }
 
   /**
