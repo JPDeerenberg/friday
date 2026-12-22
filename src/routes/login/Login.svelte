@@ -41,6 +41,12 @@
     type SomtodaySchool,
   } from "#lib/somtoday-web.ts";
   import { sessionProvider, setActiveProvider } from "#lib/provider.ts";
+  import {
+    MAGISTER_SCHOOL_QUERY_MIN,
+    formatMagisterSchoolError,
+    magisterSchoolQueryReady,
+    type MagisterSchool,
+  } from "#lib/magister-web.ts";
   import SomtodayProbe from "#lib/components/SomtodayProbe.svelte";
   import type { SomtodayProbeAuthEvent } from "#lib/somtoday-probe.ts";
   import {
@@ -690,14 +696,107 @@
     }
     return text || "Inloggen mislukt.";
   }
-  let school = $state("");
+  let magisterSchoolQuery = $state("");
+  let magisterSchools = $state<MagisterSchool[]>([]);
+  let magisterSchoolsLoading = $state(false);
+  let magisterSchoolsSearched = $state(false);
+  let magisterSchoolsError = $state("");
+  let magisterSchoolId = $state("");
+  let magisterSchoolName = $state("");
+  let magisterManualSchool = $state("");
+  let magisterManualMode = $state(false);
+  let magisterSchoolSearchNonce = $state(0);
+  let magisterSchoolRequestSeq = 0;
   let username = $state("");
   let password = $state("");
   let showPassword = $state(false);
 
+  $effect(() => {
+    const seq = ++magisterSchoolRequestSeq;
+    void magisterSchoolSearchNonce;
+    if (isTauri || provider !== "magister") return;
+    if (magisterSchoolId || magisterManualMode) return;
+    const query = magisterSchoolQuery.trim();
+    if (!magisterSchoolQueryReady(query)) {
+      magisterSchools = [];
+      magisterSchoolsLoading = false;
+      magisterSchoolsSearched = false;
+      magisterSchoolsError = "";
+      return;
+    }
+    magisterSchoolsLoading = true;
+    magisterSchoolsSearched = false;
+    magisterSchoolsError = "";
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const list = await webBackend().magisterSchools(query);
+          if (seq !== magisterSchoolRequestSeq) return;
+          magisterSchools = list;
+          magisterSchoolsSearched = true;
+        } catch (e) {
+          if (seq !== magisterSchoolRequestSeq) return;
+          magisterSchools = [];
+          magisterSchoolsSearched = true;
+          magisterSchoolsError = formatMagisterSchoolError(e);
+        } finally {
+          if (seq === magisterSchoolRequestSeq) magisterSchoolsLoading = false;
+        }
+      })();
+    }, 250);
+    return () => clearTimeout(timer);
+  });
+
+  function selectMagisterSchool(school: MagisterSchool) {
+    magisterSchoolId = school.id;
+    magisterSchoolName = school.name;
+    magisterSchoolQuery = "";
+    magisterSchools = [];
+    magisterSchoolsError = "";
+    magisterSchoolsSearched = false;
+    magisterManualMode = false;
+    magisterManualSchool = "";
+    error = "";
+  }
+
+  function clearMagisterSchool() {
+    magisterSchoolId = "";
+    magisterSchoolName = "";
+    magisterSchoolQuery = "";
+    magisterSchools = [];
+    magisterSchoolsError = "";
+    magisterSchoolsSearched = false;
+  }
+
+  function retryMagisterSchools() {
+    magisterSchoolSearchNonce += 1;
+  }
+
+  function useManualMagisterSchool() {
+    magisterManualMode = true;
+    magisterSchoolId = "";
+    magisterSchoolName = "";
+    magisterSchoolQuery = "";
+    magisterSchools = [];
+    magisterSchoolsError = "";
+    magisterSchoolsSearched = false;
+  }
+
+  function backToMagisterPicker() {
+    magisterManualMode = false;
+    magisterManualSchool = "";
+  }
+
   async function startWebLogin() {
-    if (!school.trim() || !username.trim() || !password) {
-      error = "Vul school, gebruikersnaam en wachtwoord in.";
+    const schoolName = magisterSchoolId
+      ? magisterSchoolName
+      : magisterManualSchool.trim();
+    if (!schoolName) {
+      error = "Kies eerst je school.";
+      return;
+    }
+    if (!username.trim() || !password) {
+      error = "Vul gebruikersnaam en wachtwoord in.";
       return;
     }
     loading = true;
@@ -707,7 +806,12 @@
       const { webBackend, saveWebSession, webRequest, webRequestBytes } =
         await import("#lib/web-session.ts");
       const be = webBackend();
-      const result = await be.login(school.trim(), username.trim(), password);
+      const result = await be.login(
+        schoolName,
+        username.trim(),
+        password,
+        magisterSchoolId || undefined,
+      );
       await saveWebSession(result.tokens);
       // Password is only in this function's scope — drop it immediately.
       password = "";
@@ -1357,20 +1461,107 @@
             <div class="space-y-3">
               <div>
                 <label
-                  for="friday-school"
+                  for="friday-school-search"
                   class="block text-xs text-gray-400 mb-1"
                 >
                   School
                 </label>
-                <input
-                  id="friday-school"
-                  type="text"
-                  bind:value={school}
-                  placeholder="Schoolnaam zoals in Magister"
-                  autocomplete="organization"
-                  class="w-full px-3 py-2.5 rounded-lg bg-surface-900 border border-surface-600 text-gray-200 placeholder-gray-600 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/50 text-sm"
-                  onkeydown={(e) => e.key === "Enter" && startWebLogin()}
-                />
+                {#if magisterSchoolId}
+                  <div
+                    class="flex items-center justify-between gap-2 rounded-lg bg-surface-900 border border-surface-600 px-3 py-2.5"
+                  >
+                    <p class="text-sm text-gray-200 truncate">
+                      {magisterSchoolName}
+                    </p>
+                    <button
+                      type="button"
+                      onclick={clearMagisterSchool}
+                      class="text-xs text-gray-400 hover:text-gray-200 shrink-0"
+                    >
+                      Andere school
+                    </button>
+                  </div>
+                {:else if magisterManualMode}
+                  <input
+                    id="friday-school"
+                    type="text"
+                    bind:value={magisterManualSchool}
+                    placeholder="Schoolnaam zoals in Magister"
+                    autocomplete="organization"
+                    class="w-full px-3 py-2.5 rounded-lg bg-surface-900 border border-surface-600 text-gray-200 placeholder-gray-600 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/50 text-sm"
+                    onkeydown={(e) => e.key === "Enter" && startWebLogin()}
+                  />
+                  <button
+                    type="button"
+                    onclick={backToMagisterPicker}
+                    class="mt-1 text-[11px] text-gray-400 hover:text-gray-200"
+                  >
+                    Terug naar zoeken
+                  </button>
+                {:else}
+                  <input
+                    id="friday-school-search"
+                    type="search"
+                    bind:value={magisterSchoolQuery}
+                    placeholder="Zoek op schoolnaam"
+                    autocomplete="off"
+                    class="w-full px-3 py-2.5 rounded-lg bg-surface-900 border border-surface-600 text-gray-200 placeholder-gray-600 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/50 text-sm"
+                  />
+                  {#if !magisterSchoolQuery.trim()}
+                    <p class="text-[11px] text-gray-500 mt-1">
+                      Typ minstens {MAGISTER_SCHOOL_QUERY_MIN} letters van je schoolnaam.
+                    </p>
+                  {:else if !magisterSchoolQueryReady(magisterSchoolQuery)}
+                    <p class="text-[11px] text-gray-500 mt-1">
+                      Nog {MAGISTER_SCHOOL_QUERY_MIN -
+                        magisterSchoolQuery.trim().length} letter(s) typen.
+                    </p>
+                  {:else if magisterSchoolsLoading}
+                    <p class="text-xs text-gray-400 py-2">Scholen zoeken...</p>
+                  {:else if magisterSchoolsError}
+                    <div class="space-y-2 mt-1">
+                      <p class="text-xs text-red-400">
+                        {magisterSchoolsError}
+                      </p>
+                      <Button
+                        variant="tonal"
+                        onclick={retryMagisterSchools}
+                        class="w-full py-2 text-xs"
+                      >
+                        Opnieuw proberen
+                      </Button>
+                    </div>
+                  {:else if magisterSchools.length > 0}
+                    <div
+                      class="mt-1 max-h-48 overflow-y-auto rounded-lg border border-surface-600 bg-surface-900 divide-y divide-surface-700/60"
+                    >
+                      {#each magisterSchools as school (`${school.id}:${school.name}`)}
+                        <button
+                          type="button"
+                          onclick={() => selectMagisterSchool(school)}
+                          class="w-full text-left px-3 py-2 hover:bg-surface-800 focus:bg-surface-800 focus:outline-none"
+                        >
+                          <span class="block text-sm text-gray-200">
+                            {school.name}
+                          </span>
+                        </button>
+                      {/each}
+                    </div>
+                  {:else if magisterSchoolsSearched}
+                    <p class="text-xs text-gray-500 py-1 mt-1">
+                      Geen scholen gevonden.
+                    </p>
+                  {/if}
+                  {#if !magisterSchoolsLoading}
+                    <button
+                      type="button"
+                      onclick={useManualMagisterSchool}
+                      class="mt-1 text-[11px] text-gray-400 hover:text-gray-200"
+                    >
+                      Staat je school er niet bij? Typ de naam handmatig
+                    </button>
+                  {/if}
+                {/if}
               </div>
               <div>
                 <label

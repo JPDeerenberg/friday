@@ -239,6 +239,27 @@ fn check_throttle(status: reqwest::StatusCode) -> Result<(), LoginError> {
     Ok(())
 }
 
+fn valid_tenant_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn parse_tenant_search_id(search_text: &str) -> Result<String, LoginError> {
+    let search: serde_json::Value = serde_json::from_str(search_text)
+        .map_err(|_| LoginError::Unauthorized("School niet gevonden."))?;
+    search
+        .get(0)
+        .and_then(|t| t.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|id| valid_tenant_id(id))
+        .map(str::to_string)
+        .ok_or(LoginError::Unauthorized("School niet gevonden."))
+}
+
 /// Forced post-password actions Magister can demand (e.g. a school-wide
 /// password reset policy). The challenge answers HTTP 200, but the session
 /// is NOT authenticated until the user completes the action out-of-band —
@@ -256,13 +277,24 @@ fn forced_action_message(body: &serde_json::Value) -> Option<&'static str> {
 }
 
 /// Full login. `http` must be redirect-disabled (Policy::none).
+/// When `tenant_id` comes from the school picker it is sent straight to
+/// `/challenges/tenant`; otherwise the legacy name search resolves the first
+/// matching tenant.
 pub async fn password_login(
     http: &reqwest::Client,
     school: &str,
+    tenant_id: Option<&str>,
     username: &str,
     password: &str,
 ) -> Result<LoginOk, LoginError> {
-    if school.trim().is_empty() || username.trim().is_empty() || password.is_empty() {
+    let school = school.trim();
+    let tenant = tenant_id.map(str::trim).filter(|value| !value.is_empty());
+    if tenant.is_some_and(|value| !valid_tenant_id(value)) {
+        return Err(LoginError::BadRequest(
+            "Ongeldige school gekozen. Kies je school opnieuw.",
+        ));
+    }
+    if (school.is_empty() && tenant.is_none()) || username.trim().is_empty() || password.is_empty() {
         return Err(LoginError::BadRequest(
             "Vul school, gebruikersnaam en wachtwoord in.",
         ));
@@ -333,6 +365,7 @@ pub async fn password_login(
                         &session_id,
                         &return_url,
                         school,
+                        tenant,
                         username,
                         password,
                     )
@@ -364,6 +397,7 @@ pub async fn password_login(
         &session_id,
         &return_url,
         school,
+        tenant,
         username,
         password,
     )
@@ -378,6 +412,7 @@ async fn finish_with_authcode(
     session_id: &str,
     return_url: &str,
     school: &str,
+    tenant_id: Option<&str>,
     username: &str,
     password: &str,
 ) -> Result<LoginOk, LoginError> {
@@ -389,23 +424,22 @@ async fn finish_with_authcode(
     });
 
     // 3. Tenant → username → password challenges.
-    let search_resp = sess
-        .get_with(
-            &format!("{ACCOUNTS}/challenges/tenant/search"),
-            &[("sessionId", session_id), ("key", school)],
-            None,
-        )
-        .await?;
-    check_throttle(search_resp.status())?;
-    let search_text = search_resp.text().await?;
-    let search: serde_json::Value = serde_json::from_str(&search_text)
-        .map_err(|_| LoginError::Unauthorized("School niet gevonden."))?;
-    let tenant_id = search
-        .get(0)
-        .and_then(|t| t.get("id"))
-        .and_then(|v| v.as_str())
-        .ok_or(LoginError::Unauthorized("School niet gevonden."))?;
-    payload["tenant"] = serde_json::Value::String(tenant_id.to_string());
+    let tenant_id = match tenant_id {
+        Some(tenant_id) => tenant_id.to_string(),
+        None => {
+            let search_resp = sess
+                .get_with(
+                    &format!("{ACCOUNTS}/challenges/tenant/search"),
+                    &[("sessionId", session_id), ("key", school)],
+                    None,
+                )
+                .await?;
+            check_throttle(search_resp.status())?;
+            let search_text = search_resp.text().await?;
+            parse_tenant_search_id(&search_text)?
+        }
+    };
+    payload["tenant"] = serde_json::Value::String(tenant_id);
     let r = sess
         .post_json(&format!("{ACCOUNTS}/challenges/tenant"), &payload)
         .await?;
@@ -630,6 +664,28 @@ mod tests {
             LoginError::Upstream("x".into()).status(),
             axum::http::StatusCode::BAD_GATEWAY
         );
+    }
+
+    #[test]
+    fn tenant_id_validation_and_search_parsing() {
+        assert!(valid_tenant_id("c00008522615411cb4686099c86a9ded"));
+        assert!(valid_tenant_id("0f8fad5b-d9cb-469f-a165-70867728950e"));
+        assert!(!valid_tenant_id(""));
+        assert!(!valid_tenant_id("has space"));
+        assert!(!valid_tenant_id("../evil"));
+        let search = serde_json::json!([{ "displayName": "School A", "id": "id-1" }]);
+        assert_eq!(
+            parse_tenant_search_id(&search.to_string()).unwrap(),
+            "id-1"
+        );
+        assert!(matches!(
+            parse_tenant_search_id("[]"),
+            Err(LoginError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            parse_tenant_search_id("not json"),
+            Err(LoginError::Unauthorized(_))
+        ));
     }
 
     #[test]

@@ -145,6 +145,8 @@ const LOGIN_IP_MAX: u32 = 20; // attempts/min per IP (credential stuffing)
 const LOGIN_FAILURE_MAX: u32 = 10; // failed logins/hour per account
 const API_IP_MAX: u32 = 120; // all /api/* requests/min per IP
 const API_GLOBAL_MAX: u32 = 600; // all /api/* requests/min server-wide
+const SCHOOL_SEARCH_IP_MAX: u32 = 30; // Magister school picker searches/min per IP
+const SCHOOL_SEARCH_GLOBAL_MAX: u32 = 120; // Magister school picker searches/min server-wide
 
 /// All server-side limiters under one mutex, so there is a single lock order
 /// and one place to see the configured budgets.
@@ -154,6 +156,8 @@ pub struct Limiters {
     pub login_failures: FailureLimiter,
     pub api_ip: RateLimiter,
     pub api_global: RateLimiter,
+    pub school_search_ip: RateLimiter,
+    pub school_search_global: RateLimiter,
 }
 
 impl Limiters {
@@ -164,6 +168,11 @@ impl Limiters {
             login_failures: FailureLimiter::new(LOGIN_FAILURE_MAX, Duration::from_secs(60 * 60)),
             api_ip: RateLimiter::new(API_IP_MAX, Duration::from_secs(60)),
             api_global: RateLimiter::new(API_GLOBAL_MAX, Duration::from_secs(60)),
+            school_search_ip: RateLimiter::new(SCHOOL_SEARCH_IP_MAX, Duration::from_secs(60)),
+            school_search_global: RateLimiter::new(
+                SCHOOL_SEARCH_GLOBAL_MAX,
+                Duration::from_secs(60),
+            ),
         }
     }
 }
