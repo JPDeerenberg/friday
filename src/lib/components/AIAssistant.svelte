@@ -959,9 +959,12 @@
       const done =
         action.action_type === "send_message"
           ? "Bericht verzonden."
-          : action.action_type.includes("calendar")
-            ? "Agendawijziging bevestigd en uitgevoerd."
-            : "Actie bevestigd en uitgevoerd.";
+          : action.action_type === "plan_add_batch"
+            ? `Planblokken toegevoegd aan Friday's Plan (${action.count ?? action.items?.length ?? 0}).`
+            : action.action_type.includes("calendar")
+              ? "Agendawijziging bevestigd en uitgevoerd."
+              : "Actie bevestigd en uitgevoerd.";
+      if (action.action_type === "plan_add_batch") planChip = true;
       messages = [...messages, { role: "assistant", content: done }];
     } catch (e) {
       messages = [...messages, { role: "assistant", content: String(e) }];
@@ -985,7 +988,9 @@
         content:
           action.action_type === "send_message"
             ? "Actie geannuleerd — er is niets verzonden."
-            : "Actie geannuleerd — er is niets gewijzigd.",
+            : action.action_type === "plan_add_batch"
+              ? "Actie geannuleerd — er zijn geen planblokken toegevoegd."
+              : "Actie geannuleerd — er is niets gewijzigd.",
       },
     ];
   }
@@ -1026,6 +1031,8 @@
         return "meerdere agenda-afspraken verwijderen";
       case "undo_last_calendar_change":
         return "de laatste agendawijziging ongedaan maken";
+      case "plan_add_batch":
+        return "meerdere planblokken toevoegen aan Friday's Plan";
       default:
         return "een actie uitvoeren";
     }
@@ -1546,6 +1553,22 @@
                             : "laatste wijziging terugzetten"}
                         </p>
                       </div>
+                    {:else if action.action_type === "plan_add_batch"}
+                      <div class="space-y-1 text-[13px]">
+                        <p class="font-bold text-white">
+                          {action.count ?? action.items?.length ?? 0} planblokken:
+                        </p>
+                        {#each action.items ?? [] as item}
+                          <p class="break-words">
+                            <span class="font-bold text-white">
+                              {item.title}
+                            </span>
+                            — {item.start?.slice(0, 10) ?? "?"}
+                            {item.start?.slice(11, 16) ??
+                              ""}{#if item.end}–{item.end.slice(11, 16)}{/if}
+                          </p>
+                        {/each}
+                      </div>
                     {/if}
                     <div class="flex gap-2 mt-3">
                       <button
@@ -1557,7 +1580,9 @@
                           ? "Bezig..."
                           : action.action_type === "send_message"
                             ? "Bevestig en verzend"
-                            : "Bevestigen"}
+                            : action.action_type === "plan_add_batch"
+                              ? "Alles toevoegen"
+                              : "Bevestigen"}
                       </button>
                       <button
                         onclick={() => dismissAction(action)}

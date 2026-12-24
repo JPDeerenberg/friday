@@ -955,7 +955,31 @@ fn offered_tools_for_layout(layout: &str, allowed: &[tools::ToolDef]) -> Vec<too
             })
             .collect()
     } else {
-        allowed.to_vec()
+        let mut out = allowed.to_vec();
+        // Full layout also offers the compact bulk-add tool (same semantics).
+        if allowed.iter().any(|t| t.name == "create_ai_schedule_item") {
+            let specs: Vec<crate::ai::spec::ToolSpec> = allowed
+                .iter()
+                .map(|t| crate::ai::spec::ToolSpec {
+                    name: t.name.clone(),
+                    pack: t.pack.clone(),
+                    description: t.description.clone(),
+                    parameters: t.parameters.clone(),
+                })
+                .collect();
+            if let Some(def) = compact::compact_tool_defs(&specs)
+                .into_iter()
+                .find(|d| d.name == "plan_toevoegen")
+            {
+                out.push(tools::ToolDef {
+                    name: def.name,
+                    pack: "compact".to_string(),
+                    description: def.description,
+                    parameters: def.parameters,
+                });
+            }
+        }
+        out
     }
 }
 
@@ -1466,6 +1490,107 @@ async fn run_tool_loop(
             if cancelled() {
                 stopped = true;
                 break 'calls;
+            }
+            let plan_batch_len = tool_call
+                .arguments
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let is_plan_batch = tool_call.name == "plan_toevoegen"
+                && plan_batch_len > 3
+                && allowed_names.iter().any(|n| n == "create_ai_schedule_item");
+            if is_plan_batch {
+                let key = dedupe_key("plan_toevoegen", &tool_call.arguments);
+                if let Some((was_ok, cached_data, cached_args)) = dedupe.get(&key).cloned() {
+                    let formatted = format_result(&cached_data, profile.tool_result_max_chars);
+                    pending_trace.push(ToolCallTrace {
+                        name: tool_call.name.clone(),
+                        args: cached_args,
+                        ok: was_ok,
+                        text: formatted.clone(),
+                        data: Some(cached_data.clone()),
+                    });
+                    current_messages.push(providers::AiMessage {
+                        role: "tool".to_string(),
+                        content: formatted,
+                        tool_call_id: Some(tool_call.id.clone()),
+                        name: Some(tool_call.name.clone()),
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+                if plan_writes >= MAX_PLAN_WRITES_PER_TURN {
+                    let error_data = serde_json::json!({
+                        "error": format!(
+                            "Limiet planwijzigingen bereikt (max {} per beurt). Vat samen wat je hebt gedaan en vraag de gebruiker welke wijzigingen eerst moeten.",
+                            MAX_PLAN_WRITES_PER_TURN
+                        ),
+                        "retryable": false,
+                    });
+                    let formatted = format_result(&error_data, profile.tool_result_max_chars);
+                    pending_trace.push(ToolCallTrace {
+                        name: tool_call.name.clone(),
+                        args: tool_call.arguments.clone(),
+                        ok: false,
+                        text: formatted.clone(),
+                        data: Some(error_data.clone()),
+                    });
+                    dedupe.insert(key, (false, error_data, tool_call.arguments.clone()));
+                    current_messages.push(providers::AiMessage {
+                        role: "tool".to_string(),
+                        content: formatted,
+                        tool_call_id: Some(tool_call.id.clone()),
+                        name: Some(tool_call.name.clone()),
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+                plan_writes += 1;
+                if !diag_tools.contains(&tool_call.name) {
+                    diag_tools.push(tool_call.name.clone());
+                }
+                emit_activity(app, "tool", Some(&tool_call.name), None);
+                let tool_result = stage_plan_add_batch(
+                    &tool_call.arguments,
+                    schedule_state,
+                    client,
+                    person_id,
+                    pending_actions,
+                )
+                .await;
+                let (ok, data) = if tool_result.success {
+                    let data = tool_result.data;
+                    if data.get("status").and_then(Value::as_str)
+                        == Some("pending_user_confirmation")
+                    {
+                        staged_pending_actions.push(data.clone());
+                    }
+                    let (payload, hit) = budget.account(&data);
+                    if hit {
+                        budget_tripped = true;
+                    }
+                    (true, payload)
+                } else {
+                    (false, tool_result.data)
+                };
+                let formatted = format_result(&data, profile.tool_result_max_chars);
+                pending_trace.push(ToolCallTrace {
+                    name: tool_call.name.clone(),
+                    args: tool_call.arguments.clone(),
+                    ok,
+                    text: formatted.clone(),
+                    data: Some(data.clone()),
+                });
+                dedupe.insert(key, (ok, data, tool_call.arguments.clone()));
+                current_messages.push(providers::AiMessage {
+                    role: "tool".to_string(),
+                    content: formatted,
+                    tool_call_id: Some(tool_call.id.clone()),
+                    name: Some(tool_call.name.clone()),
+                    tool_calls: None,
+                });
+                continue;
             }
             let expanded =
                 compact::expand_call(&tool_call.name, &tool_call.arguments, &allowed_names);
@@ -2091,6 +2216,299 @@ async fn suggest_free_slots(
         .take(count)
         .map(slot_json)
         .collect()
+}
+
+/// Batch overlap validation (existing AI items, items within the batch, and
+/// lessons). Mirrors TS `validatePlanBatch`.
+async fn validate_plan_batch_overlaps(
+    normalized: &[Value],
+    schedule_state: &crate::commands::ai_schedule::AiScheduleState,
+    client: &SharedClient,
+    person_id: i64,
+) -> Result<(), Value> {
+    let existing = schedule_state.items.read().await.clone();
+    let mut days: Vec<chrono::NaiveDate> = Vec::new();
+    let mut parsed: Vec<(String, String, bool)> = Vec::new();
+    for item in normalized {
+        let start = item.get("start").and_then(Value::as_str).unwrap_or("");
+        let end = item.get("end").and_then(Value::as_str).unwrap_or("");
+        let item_type = item
+            .get("item_type")
+            .and_then(Value::as_str)
+            .unwrap_or("study_block");
+        let exempt = item_type == "free_time" || item_type == "sleep";
+        parsed.push((start.to_string(), end.to_string(), exempt));
+        if let Some(s) = crate::ai::schedule::iso_to_naive(start) {
+            let day = s.date();
+            if !days.contains(&day) {
+                days.push(day);
+            }
+        }
+    }
+    let mut lessons_by_day: Vec<(
+        chrono::NaiveDate,
+        Vec<crate::models::calendar::CalendarEvent>,
+    )> = Vec::new();
+    for day in days {
+        let (lessons, _checked) = day_lessons(client, person_id, day).await;
+        lessons_by_day.push((day, lessons));
+    }
+    let mut invalid: Vec<Value> = Vec::new();
+    for (i, item) in normalized.iter().enumerate() {
+        let _ = item;
+        let (start, end, exempt) = parsed[i].clone();
+        if !exempt {
+            if let Some(conflict) =
+                crate::commands::ai_schedule::find_overlap(&existing, &start, &end, None)
+            {
+                invalid.push(serde_json::json!({
+                    "index": i + 1,
+                    "error": format!("Overlap met ai_item '{}'.", conflict),
+                }));
+                continue;
+            }
+            let mut batch_conflict = 0usize;
+            for j in 0..i {
+                let (prev_start, prev_end, prev_exempt) = parsed[j].clone();
+                if prev_exempt {
+                    continue;
+                }
+                if crate::ai::schedule::intervals_overlap_str(&start, &end, &prev_start, &prev_end)
+                {
+                    batch_conflict = j + 1;
+                    break;
+                }
+            }
+            if batch_conflict > 0 {
+                invalid.push(serde_json::json!({
+                    "index": i + 1,
+                    "error": format!("Overlap met item {} in deze batch.", batch_conflict),
+                }));
+                continue;
+            }
+        }
+        if let Some(s) = crate::ai::schedule::iso_to_naive(&start) {
+            let day = s.date();
+            if let Some((_, lessons)) = lessons_by_day.iter().find(|(d, _)| *d == day) {
+                if let Some(conflict) = lesson_overlap(lessons, &start, &end) {
+                    invalid.push(serde_json::json!({
+                        "index": i + 1,
+                        "error": format!("Overlap met les '{}'.", conflict),
+                    }));
+                }
+            }
+        }
+    }
+    if invalid.is_empty() {
+        return Ok(());
+    }
+    let details: Vec<String> = invalid
+        .iter()
+        .map(|entry| {
+            format!(
+                "item {}: {}",
+                entry.get("index").and_then(Value::as_u64).unwrap_or(0),
+                entry.get("error").and_then(Value::as_str).unwrap_or("")
+            )
+        })
+        .collect();
+    Err(serde_json::json!({
+        "error": format!("plan_toevoegen: ongeldige items: {}.", details.join("; ")),
+        "invalid_items": invalid,
+    }))
+}
+
+fn error_message_of(data: &Value) -> String {
+    data.get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("Onbekende fout")
+        .to_string()
+}
+
+/// Stage one `plan_add_batch` pending action for >3 `plan_toevoegen` items.
+/// Writes nothing until confirmation; validation is all-or-nothing.
+async fn stage_plan_add_batch(
+    args: &Value,
+    schedule_state: &crate::commands::ai_schedule::AiScheduleState,
+    client: &SharedClient,
+    person_id: i64,
+    pending_actions: &PendingActionStore,
+) -> tools::ToolResult {
+    let tool_name = "plan_toevoegen".to_string();
+    let normalized = match tools::normalize_plan_batch_items(args) {
+        Ok(items) => items,
+        Err(data) => {
+            return tools::ToolResult {
+                tool: tool_name,
+                success: false,
+                data: data.clone(),
+                error: Some(error_message_of(&data)),
+            };
+        }
+    };
+    if let Err(data) =
+        validate_plan_batch_overlaps(&normalized, schedule_state, client, person_id).await
+    {
+        return tools::ToolResult {
+            tool: tool_name,
+            success: false,
+            data: data.clone(),
+            error: Some(error_message_of(&data)),
+        };
+    }
+    let action_id = tools::generate_action_id();
+    let created_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let action = PendingAction {
+        action_type: "plan_add_batch".to_string(),
+        args: serde_json::json!({ "items": normalized }),
+        created_at,
+    };
+    if pending_actions
+        .lock()
+        .map_err(|e| e.to_string())
+        .map(|mut store| {
+            store.insert(action_id.clone(), action);
+        })
+        .is_err()
+    {
+        return tools::ToolResult {
+            tool: tool_name,
+            success: false,
+            data: serde_json::json!({ "error": "Kon actie niet klaarzetten." }),
+            error: Some("Kon actie niet klaarzetten.".to_string()),
+        };
+    }
+    let payload = serde_json::json!({
+        "status": "pending_user_confirmation",
+        "action_id": action_id,
+        "action_type": "plan_add_batch",
+        "count": normalized.len(),
+        "items": normalized,
+        "message": format!(
+            "Er zijn {} planblokken klaargezet en ze wachten op bevestiging door de gebruiker. Er is nog NIETS toegevoegd aan Friday's Plan. Vertel de gebruiker dat er bevestiging nodig is.",
+            normalized.len()
+        ),
+    });
+    let payload = crate::ai::time::attach_meta(payload);
+    tools::ToolResult {
+        tool: tool_name,
+        success: true,
+        data: payload,
+        error: None,
+    }
+}
+
+fn plan_item_type_from_str(s: &str) -> AiScheduleItemType {
+    match s {
+        "assignment_work" => AiScheduleItemType::AssignmentWork,
+        "study_block" => AiScheduleItemType::StudyBlock,
+        "homework_review" => AiScheduleItemType::HomeworkReview,
+        "custom" => AiScheduleItemType::Custom,
+        "break" => AiScheduleItemType::Break,
+        "free_time" => AiScheduleItemType::FreeTime,
+        "sleep" => AiScheduleItemType::Sleep,
+        _ => AiScheduleItemType::Custom,
+    }
+}
+
+/// Confirm a staged plan batch: all-or-nothing write with one grouped undo.
+async fn confirm_plan_add_batch(
+    schedule_state: &crate::commands::ai_schedule::AiScheduleState,
+    client: &SharedClient,
+    action: &PendingAction,
+    _action_id: &str,
+    person_id: i64,
+) -> Result<Value, String> {
+    let normalized =
+        tools::normalize_plan_batch_items(&action.args).map_err(|data| error_message_of(&data))?;
+    validate_plan_batch_overlaps(&normalized, schedule_state, client, person_id)
+        .await
+        .map_err(|data| error_message_of(&data))?;
+    let now = chrono::Local::now()
+        .naive_local()
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    let mut created: Vec<AiScheduleItem> = Vec::new();
+    for item in &normalized {
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let start = item
+            .get("start")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let end = item
+            .get("end")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let item_type = plan_item_type_from_str(
+            item.get("item_type")
+                .and_then(Value::as_str)
+                .unwrap_or("study_block"),
+        );
+        let id = format!("ai-{}-{}", chrono::Utc::now().timestamp_millis(), {
+            use rand::RngExt;
+            let r: u32 = rand::rng().random();
+            r
+        });
+        created.push(AiScheduleItem {
+            id,
+            title,
+            description: None,
+            item_type,
+            start,
+            end,
+            status: AiScheduleStatus::Planned,
+            urgency: 3,
+            related_assignment_id: None,
+            related_calendar_event_id: None,
+            related_subject: None,
+            estimated_minutes: None,
+            duration_source: None,
+            source: AiScheduleSource::AiChat,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            completed_at: None,
+        });
+    }
+    {
+        let mut items = schedule_state.items.write().await;
+        items.extend(created.iter().cloned());
+        let snapshot = items.clone();
+        schedule_state.save(&snapshot);
+    }
+    let item_ids: Vec<String> = created.iter().map(|item| item.id.clone()).collect();
+    if !item_ids.is_empty() {
+        if let Ok(mut log) = schedule_state.undo.lock() {
+            // One grouped undo entry for the whole batch (counts once toward
+            // UNDO_LIMIT; item ids are newline-separated in item_id).
+            log.push(crate::commands::ai_schedule::UndoEntry {
+                op: "plan_add_batch".to_string(),
+                item_id: item_ids.join("\n"),
+                before: None,
+                after: None,
+            });
+            while log.len() > crate::commands::ai_schedule::UNDO_LIMIT {
+                log.remove(0);
+            }
+        }
+    }
+    let item_values: Vec<Value> = created
+        .iter()
+        .map(|it| serde_json::to_value(it).unwrap_or(Value::Null))
+        .collect();
+    Ok(serde_json::json!({
+        "status": "toegevoegd",
+        "count": created.len(),
+        "items": item_values,
+    }))
 }
 
 /// Record an AI plan mutation for undo (max 20, oldest dropped).
@@ -3307,6 +3725,37 @@ async fn handle_schedule_tool(
                     data: Value::Null,
                     error: Some("Niets om ongedaan te maken.".to_string()),
                 },
+                Some(e) if e.op == "plan_add_batch" => {
+                    let item_ids: Vec<String> = e
+                        .item_id
+                        .split('\n')
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    {
+                        let mut items = schedule_state.items.write().await;
+                        items.retain(|i| !item_ids.contains(&i.id));
+                        let snapshot = items.clone();
+                        schedule_state.save(&snapshot);
+                    }
+                    emit_schedule_changed(app);
+                    let count = item_ids.len();
+                    let first_id = item_ids.first().cloned().unwrap_or_default();
+                    tools::ToolResult {
+                        tool: tool_name.to_string(),
+                        success: true,
+                        data: serde_json::json!({
+                            "undone": {
+                                "op": "plan_add_batch",
+                                "item_id": first_id,
+                                "item_ids": item_ids,
+                                "count": count,
+                            },
+                            "item": Value::Null,
+                        }),
+                        error: None,
+                    }
+                }
                 Some(e) => {
                     let mut items = schedule_state.items.write().await;
                     if e.before.is_none() && e.after.is_some() {
@@ -3353,24 +3802,54 @@ async fn handle_schedule_tool(
 pub async fn confirm_pending_action(
     state: State<'_, AiState>,
     client: State<'_, SharedClient>,
+    schedule_state: State<'_, crate::commands::ai_schedule::AiScheduleState>,
+    app: AppHandle,
     action_id: String,
 ) -> Result<String, String> {
+    let result = confirm_pending_action_impl(
+        &state.pending_actions,
+        client.inner(),
+        &schedule_state,
+        &action_id,
+    )
+    .await?;
+    if result.get("status").and_then(Value::as_str) == Some("toegevoegd") {
+        emit_schedule_changed(Some(&app));
+    }
+    Ok(serde_json::to_string(&result).unwrap_or_else(|_| "Actie uitgevoerd.".to_string()))
+}
+
+/// Shared implementation for the Tauri command and unit tests: consumes the
+/// pending action exactly once (second confirm fails), then runs it.
+async fn confirm_pending_action_impl(
+    pending_actions: &PendingActionStore,
+    client: &SharedClient,
+    schedule_state: &crate::commands::ai_schedule::AiScheduleState,
+    action_id: &str,
+) -> Result<Value, String> {
     let action: PendingAction = {
-        let mut store = state.pending_actions.lock().map_err(|e| e.to_string())?;
+        let mut store = pending_actions.lock().map_err(|e| e.to_string())?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         // Prune expired actions so a stale confirm button can never fire.
         store.retain(|_, a| now.saturating_sub(a.created_at) < tools::PENDING_ACTION_TTL_SECS);
-        store.remove(&action_id).ok_or_else(|| {
+        store.remove(action_id).ok_or_else(|| {
             "De actie is niet meer beschikbaar (verlopen of al bevestigd).".to_string()
         })?
     };
 
+    if action.action_type == "plan_add_batch" {
+        let person_id = {
+            let c = client.lock().await;
+            c.token_set.as_ref().and_then(|t| t.person_id).unwrap_or(0)
+        };
+        return confirm_plan_add_batch(schedule_state, client, &action, action_id, person_id).await;
+    }
+
     let mut c = client.lock().await;
-    let result = execute_pending_action(&mut c, &action).await?;
-    Ok(serde_json::to_string(&result).unwrap_or_else(|_| "Actie uitgevoerd.".to_string()))
+    execute_pending_action(&mut c, &action).await
 }
 
 /// Get a quick AI insight for a specific page.
@@ -4160,7 +4639,7 @@ mod tests {
     async fn every_question_gets_the_full_tool_set_of_its_layout() {
         let _guard = diag_guard();
         let env = test_env("toolsets");
-        let allowed_count = settings_allowed_tools(&full_config()).len();
+        let allowed_count = settings_allowed_tools(&full_config()).len() + 1;
         for question in ["Wanneer is mijn volgende toets?", "ja, doe maar"] {
             let mut config = full_config();
             let provider = FakeProvider::new(vec![text_result("ok")]);
@@ -4266,7 +4745,8 @@ mod tests {
                     ]
                 );
             } else {
-                assert_eq!(names.len(), 54);
+                assert_eq!(names.len(), 55);
+                assert!(names.contains(&"plan_toevoegen"));
             }
             let dynamic = settings
                 .messages
@@ -4534,5 +5014,481 @@ mod tests {
         let data = call.data.as_ref().expect("structured trace data");
         assert_eq!(data["count"], 1);
         assert_eq!(data["vakken"][0]["vak"], "Wiskunde");
+    }
+
+    fn batch_items_json(count: usize) -> Value {
+        let day = crate::ai::time::add_days(&crate::ai::time::today_amsterdam(), 1);
+        Value::Array(
+            (0..count)
+                .map(|i| {
+                    let hour = 8 + i;
+                    serde_json::json!({
+                        "title": format!("Blok {}", i + 1),
+                        "start": format!("{}T{:02}:00:00", day, hour),
+                        "end": format!("{}T{:02}:30:00", day, hour),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn plan_toevoegen_batch_stages_once_confirms_once_and_undoes_whole_batch() {
+        let _guard = diag_guard();
+        let env = test_env("plan-batch");
+        let mut config = groq_config();
+        let provider = FakeProvider::new(vec![
+            tool_call_result(
+                "p1",
+                "plan_toevoegen",
+                serde_json::json!({ "items": batch_items_json(4) }),
+            ),
+            text_result("De blokken staan klaar voor bevestiging."),
+        ]);
+        let out = run_loop(
+            &env,
+            &provider,
+            &mut config,
+            vec![AiMessage::simple("user", "Plan 4 studieblokken.")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.pending_actions.len(), 1);
+        assert_eq!(out.pending_actions[0]["action_type"], "plan_add_batch");
+        assert_eq!(out.pending_actions[0]["count"], 4);
+        assert_eq!(out.pending_actions[0]["items"].as_array().unwrap().len(), 4);
+        assert!(
+            env.schedule_state.items.read().await.is_empty(),
+            "staging writes nothing"
+        );
+        assert_eq!(env.pending_actions.lock().unwrap().len(), 1);
+
+        let requests = provider.requests();
+        let second = &requests[1].messages;
+        let assistant = second
+            .iter()
+            .find(|m| m.role == "assistant" && m.tool_calls.is_some())
+            .expect("assistant tool call");
+        let call = &assistant.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.name, "plan_toevoegen");
+        assert_eq!(call.id, "p1");
+        let tool_messages: Vec<&AiMessage> = second.iter().filter(|m| m.role == "tool").collect();
+        assert_eq!(tool_messages.len(), 1);
+        assert_eq!(tool_messages[0].tool_call_id.as_deref(), Some("p1"));
+        assert_eq!(tool_messages[0].name.as_deref(), Some("plan_toevoegen"));
+        assert!(tool_messages[0].content.contains("NIETS toegevoegd"));
+        assert!(tool_messages[0].content.contains("bevestiging"));
+
+        let action_id = out.pending_actions[0]["action_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let confirmed = confirm_pending_action_impl(
+            &env.pending_actions,
+            &env.client,
+            &env.schedule_state,
+            &action_id,
+        )
+        .await
+        .expect("confirm batch");
+        assert_eq!(confirmed["status"], "toegevoegd");
+        assert_eq!(confirmed["count"], 4);
+        assert_eq!(env.schedule_state.items.read().await.len(), 4);
+
+        let second_confirm = confirm_pending_action_impl(
+            &env.pending_actions,
+            &env.client,
+            &env.schedule_state,
+            &action_id,
+        )
+        .await;
+        assert!(second_confirm.is_err());
+        assert!(second_confirm
+            .unwrap_err()
+            .contains("niet meer beschikbaar"));
+        assert_eq!(env.schedule_state.items.read().await.len(), 4);
+
+        let plan_settings = crate::ai::schedule::ScheduleSettings::default();
+        let undo = handle_schedule_tool(
+            "undo_last_ai_plan_change",
+            &serde_json::json!({}),
+            &env.schedule_state,
+            &env.client,
+            1,
+            &plan_settings,
+            None,
+        )
+        .await;
+        assert!(undo.success, "undo failed: {:?}", undo.error);
+        assert_eq!(undo.data["undone"]["op"], "plan_add_batch");
+        assert_eq!(undo.data["undone"]["count"], 4);
+        assert!(env.schedule_state.items.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plan_toevoegen_batch_cancel_writes_nothing_and_small_batches_write_directly() {
+        let _guard = diag_guard();
+        let env = test_env("plan-batch-cancel");
+        let mut config = groq_config();
+        let provider = FakeProvider::new(vec![
+            tool_call_result(
+                "p1",
+                "plan_toevoegen",
+                serde_json::json!({ "items": batch_items_json(4) }),
+            ),
+            text_result("Wacht op bevestiging."),
+        ]);
+        let out = run_loop(
+            &env,
+            &provider,
+            &mut config,
+            vec![AiMessage::simple("user", "Plan 4 blokken.")],
+            None,
+        )
+        .await
+        .unwrap();
+        let action_id = out.pending_actions[0]["action_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Cancel = drop the card/pending action; nothing was written.
+        env.pending_actions.lock().unwrap().clear();
+        let confirmed = confirm_pending_action_impl(
+            &env.pending_actions,
+            &env.client,
+            &env.schedule_state,
+            &action_id,
+        )
+        .await;
+        assert!(confirmed.is_err());
+        assert!(env.schedule_state.items.read().await.is_empty());
+
+        let provider3 = FakeProvider::new(vec![
+            tool_call_result(
+                "p2",
+                "plan_toevoegen",
+                serde_json::json!({ "items": batch_items_json(3) }),
+            ),
+            text_result("Toegevoegd."),
+        ]);
+        let out3 = run_loop(
+            &env,
+            &provider3,
+            &mut config,
+            vec![AiMessage::simple("user", "Plan 3 blokken.")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(out3.pending_actions.is_empty());
+        assert_eq!(env.schedule_state.items.read().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn plan_toevoegen_batch_rejects_invalid_and_too_many_items() {
+        let _guard = diag_guard();
+        let env = test_env("plan-batch-invalid");
+        let mut config = groq_config();
+        let day = crate::ai::time::add_days(&crate::ai::time::today_amsterdam(), 2);
+        let bad = serde_json::json!([
+            { "title": "Blok 1", "start": format!("{}T08:00:00", day), "end": format!("{}T08:30:00", day) },
+            { "title": "Blok 2", "start": format!("{}T09:00:00", day), "end": format!("{}T08:30:00", day) },
+            { "title": "Blok 3", "start": format!("{}T10:00:00", day), "end": format!("{}T10:30:00", day) },
+            { "title": "Blok 4", "start": format!("{}T11:00:00", day), "end": format!("{}T11:30:00", day) }
+        ]);
+        let provider = FakeProvider::new(vec![
+            tool_call_result("p1", "plan_toevoegen", serde_json::json!({ "items": bad })),
+            text_result("Ongeldig."),
+        ]);
+        let out = run_loop(
+            &env,
+            &provider,
+            &mut config,
+            vec![AiMessage::simple("user", "Plan 4 blokken.")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(out.pending_actions.is_empty());
+        assert!(env.schedule_state.items.read().await.is_empty());
+        let requests = provider.requests();
+        let tool_msg = requests[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .unwrap();
+        assert!(tool_msg.content.contains("ongeldige items"));
+        assert!(tool_msg
+            .content
+            .contains("item 2: Eind moet na start liggen"));
+
+        let provider2 = FakeProvider::new(vec![
+            tool_call_result(
+                "p2",
+                "plan_toevoegen",
+                serde_json::json!({ "items": batch_items_json(26) }),
+            ),
+            text_result("Teveel."),
+        ]);
+        let out2 = run_loop(
+            &env,
+            &provider2,
+            &mut config,
+            vec![AiMessage::simple("user", "Plan 26 blokken.")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(out2.pending_actions.is_empty());
+        assert!(env.schedule_state.items.read().await.is_empty());
+        let requests2 = provider2.requests();
+        let tool_msg2 = requests2[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .unwrap();
+        assert!(tool_msg2.content.contains("maximaal 25 items"));
+    }
+
+    #[tokio::test]
+    async fn full_layout_offers_plan_toevoegen_definition() {
+        let _guard = diag_guard();
+        let env = test_env("full-plan-toevoegen");
+        let mut config = full_config();
+        let provider = FakeProvider::new(vec![text_result("ok")]);
+        run_loop(
+            &env,
+            &provider,
+            &mut config,
+            vec![AiMessage::simple("user", "Hallo")],
+            None,
+        )
+        .await
+        .unwrap();
+        let full_requests = provider.requests();
+        let names: Vec<&str> = full_requests[0]
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert!(names.contains(&"plan_toevoegen"));
+        assert!(names.contains(&"create_ai_schedule_item"));
+    }
+
+    #[tokio::test]
+    async fn plan_toevoegen_batch_lesson_overlap_is_rejected_before_staging() {
+        let _guard = diag_guard();
+        use crate::client::TokenSet;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let day = crate::ai::time::add_days(&crate::ai::time::today_amsterdam(), 1);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/personen/1/afspraken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "Items": [{
+                    "Id": 55,
+                    "Start": format!("{}T08:00:00", day),
+                    "Einde": format!("{}T08:30:00", day),
+                    "Type": 13,
+                    "Status": 2,
+                    "Vakken": [{"Naam": "Wiskunde"}],
+                    "Docenten": [],
+                    "Lokalen": [],
+                    "Inhoud": null,
+                    "Afgerond": false,
+                    "DuurtHeleDag": false,
+                    "InfoType": 0,
+                    "HeeftBijlagen": false
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let mut env = test_env("plan-batch-lesson");
+        let mut client = crate::client::MagisterClient::new();
+        client.token_set = Some(TokenSet {
+            access_token: "mock_access_token".to_string(),
+            id_token: "mock_id_token".to_string(),
+            refresh_token: "mock_refresh_token".to_string(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(3600),
+            api_endpoint: server.uri(),
+            person_id: Some(1),
+            account_uuid: None,
+        });
+        env.client = Arc::new(tokio::sync::Mutex::new(client));
+        let mut config = groq_config();
+        let provider = FakeProvider::new(vec![
+            tool_call_result(
+                "p1",
+                "plan_toevoegen",
+                serde_json::json!({ "items": batch_items_json(4) }),
+            ),
+            text_result("Overlap."),
+        ]);
+        let out = run_loop(
+            &env,
+            &provider,
+            &mut config,
+            vec![AiMessage::simple("user", "Plan 4 blokken.")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(out.pending_actions.is_empty());
+        assert!(env.schedule_state.items.read().await.is_empty());
+        let requests = provider.requests();
+        let tool_msg = requests[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .unwrap();
+        assert!(tool_msg.content.contains("Overlap met les 'les 55'"));
+    }
+
+    #[tokio::test]
+    async fn plan_toevoegen_batch_25_items_undoes_once_with_prior_history() {
+        let _guard = diag_guard();
+        let env = test_env("plan-batch-25-undo");
+        let plan_settings = crate::ai::schedule::ScheduleSettings::default();
+        let today = crate::ai::time::today_amsterdam();
+        for i in 0..20usize {
+            let day = crate::ai::time::add_days(&today, 10 + i as i64);
+            let res = handle_schedule_tool(
+                "create_ai_schedule_item",
+                &serde_json::json!({
+                    "title": format!("Normaal {}", i),
+                    "item_type": "study_block",
+                    "start": format!("{}T10:00:00", day),
+                    "end": format!("{}T10:30:00", day),
+                }),
+                &env.schedule_state,
+                &env.client,
+                1,
+                &plan_settings,
+                None,
+            )
+            .await;
+            assert!(res.success, "create failed: {:?}", res.error);
+        }
+        assert_eq!(env.schedule_state.undo.lock().unwrap().len(), 20);
+        let items: Vec<Value> = (0..25usize)
+            .map(|i| {
+                let day = crate::ai::time::add_days(&today, 1 + (i / 8) as i64);
+                let hour = 8 + (i % 8);
+                serde_json::json!({
+                    "title": format!("Batch {}", i),
+                    "start": format!("{}T{:02}:00:00", day, hour),
+                    "end": format!("{}T{:02}:30:00", day, hour),
+                })
+            })
+            .collect();
+        let args = serde_json::json!({ "items": items });
+        let staged = stage_plan_add_batch(
+            &args,
+            &env.schedule_state,
+            &env.client,
+            1,
+            &env.pending_actions,
+        )
+        .await;
+        assert!(staged.success, "stage failed: {:?}", staged.error);
+        let action_id = staged.data["action_id"].as_str().unwrap().to_string();
+        let confirmed = confirm_pending_action_impl(
+            &env.pending_actions,
+            &env.client,
+            &env.schedule_state,
+            &action_id,
+        )
+        .await
+        .expect("confirm batch");
+        assert_eq!(confirmed["count"], 25);
+        assert_eq!(env.schedule_state.items.read().await.len(), 45);
+        assert_eq!(env.schedule_state.undo.lock().unwrap().len(), 20);
+
+        let undo1 = handle_schedule_tool(
+            "undo_last_ai_plan_change",
+            &serde_json::json!({}),
+            &env.schedule_state,
+            &env.client,
+            1,
+            &plan_settings,
+            None,
+        )
+        .await;
+        assert!(undo1.success, "undo1 failed: {:?}", undo1.error);
+        assert_eq!(undo1.data["undone"]["op"], "plan_add_batch");
+        assert_eq!(undo1.data["undone"]["count"], 25);
+        let remaining = env.schedule_state.items.read().await.clone();
+        assert_eq!(remaining.len(), 20);
+        assert!(remaining.iter().all(|it| it.title.starts_with("Normaal ")));
+
+        let undo2 = handle_schedule_tool(
+            "undo_last_ai_plan_change",
+            &serde_json::json!({}),
+            &env.schedule_state,
+            &env.client,
+            1,
+            &plan_settings,
+            None,
+        )
+        .await;
+        assert!(undo2.success, "undo2 failed: {:?}", undo2.error);
+        assert_eq!(undo2.data["undone"]["op"], "create_ai_schedule_item");
+        assert_eq!(env.schedule_state.items.read().await.len(), 19);
+    }
+
+    #[tokio::test]
+    async fn plan_toevoegen_batch_confirm_failure_writes_nothing() {
+        let _guard = diag_guard();
+        let env = test_env("plan-batch-rollback");
+        let plan_settings = crate::ai::schedule::ScheduleSettings::default();
+        let day = crate::ai::time::add_days(&crate::ai::time::today_amsterdam(), 3);
+        let existing = handle_schedule_tool(
+            "create_ai_schedule_item",
+            &serde_json::json!({
+                "title": "Bestaand",
+                "item_type": "study_block",
+                "start": format!("{}T09:15:00", day),
+                "end": format!("{}T09:45:00", day),
+            }),
+            &env.schedule_state,
+            &env.client,
+            1,
+            &plan_settings,
+            None,
+        )
+        .await;
+        assert!(
+            existing.success,
+            "existing create failed: {:?}",
+            existing.error
+        );
+        assert_eq!(env.schedule_state.undo.lock().unwrap().len(), 1);
+        let items: Vec<Value> = (0..4usize)
+            .map(|i| {
+                let hour = 8 + i;
+                serde_json::json!({
+                    "title": format!("Batch {}", i),
+                    "start": format!("{}T{:02}:00:00", day, hour),
+                    "end": format!("{}T{:02}:30:00", day, hour),
+                })
+            })
+            .collect();
+        let action = PendingAction {
+            action_type: "plan_add_batch".to_string(),
+            args: serde_json::json!({ "items": items }),
+            created_at: 0,
+        };
+        let err =
+            confirm_plan_add_batch(&env.schedule_state, &env.client, &action, "act-rollback", 1)
+                .await
+                .expect_err("conflict must fail");
+        assert!(err.contains("Overlap"), "got: {err}");
+        let stored = env.schedule_state.items.read().await.clone();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].title, "Bestaand");
+        assert_eq!(env.schedule_state.undo.lock().unwrap().len(), 1);
     }
 }

@@ -8,8 +8,12 @@
 import test from "node:test";
 import assert from "node:assert";
 
-import { aiChatWithTools, buildWebSystemPrompt } from "./ai.ts";
-import { todayAmsterdam } from "./ai-time.ts";
+import {
+  aiChatWithTools,
+  buildWebSystemPrompt,
+  confirmPendingAction,
+} from "./ai.ts";
+import { addDays, todayAmsterdam } from "./ai-time.ts";
 
 test("system prompt carries real date and no-hallucination rule", () => {
   const today = todayAmsterdam();
@@ -72,7 +76,16 @@ import {
 } from "./ai.ts";
 import { saveWebAiConfig, clearWebAiConfig } from "./web-ai-store.ts";
 import { saveWebSession, clearWebSession } from "./web-session.ts";
-import { __clearPendingForTests, __pendingForTests } from "./web-ai-tools.ts";
+import {
+  __clearPendingForTests,
+  __pendingForTests,
+  executeWebTool,
+} from "./web-ai-tools.ts";
+import { __clearUndoForTests } from "./ai-schedule.ts";
+import {
+  loadScheduleItems,
+  saveScheduleItems,
+} from "./web-ai-schedule-store.ts";
 import { formatResult } from "./ai-format.ts";
 import { traceBlock } from "./ai-chats.ts";
 import { WEB_TOOL_DEFS } from "./web-ai-tools.ts";
@@ -171,7 +184,10 @@ function installWebTestEnv() {
   };
 }
 
-async function configureWeb(provider: "openai" | "openai_compatible", extra: Record<string, unknown> = {}) {
+async function configureWeb(
+  provider: "openai" | "openai_compatible",
+  extra: Record<string, unknown> = {},
+) {
   __clearPendingForTests();
   memoryStorage.clear();
   await saveWebSession({
@@ -236,8 +252,7 @@ test("web loop: run send_message only stages the message", async () => {
     // Model sees its original call name/id with exactly one merged result.
     const second = env.requests[1].body.messages;
     const assistant = second.find((m) => m.role === "assistant") as
-      | { tool_calls?: Array<{ id: string; name: string }> }
-      | undefined;
+      { tool_calls?: Array<{ id: string; name: string }> } | undefined;
     assert.deepStrictEqual(
       assistant?.tool_calls?.map((c) => ({ id: c.id, name: c.name })),
       [{ id: "r1", name: "run" }],
@@ -330,7 +345,10 @@ test("web loop: two consecutive turns send byte-identical static prompt and tool
       JSON.stringify(first.messages[0]),
       JSON.stringify(second.messages[0]),
     );
-    assert.strictEqual(JSON.stringify(first.tools), JSON.stringify(second.tools));
+    assert.strictEqual(
+      JSON.stringify(first.tools),
+      JSON.stringify(second.tools),
+    );
     assert.ok(
       !String(first.messages[0]["content"]).includes("NU:"),
       "static system prompt has no date/time",
@@ -368,9 +386,12 @@ test("web loop: both test questions get the full tool set of their layout", asyn
     const fullNames = env.requests.map((r) =>
       r.body.tools.map((t) => t["name"]),
     );
-    assert.strictEqual(fullNames[0].length, WEB_TOOL_DEFS.length);
+    assert.strictEqual(fullNames[0].length, WEB_TOOL_DEFS.length + 1);
     assert.deepStrictEqual(fullNames[0], fullNames[1]);
-    assert.deepStrictEqual(fullNames[0], WEB_TOOL_DEFS.map((t) => t.name));
+    assert.deepStrictEqual(fullNames[0], [
+      ...WEB_TOOL_DEFS.map((t) => t.name),
+      "plan_toevoegen",
+    ]);
 
     await configureWeb("openai_compatible");
     env.setScript([
@@ -527,9 +548,9 @@ test("web loop: compact cijfers resolves placeholders and filters by vak", async
     assert.ok(!content.trim().startsWith("{"));
     assert.strictEqual(out.trace[0].calls[0].name, "get_full_grade_overview");
     assert.deepStrictEqual(
-      (out.trace[0].calls[0].data as { vakken: Array<{ vak: string }> }).vakken.map(
-        (v) => v.vak,
-      ),
+      (
+        out.trace[0].calls[0].data as { vakken: Array<{ vak: string }> }
+      ).vakken.map((v) => v.vak),
       ["Wiskunde"],
     );
     const traceArgs = out.trace[0].calls[0].args as Record<string, unknown>;
@@ -541,9 +562,7 @@ test("web loop: compact cijfers resolves placeholders and filters by vak", async
     assert.match(block, /"schoolyear_id":99/);
     assert.ok(!block.includes("{{schoolyear_id}}"));
     // The structured trace keeps the payload; formatResult is only for the model.
-    assert.ok(
-      content.includes("vakken:") || content.includes("Wiskunde"),
-    );
+    assert.ok(content.includes("vakken:") || content.includes("Wiskunde"));
   } finally {
     env.restore();
     await clearWebAiConfig();
@@ -563,7 +582,10 @@ test("filterGradeOverviewByVak matches case-insensitively and reports empty", ()
     vakken: Array<{ vak: string }>;
     count: number;
   };
-  assert.deepStrictEqual(out.vakken.map((v) => v.vak), ["Wiskunde"]);
+  assert.deepStrictEqual(
+    out.vakken.map((v) => v.vak),
+    ["Wiskunde"],
+  );
   assert.strictEqual(out.count, 1);
   const none = filterGradeOverviewByVak(data, "biologie") as {
     hint?: string;
@@ -614,14 +636,11 @@ test("web loop: message order is static, history, system blocks, newest user", a
   }
 });
 
-
 test("web loop: full-layout fuzzy tool name resolves like desktop", async () => {
   const env = installWebTestEnv();
   try {
     await configureWeb("openai");
-    env.setMagisterRoutes([
-      ["/afspraken", { Items: [] }],
-    ]);
+    env.setMagisterRoutes([["/afspraken", { Items: [] }]]);
     env.setScript([
       {
         content: "",
@@ -647,8 +666,7 @@ test("web loop: full-layout fuzzy tool name resolves like desktop", async () => 
     );
     const second = env.requests[1].body.messages;
     const assistant = second.find((m) => m.role === "assistant") as
-      | { tool_calls?: Array<{ id: string; name: string }> }
-      | undefined;
+      { tool_calls?: Array<{ id: string; name: string }> } | undefined;
     assert.deepStrictEqual(
       assistant?.tool_calls?.map((c) => ({ id: c.id, name: c.name })),
       [{ id: "c1", name: "get_calender_events" }],
@@ -693,7 +711,7 @@ test("web loop: downgrade to lite switches to compact tools and maxRounds 8", as
     assert.strictEqual(env.requests.length, 10);
     assert.strictEqual(
       env.requests[0].body.tools.length,
-      WEB_TOOL_DEFS.length,
+      WEB_TOOL_DEFS.length + 1,
       "initial standard/full layout",
     );
     assert.deepStrictEqual(
@@ -707,6 +725,483 @@ test("web loop: downgrade to lite switches to compact tools and maxRounds 8", as
     );
     assert.strictEqual(env.requests[9].body.tools.length, 0);
     assert.strictEqual(out.trace.length, 8);
+  } finally {
+    env.restore();
+    await clearWebAiConfig();
+    await clearWebSession();
+  }
+});
+
+function batchItems(
+  count: number,
+  day: string,
+): Array<Record<string, unknown>> {
+  return Array.from({ length: count }, (_, i) => ({
+    title: `Blok ${i + 1}`,
+    start: `${day}T${String(8 + i).padStart(2, "0")}:00:00`,
+    end: `${day}T${String(8 + i).padStart(2, "0")}:30:00`,
+  }));
+}
+
+test("web loop: plan_toevoegen >3 stages one batch; confirm writes once, second fails, undo reverts all", async () => {
+  const env = installWebTestEnv();
+  try {
+    await saveScheduleItems([]);
+    __clearUndoForTests();
+    await configureWeb("openai_compatible");
+    env.setMagisterRoutes([["/afspraken", { Items: [] }]]);
+    const seen = new Set<string>();
+    const items = batchItems(4, addDays(todayAmsterdam(), 1));
+    for (const it of items) seen.add(String(it["title"]));
+    env.setScript([
+      {
+        content: "",
+        toolCalls: [{ id: "p1", name: "plan_toevoegen", arguments: { items } }],
+      },
+      { content: "De blokken staan klaar voor bevestiging.", toolCalls: [] },
+    ]);
+    const out = await aiChatWithTools(
+      [{ role: "user", content: "Plan 4 studieblokken." }],
+      undefined,
+      7,
+    );
+    assert.strictEqual(out.pending_actions.length, 1);
+    assert.strictEqual(out.pending_actions[0].action_type, "plan_add_batch");
+    assert.strictEqual(out.pending_actions[0].count, 4);
+    assert.strictEqual(out.pending_actions[0].items?.length, 4);
+    assert.strictEqual(
+      (out.pending_actions[0].items ?? []).map((i) => i.title).join(","),
+      [...seen].join(","),
+    );
+    assert.strictEqual(
+      (await loadScheduleItems()).length,
+      0,
+      "staging writes nothing",
+    );
+    // Original model call name/id preserved, model told it is waiting.
+    const second = env.requests[1].body.messages;
+    const assistant = second.find((m) => m.role === "assistant") as
+      { tool_calls?: Array<{ id: string; name: string }> } | undefined;
+    assert.deepStrictEqual(
+      assistant?.tool_calls?.map((c) => ({ id: c.id, name: c.name })),
+      [{ id: "p1", name: "plan_toevoegen" }],
+    );
+    const toolMsgs = second.filter((m) => m.role === "tool");
+    assert.strictEqual(toolMsgs.length, 1);
+    const toolText = String(toolMsgs[0]["content"]);
+    assert.match(toolText, /NIETS toegevoegd/);
+    assert.match(toolText, /bevestiging/);
+
+    const actionId = out.pending_actions[0].action_id;
+    const confirmed = await confirmPendingAction(actionId);
+    assert.match(confirmed, /toegevoegd/);
+    const stored = await loadScheduleItems();
+    assert.strictEqual(stored.length, 4);
+    assert.deepStrictEqual(stored.map((i) => i.title).sort(), [...seen].sort());
+    // Second confirm fails and writes nothing extra.
+    await assert.rejects(
+      () => confirmPendingAction(actionId),
+      /niet meer beschikbaar|verlopen/,
+    );
+    assert.strictEqual((await loadScheduleItems()).length, 4);
+    // One undo reverts the whole batch.
+    const undo = await executeWebTool(
+      {
+        be: {} as never,
+        tokens: {
+          accessToken: "t",
+          refreshToken: "r",
+          expiresAt: "",
+          apiEndpoint: "https://example.invalid",
+          personId: 7,
+        } as never,
+        personId: 7,
+      },
+      "undo_last_ai_plan_change",
+      {},
+    );
+    assert.strictEqual(undo.success, true, `undo failed: ${undo.error}`);
+    assert.strictEqual((await loadScheduleItems()).length, 0);
+  } finally {
+    env.restore();
+    await clearWebAiConfig();
+    await clearWebSession();
+  }
+});
+
+test("web loop: batch cancel writes nothing; <=3 items write directly", async () => {
+  const env = installWebTestEnv();
+  try {
+    await saveScheduleItems([]);
+    __clearUndoForTests();
+    await configureWeb("openai_compatible");
+    env.setMagisterRoutes([["/afspraken", { Items: [] }]]);
+    const day = addDays(todayAmsterdam(), 2);
+    env.setScript([
+      {
+        content: "",
+        toolCalls: [
+          {
+            id: "p1",
+            name: "plan_toevoegen",
+            arguments: { items: batchItems(4, day) },
+          },
+        ],
+      },
+      { content: "Wacht op bevestiging.", toolCalls: [] },
+    ]);
+    const out = await aiChatWithTools(
+      [{ role: "user", content: "Plan 4 blokken." }],
+      undefined,
+      7,
+    );
+    assert.strictEqual(out.pending_actions.length, 1);
+    const cancelledId = out.pending_actions[0].action_id;
+    // Cancel = dismiss the card; nothing was written, stale confirm fails.
+    __clearPendingForTests();
+    await assert.rejects(
+      () => confirmPendingAction(cancelledId),
+      /verlopen|onbekend/,
+    );
+    assert.strictEqual((await loadScheduleItems()).length, 0);
+
+    env.setScript([
+      {
+        content: "",
+        toolCalls: [
+          {
+            id: "p2",
+            name: "plan_toevoegen",
+            arguments: { items: batchItems(3, day) },
+          },
+        ],
+      },
+      { content: "Toegevoegd.", toolCalls: [] },
+    ]);
+    const direct = await aiChatWithTools(
+      [{ role: "user", content: "Plan 3 blokken." }],
+      undefined,
+      7,
+    );
+    assert.strictEqual(direct.pending_actions.length, 0);
+    assert.strictEqual((await loadScheduleItems()).length, 3);
+  } finally {
+    env.restore();
+    await clearWebAiConfig();
+    await clearWebSession();
+  }
+});
+
+test("web loop: batch validation reports invalid items and caps at 25", async () => {
+  const env = installWebTestEnv();
+  try {
+    await saveScheduleItems([]);
+    await configureWeb("openai_compatible");
+    const day = addDays(todayAmsterdam(), 3);
+    const bad = batchItems(4, day);
+    bad[1]["end"] = `${day}T07:00:00`; // before start
+    env.setScript([
+      {
+        content: "",
+        toolCalls: [
+          { id: "p1", name: "plan_toevoegen", arguments: { items: bad } },
+        ],
+      },
+      { content: "Ongeldig.", toolCalls: [] },
+    ]);
+    const out = await aiChatWithTools(
+      [{ role: "user", content: "Plan 4 blokken." }],
+      undefined,
+      7,
+    );
+    assert.strictEqual(out.pending_actions.length, 0);
+    assert.strictEqual((await loadScheduleItems()).length, 0);
+    const toolText = String(
+      env.requests[1].body.messages.find((m) => m.role === "tool")?.["content"],
+    );
+    assert.match(toolText, /ongeldige items/);
+    assert.match(toolText, /item 2: Eind moet na start liggen/);
+
+    const tooMany = batchItems(26, day);
+    env.setScript([
+      {
+        content: "",
+        toolCalls: [
+          { id: "p2", name: "plan_toevoegen", arguments: { items: tooMany } },
+        ],
+      },
+      { content: "Teveel.", toolCalls: [] },
+    ]);
+    const out2 = await aiChatWithTools(
+      [{ role: "user", content: "Plan 26 blokken." }],
+      undefined,
+      7,
+    );
+    assert.strictEqual(out2.pending_actions.length, 0);
+    assert.strictEqual((await loadScheduleItems()).length, 0);
+    const toolText2 = String(
+      env.requests[3].body.messages.find((m) => m.role === "tool")?.["content"],
+    );
+    assert.match(toolText2, /maximaal 25 items/);
+  } finally {
+    env.restore();
+    await clearWebAiConfig();
+    await clearWebSession();
+  }
+});
+
+test("web loop: full layout offers plan_toevoegen and handles it as batch", async () => {
+  const env = installWebTestEnv();
+  try {
+    await saveScheduleItems([]);
+    await configureWeb("openai");
+    env.setMagisterRoutes([["/afspraken", { Items: [] }]]);
+    const day = addDays(todayAmsterdam(), 4);
+    env.setScript([
+      {
+        content: "",
+        toolCalls: [
+          {
+            id: "p1",
+            name: "plan_toevoegen",
+            arguments: { items: batchItems(4, day) },
+          },
+        ],
+      },
+      { content: "Klaar.", toolCalls: [] },
+    ]);
+    const out = await aiChatWithTools(
+      [{ role: "user", content: "Plan 4 blokken." }],
+      undefined,
+      7,
+    );
+    const names = env.requests[0].body.tools.map((t) => t["name"]);
+    assert.ok(
+      names.includes("plan_toevoegen"),
+      "full layout offers plan_toevoegen",
+    );
+    assert.ok(
+      names.includes("create_ai_schedule_item"),
+      "real plan tool still offered",
+    );
+    assert.strictEqual(out.pending_actions.length, 1);
+    assert.strictEqual(out.pending_actions[0].action_type, "plan_add_batch");
+    assert.strictEqual((await loadScheduleItems()).length, 0);
+  } finally {
+    env.restore();
+    await clearWebAiConfig();
+    await clearWebSession();
+  }
+});
+
+test("web loop: missing required field batch preserves original call and returns error", async () => {
+  const env = installWebTestEnv();
+  try {
+    await saveScheduleItems([]);
+    __clearUndoForTests();
+    await configureWeb("openai_compatible");
+    env.setMagisterRoutes([["/afspraken", { Items: [] }]]);
+    const day = addDays(todayAmsterdam(), 1);
+    const items = batchItems(4, day);
+    delete items[1]["end"];
+    const originalArgs = { items };
+    env.setScript([
+      {
+        content: "",
+        toolCalls: [
+          { id: "p1", name: "plan_toevoegen", arguments: originalArgs },
+        ],
+      },
+      { content: "Ongeldig.", toolCalls: [] },
+    ]);
+    const out = await aiChatWithTools(
+      [{ role: "user", content: "Plan 4 blokken." }],
+      undefined,
+      7,
+    );
+    assert.strictEqual(out.pending_actions.length, 0);
+    assert.strictEqual((await loadScheduleItems()).length, 0);
+    const second = env.requests[1].body.messages;
+    const assistant = second.find((m) => m.role === "assistant") as
+      | {
+          tool_calls?: Array<{
+            id: string;
+            name: string;
+            args?: Record<string, unknown>;
+          }>;
+        }
+      | undefined;
+    assert.strictEqual(assistant?.tool_calls?.length, 1);
+    assert.strictEqual(assistant?.tool_calls?.[0].id, "p1");
+    assert.strictEqual(assistant?.tool_calls?.[0].name, "plan_toevoegen");
+    assert.deepStrictEqual(assistant?.tool_calls?.[0].args, originalArgs);
+    const toolMsgs = second.filter((m) => m.role === "tool");
+    assert.strictEqual(toolMsgs.length, 1);
+    assert.strictEqual(toolMsgs[0]["tool_call_id"], "p1");
+    assert.strictEqual(toolMsgs[0]["name"], "plan_toevoegen");
+    assert.match(
+      String(toolMsgs[0]["content"]),
+      /Ontbrekende verplichte argumenten/,
+    );
+    assert.match(String(toolMsgs[0]["content"]), /item 2/);
+    assert.match(String(toolMsgs[0]["content"]), /end/);
+    assert.strictEqual(out.trace[0].calls[0].name, "plan_toevoegen");
+  } finally {
+    env.restore();
+    await clearWebAiConfig();
+    await clearWebSession();
+  }
+});
+
+test("web loop: date-repaired first batch item still stages preview", async () => {
+  const env = installWebTestEnv();
+  try {
+    await saveScheduleItems([]);
+    __clearUndoForTests();
+    await configureWeb("openai_compatible");
+    env.setMagisterRoutes([["/afspraken", { Items: [] }]]);
+    const day = addDays(todayAmsterdam(), 1);
+    const items = [
+      { title: "Blok 1", start: "morgen", end: `${day}T09:00:00` },
+      ...batchItems(3, day).map((it, i) => ({
+        ...it,
+        title: `Blok ${i + 2}`,
+        start: `${day}T${String(10 + i).padStart(2, "0")}:00:00`,
+        end: `${day}T${String(10 + i).padStart(2, "0")}:30:00`,
+      })),
+    ];
+    env.setScript([
+      {
+        content: "",
+        toolCalls: [{ id: "p1", name: "plan_toevoegen", arguments: { items } }],
+      },
+      { content: "Klaar voor bevestiging.", toolCalls: [] },
+    ]);
+    const out = await aiChatWithTools(
+      [{ role: "user", content: "Plan 4 blokken." }],
+      undefined,
+      7,
+    );
+    assert.strictEqual(out.pending_actions.length, 1);
+    assert.strictEqual(out.pending_actions[0].action_type, "plan_add_batch");
+    assert.strictEqual(out.pending_actions[0].count, 4);
+    assert.strictEqual(
+      out.pending_actions[0].items?.[0].start,
+      `${day}T00:00:00`,
+    );
+    assert.strictEqual((await loadScheduleItems()).length, 0);
+    const second = env.requests[1].body.messages;
+    const assistant = second.find((m) => m.role === "assistant") as
+      | {
+          tool_calls?: Array<{
+            id: string;
+            name: string;
+            args?: Record<string, unknown>;
+          }>;
+        }
+      | undefined;
+    assert.strictEqual(assistant?.tool_calls?.[0].name, "plan_toevoegen");
+    const replayItems = (
+      assistant?.tool_calls?.[0].args as {
+        items?: Array<Record<string, unknown>>;
+      }
+    )?.items;
+    assert.strictEqual(replayItems?.[0]["start"], "morgen");
+  } finally {
+    env.restore();
+    await clearWebAiConfig();
+    await clearWebSession();
+  }
+});
+
+test("web loop: cached first batch item still stages preview without direct writes", async () => {
+  const env = installWebTestEnv();
+  try {
+    await saveScheduleItems([]);
+    __clearUndoForTests();
+    await configureWeb("openai_compatible");
+    env.setMagisterRoutes([["/afspraken", { Items: [] }]]);
+    const day = addDays(todayAmsterdam(), 2);
+    const items = batchItems(4, day);
+    env.setScript([
+      {
+        content: "",
+        toolCalls: [
+          {
+            id: "c1",
+            name: "create_ai_schedule_item",
+            arguments: { ...items[0], item_type: "study_block" },
+          },
+        ],
+      },
+      {
+        content: "",
+        toolCalls: [{ id: "p1", name: "plan_toevoegen", arguments: { items } }],
+      },
+      { content: "Wacht op bevestiging.", toolCalls: [] },
+    ]);
+    const out = await aiChatWithTools(
+      [{ role: "user", content: "Plan 4 blokken." }],
+      undefined,
+      7,
+    );
+    assert.strictEqual(out.pending_actions.length, 1);
+    assert.strictEqual(out.pending_actions[0].action_type, "plan_add_batch");
+    assert.strictEqual(out.pending_actions[0].count, 4);
+    let stored = await loadScheduleItems();
+    assert.strictEqual(
+      stored.length,
+      1,
+      "only the direct first item was written",
+    );
+    assert.strictEqual(stored[0].title, "Blok 1");
+    const lastRequest = env.requests[2].body.messages;
+    const assistants = lastRequest.filter(
+      (m) => m.role === "assistant",
+    ) as Array<{
+      tool_calls?: Array<{
+        id: string;
+        name: string;
+        args?: Record<string, unknown>;
+      }>;
+    }>;
+    const assistant = assistants.reverse().find((m) => m.tool_calls?.length);
+    assert.strictEqual(assistant?.tool_calls?.[0].name, "plan_toevoegen");
+    const replayItems = (
+      assistant?.tool_calls?.[0].args as {
+        items?: Array<Record<string, unknown>>;
+      }
+    )?.items;
+    assert.strictEqual(replayItems?.[0]["title"], "Blok 1");
+
+    const actionId = out.pending_actions[0].action_id;
+    const confirmed = await confirmPendingAction(actionId);
+    assert.match(confirmed, /toegevoegd/);
+    stored = await loadScheduleItems();
+    assert.strictEqual(stored.length, 4);
+    assert.deepStrictEqual(stored.map((i) => i.title).sort(), [
+      "Blok 1",
+      "Blok 2",
+      "Blok 3",
+      "Blok 4",
+    ]);
+    const undo = await executeWebTool(
+      {
+        be: {} as never,
+        tokens: {
+          accessToken: "t",
+          refreshToken: "r",
+          expiresAt: "",
+          apiEndpoint: "https://example.invalid",
+          personId: 7,
+        } as never,
+        personId: 7,
+      },
+      "undo_last_ai_plan_change",
+      {},
+    );
+    assert.strictEqual(undo.success, true, `undo failed: ${undo.error}`);
+    assert.strictEqual((await loadScheduleItems()).length, 1);
   } finally {
     env.restore();
     await clearWebAiConfig();
