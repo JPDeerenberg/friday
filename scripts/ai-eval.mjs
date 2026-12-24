@@ -7,7 +7,8 @@
  * checked as a subset of the effective call arguments, case-insensitive for
  * strings, with ISO datetimes compared as instants (naive = Amsterdam).
  *
- * Usage: GROQ_API_KEY=... node scripts/ai-eval.mjs [--model gpt-oss-20b|gpt-oss-120b]
+ * Usage: GROQ_API_KEY=... node scripts/ai-eval.mjs [--model openai/gpt-oss-20b|openai/gpt-oss-120b]
+ * Short aliases gpt-oss-20b and gpt-oss-120b normalize to their openai/... IDs.
  * Without GROQ_API_KEY: prints "not run" and exits 0 without network calls.
  *
  * Sends at most one request per question, 30 s apart, no retries. Run once
@@ -17,7 +18,7 @@
 import { readFileSync } from "node:fs";
 
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
-const MODELS = ["gpt-oss-20b", "gpt-oss-120b"];
+const MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"];
 const SPACING_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 
@@ -518,9 +519,15 @@ function printModelReport(model, results) {
 
 function usage() {
   return [
-    "Gebruik: GROQ_API_KEY=... node scripts/ai-eval.mjs [--model gpt-oss-20b|gpt-oss-120b]",
+    "Gebruik: GROQ_API_KEY=... node scripts/ai-eval.mjs [--model openai/gpt-oss-20b|openai/gpt-oss-120b]",
+    "Korte aliassen gpt-oss-20b en gpt-oss-120b worden naar openai/... vertaald.",
     "Zonder GROQ_API_KEY toont het script \"not run\" en stopt het met code 0.",
   ].join("\n");
+}
+
+function normalizeModel(model) {
+  const full = MODELS.includes(model) ? model : `openai/${model}`;
+  return MODELS.includes(full) ? full : null;
 }
 
 function parseCli(argv) {
@@ -540,10 +547,15 @@ function parseCli(argv) {
     }
     return { error: `onbekende optie: ${arg}` };
   }
-  if (model && !MODELS.includes(model)) {
-    return { error: `onbekend model: ${model} (kies uit ${MODELS.join(", ")})` };
+  let models = MODELS;
+  if (model !== null) {
+    const normalized = normalizeModel(model);
+    if (!normalized) {
+      return { error: `onbekend model: ${model} (kies uit ${MODELS.join(", ")})` };
+    }
+    models = [normalized];
   }
-  return { models: model ? [model] : MODELS };
+  return { models };
 }
 
 const cli = parseCli(process.argv.slice(2));
