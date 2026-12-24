@@ -22,7 +22,6 @@ import {
   getToolsSpec,
   parsePromptSections,
   renderDynamicBlock,
-  renderPrompt,
   renderStaticPrompt,
   renderToolList,
 } from "./ai-spec.ts";
@@ -129,16 +128,18 @@ test("each placeholder occurs exactly once", () => {
   }
 });
 
-test("tools mode renders every section in order, no leftovers", () => {
-  const sections = getPromptSections();
+test("full layout renders every section in order, no leftovers", () => {
   const list = renderToolList(getToolsSpec().tools);
   assert.strictEqual(list.split("\n").length, 54);
-  const out = renderPrompt(sections, {
-    now: "NU: vrijdag 2 oktober 2026, 14:35 (Europe/Amsterdam, week 40, 2026-10-02)",
-    notes: '<notities bewerkt_door="gebruiker" revisie="1">\nx\n</notities>',
-    context: "Huidige pagina: Agenda",
-    toolList: list,
-  });
+  const out = [
+    renderStaticPrompt("full"),
+    renderDynamicBlock({
+      now: "NU: vrijdag 2 oktober 2026, 14:35 (Europe/Amsterdam, week 40, 2026-10-02)",
+      notes: '<notities bewerkt_door="gebruiker" revisie="1">\nx\n</notities>',
+      context: "Huidige pagina: Agenda",
+    }),
+    list,
+  ].join("\n\n");
   for (const needle of [
     "NU: vrijdag 2 oktober 2026",
     "Je bent Friday AI",
@@ -162,13 +163,13 @@ test("tools mode renders every section in order, no leftovers", () => {
   assert.ok(!out.includes("Geen directe toegang"));
   const positions = [
     "Je bent Friday AI",
-    "<notities",
-    "Huidige context van de app:",
-    "Je hebt toegang tot de volgende tools",
     "Agenda: gebruik get_calendar_events",
     "Friday's Plan is een aparte",
     "Veiligheid:",
     "Vraag of doe:",
+    "<notities",
+    "Huidige context van de app:",
+    "- get_calendar_events:",
   ].map((s) => out.indexOf(s));
   assert.deepStrictEqual(
     [...positions].sort((a, b) => a - b),
@@ -178,12 +179,14 @@ test("tools mode renders every section in order, no leftovers", () => {
 
 test("no-tools mode keeps notes, drops tools-only sections", () => {
   const sections = getPromptSections();
-  const out = renderPrompt(sections, {
-    now: "NU: ...",
-    notes: "<notities/>",
-    context: null,
-    toolList: null,
-  });
+  const out = [
+    [sections.head, sections.no_tools, sections.tail_shared].join("\n\n"),
+    renderDynamicBlock({
+      now: "NU: ...",
+      notes: "<notities/>",
+      context: null,
+    }),
+  ].join("\n\n");
   assert.ok(out.includes("geen directe toegang"));
   assert.ok(out.includes("<notities/>"));
   assert.ok(out.includes("Veiligheid:"));
@@ -193,46 +196,47 @@ test("no-tools mode keeps notes, drops tools-only sections", () => {
 });
 
 test("empty notes/context sections are skipped, never blank", () => {
-  const sections = getPromptSections();
-  const out = renderPrompt(sections, {
-    now: "NU: ...",
-    notes: null,
-    context: null,
-    toolList: "x",
-  });
+  const out = [
+    renderStaticPrompt("full"),
+    renderDynamicBlock({
+      now: "NU: ...",
+      notes: null,
+      context: null,
+    }),
+  ].join("\n\n");
   assert.ok(!out.includes("<notities"));
   assert.ok(!out.includes("Huidige context van de app:"));
   assert.ok(!/\n{3,}/.test(out), "no triple blank lines");
 });
 
-test("packs mode omits the tool list and unselected packs", () => {
-  const sections = getPromptSections();
-  const out = renderPrompt(sections, {
-    now: "NU: ...",
-    notes: null,
-    context: null,
-    toolList: "x",
-    promptMode: "packs",
-    packs: ["grades"],
-  });
-  assert.ok(out.includes("Cijfers: gebruik eerst get_schoolyears"));
+test("compact layout omits pack sections and the prompt tool list", () => {
+  const out = [
+    renderStaticPrompt("compact"),
+    renderDynamicBlock({
+      now: "NU: ...",
+      notes: null,
+      context: null,
+    }),
+  ].join("\n\n");
+  assert.ok(out.includes(COMPACT_TEXT));
   assert.ok(!out.includes("Agenda: gebruik get_calendar_events"));
+  assert.ok(!out.includes("Cijfers: gebruik eerst get_schoolyears"));
   assert.ok(!out.includes("Je hebt toegang tot de volgende tools"));
   assert.ok(out.includes("Veiligheid:"));
 });
 
-test("core mode sends plan + tests, never grades/tool list", () => {
-  const sections = getPromptSections();
-  const out = renderPrompt(sections, {
-    now: "NU: ...",
-    notes: null,
-    context: null,
-    toolList: "x",
-    promptMode: "core",
-  });
+test("full layout includes plan + tests packs without embedded tool list", () => {
+  const out = [
+    renderStaticPrompt("full"),
+    renderDynamicBlock({
+      now: "NU: ...",
+      notes: null,
+      context: null,
+    }),
+  ].join("\n\n");
   assert.ok(out.includes("Friday's Plan is een aparte"));
   assert.ok(out.includes("Toetsen: lessen met"));
-  assert.ok(!out.includes("Cijfers: gebruik eerst"));
+  assert.ok(out.includes("Cijfers: gebruik eerst get_schoolyears"));
   assert.ok(!out.includes("Je hebt toegang tot de volgende tools"));
 });
 

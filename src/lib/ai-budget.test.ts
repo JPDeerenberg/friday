@@ -19,7 +19,7 @@ import {
   limitToolResult,
 } from "./ai-budget.ts";
 import { getProfile } from "./ai-profile.ts";
-import { getPromptSections, renderPrompt } from "./ai-spec.ts";
+import { renderDynamicBlock, renderStaticPrompt } from "./ai-spec.ts";
 import { WEB_TOOL_DEFS } from "./web-ai-tools.ts";
 
 function size(v: unknown): number {
@@ -137,13 +137,14 @@ test("default budgets match the spec constants", () => {
 
 test("lite worst-case request fits its 2,500-token target", () => {
   const profile = getProfile("lite");
-  const prompt = renderPrompt(getPromptSections(), {
-    now: "NU: maandag 1 december 2026, 10:00 (Europe/Amsterdam)",
-    notes: null,
-    context: null,
-    toolList: "x",
-    promptMode: "core",
-  });
+  const prompt = [
+    renderStaticPrompt("compact"),
+    renderDynamicBlock({
+      now: "NU: maandag 1 december 2026, 10:00 (Europe/Amsterdam)",
+      notes: null,
+      context: null,
+    }),
+  ].join("\n\n");
   const tools = WEB_TOOL_DEFS.slice(0, profile.maxTools);
   const history = profile.historyTokens; // budget is already in tokens
   const userMessage = estimateTokens("Leg uit wat ik morgen moet inleveren.");

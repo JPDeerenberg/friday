@@ -25,6 +25,9 @@ import {
   parseToolArgs,
   withRetry,
 } from "./ai-errors.ts";
+import { expandCall } from "./ai-compact.ts";
+import { formatResult } from "./ai-format.ts";
+import { resolveToolName } from "./ai-args.ts";
 
 /** Per-tool timeout (plan item 1). */
 export const TOOL_TIMEOUT_MS = 15000;
@@ -97,7 +100,10 @@ export interface LoopCallTrace {
   name: string;
   args: unknown;
   ok: boolean;
+  /** Model-facing / compact preview text (persisted traces from older builds carry JSON here). */
   text: string;
+  /** Structured payload (or error object) kept alongside the preview. */
+  data?: unknown;
 }
 
 export interface LoopTurnTrace {
@@ -163,7 +169,7 @@ export interface LoopResult {
 export interface LoopDeps {
   systemPrompt: string;
   initialMessages: LoopChatMessage[];
-  maxRounds?: number;
+  maxRounds?: number | (() => number);
   chat: (
     messages: LoopChatMessage[],
     opts: {
@@ -181,9 +187,23 @@ export interface LoopDeps {
     data: unknown;
     error?: string;
     staged?: unknown;
+    /** Args actually used after executor repairs/placeholder resolution (for trace). */
+    args?: Record<string, unknown>;
   }>;
   /** Staged-write tools run sequentially; everything else concurrently. */
   isWriteTool?: (name: string) => boolean;
+  /**
+   * Real tool names the user's settings allow. When present, every model
+   * call is expanded (compact tools -> real tools) and validated here,
+   * before write detection, caps, staging, scope checks, diagnostics and trace.
+   */
+  allowedTools?: string[];
+  /** Known real tool names for fuzzy misspelling repair (resolveToolName). */
+  knownTools?: string[];
+  /** Names actually offered to the model (for tool_use_failed hints). */
+  offeredTools?: string[];
+  /** Formats a structured tool payload for the model (default formatResult 6000). */
+  formatToolResult?: (value: unknown) => string;
   onBudgetAccount: (data: unknown) => { payload: unknown; budgetHit: boolean };
   /** Liveness line for the UI ("Rooster ophalen…", answer, idle). */
   onActivity?: (activity: LoopActivity) => void;
@@ -334,42 +354,122 @@ export function sanitizeHistory(
   return out;
 }
 
-function failureText(
-  tool: string,
+function errorTextOf(error: unknown): string {
+  if (error instanceof Error) return `${error.name}: ${error.message}`;
+  return String(error ?? "");
+}
+
+function isToolUseFailed(error: unknown): boolean {
+  return /tool_use_failed/i.test(errorTextOf(error));
+}
+
+/**
+ * Dutch system hint for one Groq `tool_use_failed` retry.
+ * Unknown tool -> point at `run`; bad arguments -> echo the error; a tool call
+ * on the closing (tools-disabled) round -> ask for plain text.
+ */
+export function toolUseFailedHint(
   error: unknown,
-): { text: string; retryable: boolean } {
+  opts: { closing: boolean; offeredTools?: ReadonlyArray<string> },
+): string {
+  if (opts.closing) return "Geef nu antwoord alleen in tekst, zonder tools.";
+  const raw = errorTextOf(error);
+  const lower = raw.toLowerCase();
+  const unknown =
+    lower.includes("not in request.tools") ||
+    lower.includes("not in tools") ||
+    lower.includes("unknown tool") ||
+    lower.includes("onbekende tool") ||
+    lower.includes("tool not found") ||
+    lower.includes("no such tool") ||
+    lower.includes("does not exist") ||
+    lower.includes("invalid tool") ||
+    lower.includes("unrecognized tool") ||
+    lower.includes("is not available");
+  if (unknown) {
+    return (
+      "De vorige tool-aanroep mislukte: onbekende tool. " +
+      "Kies een aangeboden tool of gebruik run."
+    );
+  }
+  const detail = raw.replace(/\s+/g, " ").trim().slice(0, 500);
+  return (
+    `De vorige tool-aanroep had ongeldige argumenten: ${detail}. ` +
+    "Controleer de argumenten en probeer opnieuw, of gebruik run."
+  );
+}
+
+interface FailureInfo {
+  text: string;
+  retryable: boolean;
+  data: unknown;
+}
+
+function failureText(tool: string, error: unknown): FailureInfo {
   if (
     typeof error === "object" &&
     error !== null &&
     typeof (error as Record<string, unknown>)["error"] === "string"
   ) {
     const data = error as Record<string, unknown>;
+    const retryable = data["retryable"] === true;
+    const payload = { tool, error: data["error"], retryable };
     return {
-      text: JSON.stringify({
-        tool,
-        error: data["error"],
-        retryable: data["retryable"] === true,
-      }),
-      retryable: data["retryable"] === true,
+      text: JSON.stringify(payload),
+      retryable,
+      data: payload,
     };
   }
   const reason =
     error instanceof Error ? error.message : String(error ?? "Onbekende fout");
   const retryable = classifyAiError(error).retryable;
-  return { text: `Fout bij ophalen van data: ${reason}`, retryable };
+  if (retryable) {
+    const payload = { tool, error: reason, retryable: true };
+    return { text: JSON.stringify(payload), retryable, data: payload };
+  }
+  return {
+    text: `Fout bij ophalen van data: ${reason}`,
+    retryable,
+    data: { tool, error: reason, retryable },
+  };
+}
+
+function jsonFailure(tool: string, error: string): FailureInfo {
+  const payload = { tool, error, retryable: false };
+  return { text: JSON.stringify(payload), retryable: false, data: payload };
+}
+
+interface CachedOutcome {
+  /** Model-facing formatted text for this one expanded call. */
+  formatted: string;
+  ok: boolean;
+  /** Structured payload (budget-limited success) or error object. */
+  data: unknown;
+  /** Executor-resolved args (e.g. filled placeholders) for trace. */
+  args?: Record<string, unknown>;
+}
+
+const CACHE_NOTE =
+  "[Notitie: identieke tool-aanroep als eerder deze beurt — cached resultaat hergebruikt.]";
+
+function withCacheNote(out: CachedOutcome): CachedOutcome {
+  return { ...out, formatted: `${out.formatted}\n${CACHE_NOTE}` };
 }
 
 export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
-  const maxRounds = deps.maxRounds ?? MAX_ROUNDS;
+  const maxRoundsNow = (): number =>
+    typeof deps.maxRounds === "function"
+      ? deps.maxRounds()
+      : (deps.maxRounds ?? MAX_ROUNDS);
   const isWrite = deps.isWriteTool ?? (() => false);
   const messages: LoopChatMessage[] = [
     { role: "system", content: deps.systemPrompt },
     ...deps.initialMessages,
   ];
   const staged: unknown[] = [];
-  const cache = new Map<string, { text: string; ok: boolean }>();
+  const cache = new Map<string, CachedOutcome>();
   // In-flight dedupe: concurrent identical reads share one execution.
-  const inflight = new Map<string, Promise<{ text: string; ok: boolean }>>();
+  const inflight = new Map<string, Promise<CachedOutcome>>();
   const trace: LoopTurnTrace[] = [];
   let finalContent = "";
   let roundsUsed = 0;
@@ -377,9 +477,14 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
   let budgetTripped = false;
   let trimRetried = false;
   let sanitizeRetried = false;
+  let toolUseFailedRetried = false;
+  const formatOutcome = (value: unknown): string =>
+    deps.formatToolResult
+      ? deps.formatToolResult(value)
+      : formatResult(value, 6000);
 
   try {
-    for (let round = 0; round < maxRounds; round++) {
+    for (let round = 0; round < maxRoundsNow(); round++) {
       throwIfAborted(deps.signal);
       let res: LoopChatResponse;
       try {
@@ -401,6 +506,18 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
           },
         );
       } catch (err) {
+        if (isToolUseFailed(err) && !toolUseFailedRetried) {
+          toolUseFailedRetried = true;
+          messages.push({
+            role: "system",
+            content: toolUseFailedHint(err, {
+              closing: false,
+              offeredTools: deps.offeredTools ?? deps.allowedTools,
+            }),
+          });
+          round -= 1;
+          continue;
+        }
         const kind = classifyAiError(err).kind;
         if (
           (kind === "context_too_long" || kind === "token_limit") &&
@@ -430,37 +547,89 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
       toolCallsSeen = true;
       roundsUsed = round + 1;
 
-      // Parse args first (never throws the turn), then dedupe.
-      const planned: Array<
-        | {
-            kind: "ready";
-            call: LoopToolCall;
-            args: Record<string, unknown>;
-            key: string;
-          }
-        | { kind: "badargs"; call: LoopToolCall; message: string }
-      > = res.toolCalls.map((call) => {
+      // Parse args, then expand compact calls (or validate real names) BEFORE
+      // dedupe/write detection/caps/staging/scope checks/diagnostics/trace.
+      interface PlannedSub {
+        name: string;
+        args: Record<string, unknown>;
+        key: string;
+        unitIndex: number;
+      }
+      interface PlannedOriginal {
+        call: LoopToolCall;
+        parsedArgs: Record<string, unknown> | null;
+        failure?: FailureInfo;
+        subs: PlannedSub[];
+      }
+      const units: PlannedSub[] = [];
+      const planned: PlannedOriginal[] = [];
+      for (const call of res.toolCalls) {
         const parsed = parseToolArgs(call.arguments);
-        if (!parsed.ok)
-          return { kind: "badargs", call, message: parsed.message };
-        return {
-          kind: "ready",
+        if (!parsed.ok) {
+          planned.push({
+            call,
+            parsedArgs: null,
+            failure: {
+              text: parsed.message,
+              retryable: false,
+              data: { tool: call.name, error: parsed.message },
+            },
+            subs: [],
+          });
+          continue;
+        }
+        let lookupName = call.name;
+        if (deps.knownTools) {
+          const repairedName = resolveToolName(call.name, deps.knownTools);
+          if (repairedName) lookupName = repairedName.name;
+        }
+        let expanded: Array<{
+          name: string;
+          args: Record<string, unknown>;
+        }>;
+        if (deps.allowedTools) {
+          const ex = expandCall(lookupName, parsed.args, deps.allowedTools);
+          if ("error" in ex) {
+            planned.push({
+              call,
+              parsedArgs: parsed.args,
+              failure: jsonFailure(call.name, ex.error),
+              subs: [],
+            });
+            continue;
+          }
+          expanded = ex.calls;
+        } else {
+          expanded = [{ name: lookupName, args: parsed.args }];
+        }
+        const entry: PlannedOriginal = {
           call,
-          args: parsed.args,
-          key: dedupeKey(call.name, parsed.args),
+          parsedArgs: parsed.args,
+          subs: [],
         };
-      });
+        for (const sub of expanded) {
+          const unitIndex = units.length;
+          const unit: PlannedSub = {
+            name: sub.name,
+            args: sub.args,
+            key: dedupeKey(sub.name, sub.args),
+            unitIndex,
+          };
+          units.push(unit);
+          entry.subs.push(unit);
+        }
+        planned.push(entry);
+      }
 
-      // Replay the assistant turn WITH its tool calls (providers reject an
-      // assistant message that has neither content nor tool calls), using the
-      // parsed arguments so the history round-trips through the proxy.
+      // Replay the assistant turn WITH its original tool names + ids (compact
+      // calls keep the name the model used), using parsed arguments.
       messages.push({
         role: "assistant",
         content: res.content,
         tool_calls: planned.map((p) => ({
           id: p.call.id,
           name: p.call.name,
-          args: p.kind === "ready" ? p.args : {},
+          args: p.parsedArgs ?? {},
           // Keep Gemini 3's signature with the raw call — losing it makes the
           // follow-up request fail with "missing a thought_signature".
           ...(p.call.thoughtSignature !== undefined
@@ -469,151 +638,187 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
         })),
       });
 
-      const texts = new Array<string>(planned.length);
-      const oks = new Array<boolean>(planned.length).fill(true);
-      const runOne = async (
-        item: Extract<(typeof planned)[number], { kind: "ready" }>,
-        index: number,
-      ): Promise<void> => {
-        throwIfAborted(deps.signal);
-        const cached = cache.get(item.key);
-        if (cached !== undefined) {
-          texts[index] =
-            `${cached.text}\n[Notitie: identieke tool-aanroep als eerder deze beurt — cached resultaat hergebruikt.]`;
-          oks[index] = cached.ok;
-          return;
-        }
-        const ongoing = inflight.get(item.key);
-        if (ongoing !== undefined) {
-          const shared = await ongoing;
-          throwIfAborted(deps.signal);
-          texts[index] =
-            `${shared.text}\n[Notitie: identieke tool-aanroep als eerder deze beurt — cached resultaat hergebruikt.]`;
-          oks[index] = shared.ok;
-          return;
-        }
-        // Fresh execution shared with concurrent twins.
-        let release!: (out: { text: string; ok: boolean }) => void;
-        const shared = new Promise<{ text: string; ok: boolean }>((resolve) => {
-          release = resolve;
-        });
-        inflight.set(item.key, shared);
-        try {
-          const out = await execFresh(item);
-          texts[index] = out.text;
-          oks[index] = out.ok;
-          release(out);
-        } catch (e) {
-          inflight.delete(item.key);
-          release({ text: "", ok: false });
-          throw e;
-        }
-        inflight.delete(item.key);
-      };
-
-      const execFresh = async (
-        item: Extract<(typeof planned)[number], { kind: "ready" }>,
-      ): Promise<{ text: string; ok: boolean }> => {
-        deps.onActivity?.({ kind: "tool", tool: item.call.name });
+      const outcomes = new Array<CachedOutcome | undefined>(units.length);
+      const execFresh = async (unit: PlannedSub): Promise<CachedOutcome> => {
+        deps.onActivity?.({ kind: "tool", tool: unit.name });
         let outcome: {
           ok: boolean;
           data: unknown;
           error?: string;
           staged?: unknown;
+          args?: Record<string, unknown>;
         };
         try {
           outcome = await withToolTimeout(
-            deps.executeTool(item.call.name, item.args),
-            toolTimeoutMs(item.call.name),
-            item.call.name,
+            deps.executeTool(unit.name, unit.args),
+            toolTimeoutMs(unit.name),
+            unit.name,
             deps.signal,
           );
         } catch (e) {
           if (deps.signal?.aborted || classifyAiError(e).kind === "aborted")
             throw e;
-          const f = failureText(item.call.name, e);
-          const text = f.retryable
-            ? JSON.stringify({
-                tool: item.call.name,
-                error: e instanceof Error ? e.message : String(e),
-                retryable: true,
-              })
-            : f.text;
-          cache.set(item.key, { text, ok: false });
-          return { text, ok: false };
+          const f = failureText(unit.name, e);
+          const out: CachedOutcome = {
+            formatted: f.text,
+            ok: false,
+            data: f.data,
+            args: unit.args,
+          };
+          cache.set(unit.key, out);
+          return out;
         }
         if (!outcome.ok) {
-          const text = failureText(
-            item.call.name,
+          const f = failureText(
+            unit.name,
             outcome.error ?? outcome.data,
-          ).text;
-          cache.set(item.key, { text, ok: false });
-          return { text, ok: false };
+          );
+          const out: CachedOutcome = {
+            formatted: f.text,
+            ok: false,
+            data: f.data,
+            args: outcome.args ?? unit.args,
+          };
+          cache.set(unit.key, out);
+          return out;
         }
         if (outcome.staged !== undefined) staged.push(outcome.staged);
         const { payload, budgetHit } = deps.onBudgetAccount(outcome.data);
         if (budgetHit) budgetTripped = true;
-        const text = JSON.stringify(payload);
-        cache.set(item.key, { text, ok: true });
-        return { text, ok: true };
+        const out: CachedOutcome = {
+          formatted: formatOutcome(payload),
+          ok: true,
+          data: payload,
+          args: outcome.args ?? unit.args,
+        };
+        cache.set(unit.key, out);
+        return out;
       };
 
-      // Reads concurrently, staged writes sequentially, original order kept.
-      const readys = planned
-        .map((p, i) => ({ p, i }))
-        .filter(
-          (
-            x,
-          ): x is {
-            p: Extract<(typeof planned)[number], { kind: "ready" }>;
-            i: number;
-          } => x.p.kind === "ready",
-        );
-      const reads = readys.filter((x) => !isWrite(x.p.call.name));
-      const writes = readys.filter((x) => isWrite(x.p.call.name));
+      const runUnit = async (
+        unit: PlannedSub,
+        index: number,
+      ): Promise<void> => {
+        throwIfAborted(deps.signal);
+        const cached = cache.get(unit.key);
+        if (cached !== undefined) {
+          outcomes[index] = withCacheNote(cached);
+          return;
+        }
+        const ongoing = inflight.get(unit.key);
+        if (ongoing !== undefined) {
+          const shared = await ongoing;
+          throwIfAborted(deps.signal);
+          outcomes[index] = withCacheNote(shared);
+          return;
+        }
+        // Fresh execution shared with concurrent twins.
+        let release!: (out: CachedOutcome) => void;
+        const shared = new Promise<CachedOutcome>((resolve) => {
+          release = resolve;
+        });
+        inflight.set(unit.key, shared);
+        try {
+          const out = await execFresh(unit);
+          outcomes[index] = out;
+          release(out);
+        } catch (e) {
+          inflight.delete(unit.key);
+          release({ formatted: "", ok: false, data: null });
+          throw e;
+        }
+        inflight.delete(unit.key);
+      };
+
+      // Expanded reads run concurrently, expanded writes sequentially.
+      const readIndexes = units
+        .map((u, i) => ({ u, i }))
+        .filter((x) => !isWrite(x.u.name))
+        .map((x) => x.i);
+      const writeIndexes = units
+        .map((u, i) => ({ u, i }))
+        .filter((x) => isWrite(x.u.name))
+        .map((x) => x.i);
       const settlements = await Promise.allSettled(
-        reads.map((x) => runOne(x.p, x.i)),
+        readIndexes.map((i) => runUnit(units[i], i)),
       );
       for (const s of settlements) {
         if (s.status === "rejected") throw s.reason;
       }
-      for (const x of writes) await runOne(x.p, x.i);
-      planned.forEach((p, i) => {
-        if (p.kind === "badargs") {
-          texts[i] = p.message;
-          oks[i] = false;
+      for (const i of writeIndexes) await runUnit(units[i], i);
+
+      const texts = new Array<string>(planned.length);
+      const roundTraceCalls: LoopCallTrace[] = [];
+      planned.forEach((p, oi) => {
+        if (p.failure) {
+          texts[oi] = p.failure.text;
+          roundTraceCalls.push({
+            name: p.call.name,
+            args: p.parsedArgs ?? p.call.arguments ?? {},
+            ok: false,
+            text: p.failure.text,
+            data: p.failure.data,
+          });
+          return;
         }
+        const subOutcomes = p.subs.map(
+          (s) => outcomes[s.unitIndex] ?? {
+            formatted: "Fout bij ophalen van data: Onbekende fout",
+            ok: false,
+            data: { error: "Onbekende fout" },
+          },
+        );
+        p.subs.forEach((sub, si) => {
+          const out = subOutcomes[si];
+          roundTraceCalls.push({
+            name: sub.name,
+            args: out.args ?? sub.args,
+            ok: out.ok,
+            text: out.formatted,
+            data: out.data,
+          });
+        });
+        const notes: string[] = [];
+        if (p.call.name === "agenda" && deps.allowedTools) {
+          const allowed = new Set(deps.allowedTools);
+          for (const target of [
+            "get_calendar_events",
+            "get_ai_schedule",
+            "get_assignments",
+          ]) {
+            if (!allowed.has(target))
+              notes.push(`Niet ingeschakeld: ${target}.`);
+          }
+        }
+        let text: string;
+        if (subOutcomes.length === 1) {
+          text = subOutcomes[0].formatted;
+        } else {
+          const sections: string[] = [];
+          for (let si = 0; si < subOutcomes.length; si++) {
+            const out = subOutcomes[si];
+            const sub = p.subs[si];
+            if (out.ok) sections.push(`## ${sub.name}\n${out.formatted}`);
+            else notes.push(`${sub.name} mislukt: ${out.formatted}`);
+          }
+          text = sections.length > 0 ? sections.join("\n\n") : "Geen resultaten.";
+        }
+        if (notes.length > 0) text += `\n\nNotitie: ${notes.join(" ")}`;
+        texts[oi] = text;
       });
 
-      res.toolCalls.forEach((call, i) => {
+      planned.forEach((p, i) => {
         messages.push({
           role: "tool",
           content: texts[i] ?? "Fout bij ophalen van data: Onbekende fout",
-          tool_call_id: call.id,
-          name: call.name,
+          tool_call_id: p.call.id,
+          name: p.call.name,
         });
       });
 
-      trace.push({
-        text: res.content,
-        calls: planned.map((p, i) =>
-          p.kind === "badargs"
-            ? {
-                name: p.call.name,
-                args: p.call.arguments,
-                ok: false,
-                text: texts[i],
-              }
-            : {
-                name: p.call.name,
-                args: p.args,
-                ok: oks[i] !== false,
-                text: texts[i] ?? "",
-              },
-        ),
-      });
+      trace.push({ text: res.content, calls: roundTraceCalls });
 
-      if (round === maxRounds - 1) break;
+      if (round === maxRoundsNow() - 1) break;
     }
   } catch (err) {
     if (deps.signal?.aborted || classifyAiError(err).kind === "aborted") {
@@ -630,26 +835,47 @@ export async function runToolLoop(deps: LoopDeps): Promise<LoopResult> {
     throw err;
   }
 
-  const hitLimit = toolCallsSeen && roundsUsed >= maxRounds;
+  const hitLimit = toolCallsSeen && roundsUsed >= maxRoundsNow();
   // The closing call salvages a turn that is still owed an answer: the round
   // limit hit with tools pending, or a budget trip after which the model went
   // quiet without answering. A natural end with content needs nothing.
   const trippedQuiet = budgetTripped && !finalContent;
   if (toolCallsSeen && (hitLimit || trippedQuiet)) {
+    const closingMessages: LoopChatMessage[] = [
+      ...messages,
+      { role: "system", content: FINAL_NUDGE },
+    ];
+    let closingToolUseRetried = false;
     try {
-      throwIfAborted(deps.signal);
-      deps.onActivity?.({ kind: "answer" });
-      const closing = await withRetry(
-        (attempt) =>
-          deps.chat([...messages, { role: "system", content: FINAL_NUDGE }], {
-            toolsEnabled: false,
-            signal: deps.signal,
-            attempt,
-            onTextDelta: deps.onTextDelta,
-          }),
-        { signal: deps.signal, sleep: deps.sleep },
-      );
-      if (closing.content) finalContent = closing.content;
+      for (;;) {
+        throwIfAborted(deps.signal);
+        deps.onActivity?.({ kind: "answer" });
+        let closing: LoopChatResponse;
+        try {
+          closing = await withRetry(
+            (attempt) =>
+              deps.chat(closingMessages, {
+                toolsEnabled: false,
+                signal: deps.signal,
+                attempt,
+                onTextDelta: deps.onTextDelta,
+              }),
+            { signal: deps.signal, sleep: deps.sleep },
+          );
+        } catch (err) {
+          if (isToolUseFailed(err) && !closingToolUseRetried) {
+            closingToolUseRetried = true;
+            closingMessages.push({
+              role: "system",
+              content: toolUseFailedHint(err, { closing: true }),
+            });
+            continue;
+          }
+          throw err;
+        }
+        if (closing.content) finalContent = closing.content;
+        break;
+      }
     } catch (err) {
       if (deps.signal?.aborted || classifyAiError(err).kind === "aborted") {
         deps.onActivity?.({ kind: "idle" });

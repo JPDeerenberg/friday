@@ -1,3 +1,8 @@
+use crate::ai::compact::{
+    self, CompactCall, ExpandResult, SCHOOLYEAR_PLACEHOLDER, TODAY_PLACEHOLDER,
+};
+use crate::ai::format::format_result;
+use crate::ai::profile::AiProfile;
 use crate::ai::providers::{self, AiConfig, AiMessage, AiProviderType, StreamEvent};
 use crate::ai::tools::{
     self, execute_pending_action, execute_tool_with_opened_grades, PendingAction,
@@ -176,30 +181,32 @@ pub async fn ai_chat(
     page_context: Option<String>,
 ) -> Result<String, String> {
     let config = state.config.lock().map_err(|e| e.to_string())?.clone();
-    let profile =
+    let raw_profile =
         crate::ai::profile::pick_profile(config.provider.as_key(), &config.model, &config.ai_mode);
+    let (_layout, profile) = crate::ai_client::resolve_layout(&config, &raw_profile);
 
-    let mut messages: Vec<AiMessage> = serde_json::from_str(&messages_json)
+    let messages: Vec<AiMessage> = serde_json::from_str(&messages_json)
         .map_err(|e| format!("Ongeldig berichtformaat: {}", e))?;
 
-    // Prepend system prompt with page context (no tools — this is the non-data-access version)
+    // No tools (non-data-access version): static prompt + dynamic block as
+    // separate system messages, in the same order as the web no-tools path.
     let notes = notes_prompt_for(
         &notes_state,
         config.ai_notes_use_in_chats,
         config.ai_notes_ai_can_edit,
     )
     .await;
-    let system_prompt = crate::ai_client::build_school_context_system_prompt(
-        page_context.as_deref(),
-        None,
-        notes.as_ref(),
-    );
-    let sys_tokens = estimate_tokens_chars(&system_prompt);
+    let turn_utc = chrono::Utc::now();
+    let now_block = crate::ai::time::format_now_block_at(turn_utc);
+    let static_prompt = crate::ai_client::static_no_tools_system_prompt();
+    let dynamic_block =
+        crate::ai_client::dynamic_system_block(page_context.as_deref(), notes.as_ref(), &now_block);
+    let sys_tokens = estimate_tokens_chars(&format!("{}\n{}", static_prompt, dynamic_block));
     let hist_tokens = messages
         .iter()
         .map(|m| estimate_tokens_chars(&m.content))
         .sum::<u64>();
-    messages.insert(0, AiMessage::simple("system", system_prompt));
+    let messages = build_no_tools_turn_messages(messages, &static_prompt, &dynamic_block);
 
     let diag_start = std::time::Instant::now();
     let provider = providers::get_provider(&config.provider);
@@ -213,20 +220,20 @@ pub async fn ai_chat(
         text_buf.push_str(&delta);
         if text_buf.len() >= 1000 || last_flush.elapsed() >= std::time::Duration::from_millis(150) {
             let d = std::mem::take(&mut text_buf);
-            emit_activity(&app, "text", None, Some(&d));
+            emit_activity(Some(&app), "text", None, Some(&d));
             last_flush = std::time::Instant::now();
         }
     };
-    emit_activity(&app, "answer", None, None);
+    emit_activity(Some(&app), "answer", None, None);
     let out = provider
         .chat_stream(&config, &messages, &[], &never_stop, &mut on_text)
         .await
         .map(|r| r.content);
     if !text_buf.is_empty() {
         let d = std::mem::take(&mut text_buf);
-        emit_activity(&app, "text", None, Some(&d));
+        emit_activity(Some(&app), "text", None, Some(&d));
     }
-    emit_activity(&app, "idle", None, None);
+    emit_activity(Some(&app), "idle", None, None);
     let status = if out.is_ok() { "ok" } else { "error" };
     record_ai_diag(AiDiagEntry {
         ts: now_millis(),
@@ -318,7 +325,11 @@ pub struct ToolCallTrace {
     pub name: String,
     pub args: Value,
     pub ok: bool,
+    /// Model-facing preview text (formatted result or JSON error).
     pub text: String,
+    /// Structured payload (or error object) kept alongside the preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -635,8 +646,12 @@ async fn chat_with_retry(
     }
 }
 
-/// Emit an `ai-activity` event for the chat UI (best-effort).
-fn emit_activity(app: &AppHandle, kind: &str, tool: Option<&str>, delta: Option<&str>) {
+/// Emit an `ai-activity` event for the chat UI (best-effort). Tests run the
+/// loop without an AppHandle, so the emitter is optional.
+fn emit_activity(app: Option<&AppHandle>, kind: &str, tool: Option<&str>, delta: Option<&str>) {
+    let Some(app) = app else {
+        return;
+    };
     let mut payload = serde_json::json!({ "kind": kind });
     if let Some(t) = tool {
         payload["tool"] = serde_json::Value::String(t.to_string());
@@ -697,34 +712,100 @@ async fn chat_stream_with_retry(
     }
 }
 
-/// Keep the system prompt plus the last few turns for one recovery retry.
-/// (Phase 5 upgrades this to a rolling summary.)
-/// Keep the system prompt plus the newest turns that fit the profile budget.
-/// Everything older is returned to the caller (for a deterministic summary).
-fn fit_history_for_request(
-    messages: &mut Vec<providers::AiMessage>,
-    budget_tokens: usize,
-) -> Vec<providers::AiMessage> {
-    let has_system = messages
-        .first()
-        .map(|m| m.role == "system")
-        .unwrap_or(false);
-    let start = if has_system { 1 } else { 0 };
-    if messages.len() <= start + 1 {
-        return Vec::new();
+/// Split frontend payload into older history, summary/facts system messages
+/// and the newest user message. Order of the input does not matter: the loop
+/// always rebuilds the required order.
+fn split_incoming_messages(
+    messages: Vec<providers::AiMessage>,
+) -> (
+    Vec<providers::AiMessage>,
+    Vec<providers::AiMessage>,
+    Option<providers::AiMessage>,
+) {
+    let newest_user_idx = messages.iter().rposition(|m| m.role == "user");
+    let mut history = Vec::new();
+    let mut systems = Vec::new();
+    let mut newest_user = None;
+    for (i, message) in messages.into_iter().enumerate() {
+        if Some(i) == newest_user_idx {
+            newest_user = Some(message);
+        } else if message.role == "system" {
+            systems.push(message);
+        } else {
+            history.push(message);
+        }
     }
+    (history, systems, newest_user)
+}
+
+/// Keep the newest history messages that fit the profile budget; older turns
+/// are returned to the caller for a deterministic summary.
+fn fit_history(
+    history: Vec<providers::AiMessage>,
+    budget_tokens: usize,
+) -> (Vec<providers::AiMessage>, Vec<providers::AiMessage>) {
     let budget_chars = budget_tokens.saturating_mul(7) / 2; // ~3.5 chars/token
     let mut used = 0usize;
-    let mut keep_from = messages.len();
-    for i in (start..messages.len()).rev() {
-        let size = messages[i].content.chars().count() + 40;
-        if i < messages.len() - 1 && used + size > budget_chars {
+    let mut keep_from = history.len();
+    for i in (0..history.len()).rev() {
+        let size = history[i].content.chars().count() + 40;
+        if i < history.len() - 1 && used + size > budget_chars {
             break;
         }
         used += size;
         keep_from = i;
     }
-    messages.drain(start..keep_from).collect()
+    let dropped = history[..keep_from].to_vec();
+    let kept = history[keep_from..].to_vec();
+    (kept, dropped)
+}
+
+/// Required message order: static system prompt, older history, summary +
+/// recent facts + dynamic block (system messages), newest user message.
+fn build_turn_messages(
+    incoming: Vec<providers::AiMessage>,
+    static_prompt: &str,
+    dynamic_block: &str,
+    profile: &AiProfile,
+) -> Vec<providers::AiMessage> {
+    let (history, incoming_systems, newest_user) = split_incoming_messages(incoming);
+    let (kept, dropped) = fit_history(history, profile.history_tokens);
+    let mut out = Vec::new();
+    out.push(providers::AiMessage::simple("system", static_prompt));
+    out.extend(kept);
+    if profile.deterministic_summary() {
+        if let Some(summary) = deterministic_history_summary(&dropped) {
+            out.push(providers::AiMessage::simple(
+                "system",
+                format!("Samenvatting van eerdere berichten: {summary}"),
+            ));
+        }
+    }
+    out.extend(incoming_systems);
+    out.push(providers::AiMessage::simple("system", dynamic_block));
+    if let Some(user) = newest_user {
+        out.push(user);
+    }
+    out
+}
+
+/// No-tools message order mirrors the web path: static system prompt, older
+/// history, summary/recent facts, dynamic block, newest user message.
+fn build_no_tools_turn_messages(
+    incoming: Vec<providers::AiMessage>,
+    static_prompt: &str,
+    dynamic_block: &str,
+) -> Vec<providers::AiMessage> {
+    let (history, incoming_systems, newest_user) = split_incoming_messages(incoming);
+    let mut out = Vec::new();
+    out.push(providers::AiMessage::simple("system", static_prompt));
+    out.extend(history);
+    out.extend(incoming_systems);
+    out.push(providers::AiMessage::simple("system", dynamic_block));
+    if let Some(user) = newest_user {
+        out.push(user);
+    }
+    out
 }
 
 /// Lite profiles summarize dropped history without an LLM call.
@@ -756,18 +837,23 @@ fn trim_history(messages: &mut Vec<providers::AiMessage>) {
         return;
     }
     const KEEP: usize = 4;
-    if messages.len() <= KEEP + 1 {
+    let non_system: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role != "system")
+        .map(|(i, _)| i)
+        .collect();
+    if non_system.len() <= KEEP {
         return;
     }
-    let tail: Vec<providers::AiMessage> = messages[messages.len() - KEEP..].to_vec();
-    if messages[0].role == "system" {
-        let head = messages[0].clone();
-        messages.clear();
-        messages.push(head);
-        messages.extend(tail);
-    } else {
-        *messages = tail;
+    let keep_from = non_system[non_system.len() - KEEP];
+    let mut kept = Vec::with_capacity(messages.len());
+    for (i, message) in messages.iter().enumerate() {
+        if message.role == "system" || i >= keep_from {
+            kept.push(message.clone());
+        }
     }
+    *messages = kept;
 }
 
 fn canonical_json(v: &Value) -> String {
@@ -819,7 +905,7 @@ fn repair_tool_call_args(calls: &mut [providers::ToolCall]) {
 
 /// Load the AI-Geheugen prompt block when enabled; never fails the chat.
 async fn notes_prompt_for(
-    notes_state: &State<'_, crate::commands::ai_notes::AiNotesState>,
+    notes_state: &crate::commands::ai_notes::AiNotesState,
     use_in_chats: bool,
     can_edit: bool,
 ) -> Option<crate::commands::ai_notes::NotesPrompt> {
@@ -833,6 +919,301 @@ async fn notes_prompt_for(
         updated_by: notes.updated_by.clone(),
         writable: can_edit,
     })
+}
+
+/// Tools the user's settings allow, before layout selection.
+fn settings_allowed_tools(config: &AiConfig) -> Vec<tools::ToolDef> {
+    let mut allowed = tools::get_all_tool_defs();
+    if !config.ai_notes_use_in_chats {
+        allowed.retain(|t| !tools::NOTES_TOOLS.contains(&t.name.as_str()));
+    } else if !config.ai_notes_ai_can_edit {
+        allowed.retain(|t| !tools::NOTES_WRITE_TOOLS.contains(&t.name.as_str()));
+    }
+    allowed
+}
+
+/// Offered definitions for the layout: full = every allowed tool, compact =
+/// the six compact tools (whose `run` description lists the allowed rest).
+fn offered_tools_for_layout(layout: &str, allowed: &[tools::ToolDef]) -> Vec<tools::ToolDef> {
+    if layout == "compact" {
+        let specs: Vec<crate::ai::spec::ToolSpec> = allowed
+            .iter()
+            .map(|t| crate::ai::spec::ToolSpec {
+                name: t.name.clone(),
+                pack: t.pack.clone(),
+                description: t.description.clone(),
+                parameters: t.parameters.clone(),
+            })
+            .collect();
+        compact::compact_tool_defs(&specs)
+            .into_iter()
+            .map(|def| tools::ToolDef {
+                name: def.name,
+                pack: "compact".to_string(),
+                description: def.description,
+                parameters: def.parameters,
+            })
+            .collect()
+    } else {
+        allowed.to_vec()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ExpandedOutcome {
+    name: String,
+    ok: bool,
+    data: Value,
+    duplicate: bool,
+}
+
+fn agenda_label(name: &str) -> &str {
+    match name {
+        "get_calendar_events" => "rooster",
+        "get_ai_schedule" => "plan",
+        "get_assignments" => "huiswerk",
+        other => other,
+    }
+}
+
+/// One model-facing structured result per original tool call. `agenda` merges
+/// its parts and keeps the others with a note when a part fails or is disabled.
+fn aggregate_outcomes(
+    original_name: &str,
+    outcomes: &[ExpandedOutcome],
+    allowed_names: &[String],
+) -> Value {
+    if outcomes.len() == 1 && original_name != "agenda" {
+        return outcomes[0].data.clone();
+    }
+    if original_name == "agenda" {
+        let mut merged = serde_json::Map::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut any_ok = false;
+        for outcome in outcomes {
+            let label = agenda_label(&outcome.name);
+            if outcome.ok {
+                any_ok = true;
+                if let Some(hint) = outcome.data.get("hint").and_then(|v| v.as_str()) {
+                    if !hint.trim().is_empty() {
+                        notes.push(format!("{}: {}", label, hint));
+                    }
+                }
+                let merged_value = outcome
+                    .data
+                    .get("items")
+                    .cloned()
+                    .unwrap_or_else(|| outcome.data.clone());
+                merged.insert(label.to_string(), merged_value);
+            } else {
+                let message = outcome
+                    .data
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mislukt");
+                notes.push(format!("{} niet opgehaald: {}", label, message));
+            }
+        }
+        for target in ["get_calendar_events", "get_ai_schedule", "get_assignments"] {
+            if !allowed_names.iter().any(|n| n == target) {
+                notes.push(format!(
+                    "{} is uitgeschakeld in de instellingen.",
+                    agenda_label(target)
+                ));
+            }
+        }
+        if !notes.is_empty() {
+            merged.insert("opmerking".to_string(), Value::String(notes.join("; ")));
+        }
+        if !any_ok {
+            let error = if notes.is_empty() {
+                "Geen agenda-onderdeel gelukt.".to_string()
+            } else {
+                format!("Geen agenda-onderdeel gelukt: {}", notes.join("; "))
+            };
+            return serde_json::json!({ "error": error });
+        }
+        return Value::Object(merged);
+    }
+    // Multiple expanded calls (e.g. plan_toevoegen): collect results.
+    let mut successes: Vec<Value> = Vec::new();
+    let mut failures: Vec<Value> = Vec::new();
+    for (index, outcome) in outcomes.iter().enumerate() {
+        if outcome.ok {
+            successes.push(outcome.data.clone());
+        } else {
+            let mut failure = outcome.data.clone();
+            if !failure.is_object() {
+                failure = serde_json::json!({ "error": outcome.data.to_string() });
+            }
+            if let Some(obj) = failure.as_object_mut() {
+                obj.insert("index".to_string(), Value::Number((index + 1).into()));
+            }
+            failures.push(failure);
+        }
+    }
+    if successes.is_empty() {
+        return serde_json::json!({
+            "error": "Geen van de uitgevoerde acties is gelukt.",
+            "fouten": failures,
+        });
+    }
+    let mut merged = serde_json::Map::new();
+    merged.insert("aangemaakt".to_string(), Value::Array(successes));
+    if !failures.is_empty() {
+        merged.insert("fouten".to_string(), Value::Array(failures));
+    }
+    Value::Object(merged)
+}
+
+fn pick_current_schoolyear_id(data: &Value) -> Option<i64> {
+    let items = data
+        .get("items")
+        .or_else(|| data.get("Items"))
+        .and_then(|v| v.as_array())?;
+    let pick = items
+        .iter()
+        .find(|y| y.get("is_current").and_then(|v| v.as_bool()) == Some(true))
+        .or_else(|| items.first())?;
+    let id = pick.get("id").or_else(|| pick.get("Id"))?;
+    id.as_i64()
+        .or_else(|| id.as_str().and_then(|s| s.parse().ok()))
+}
+
+fn filter_grade_overview(data: &Value, vak: &str) -> Value {
+    let query = vak.trim().to_lowercase();
+    if query.is_empty() {
+        return data.clone();
+    }
+    let Some(vakken) = data.get("vakken").and_then(|v| v.as_array()) else {
+        return data.clone();
+    };
+    let filtered: Vec<Value> = vakken
+        .iter()
+        .filter(|v| {
+            v.get("vak")
+                .and_then(|x| x.as_str())
+                .map(|s| {
+                    let s = s.trim().to_lowercase();
+                    !s.is_empty() && (s.contains(&query) || query.contains(&s))
+                })
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    let mut out = data.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("count".to_string(), Value::Number(filtered.len().into()));
+        if filtered.is_empty() {
+            obj.insert(
+                "hint".to_string(),
+                Value::String(format!("Geen cijfers gevonden voor vak '{}'.", vak)),
+            );
+        }
+        obj.insert("vakken".to_string(), Value::Array(filtered));
+    }
+    out
+}
+
+/// Resolve the `cijfers` placeholders (`{{schoolyear_id}}`, `{{today}}`) in
+/// the executor, before the real tool runs.
+async fn resolve_grade_overview_placeholders(
+    client: &mut crate::client::MagisterClient,
+    args: &mut Value,
+    person_id: i64,
+    pending_actions: &PendingActionStore,
+    opened_grades: &std::collections::HashSet<i64>,
+    today: &str,
+) -> Result<(), String> {
+    let mut needs_schoolyear = false;
+    let mut needs_today = false;
+    if let Some(obj) = args.as_object() {
+        for value in obj.values() {
+            if value.as_str() == Some(SCHOOLYEAR_PLACEHOLDER) {
+                needs_schoolyear = true;
+            } else if value.as_str() == Some(TODAY_PLACEHOLDER) {
+                needs_today = true;
+            }
+        }
+    }
+    if !needs_schoolyear && !needs_today {
+        return Ok(());
+    }
+    let mut schoolyear_id: Option<i64> = None;
+    if needs_schoolyear {
+        let result = execute_tool_with_opened_grades(
+            client,
+            "get_schoolyears",
+            &serde_json::json!({}),
+            person_id,
+            pending_actions,
+            opened_grades,
+        )
+        .await;
+        if !result.success {
+            return Err(result
+                .error
+                .unwrap_or_else(|| "Kon schooljaren niet ophalen.".to_string()));
+        }
+        schoolyear_id = Some(
+            pick_current_schoolyear_id(&result.data)
+                .ok_or_else(|| "Kon het huidige schooljaar niet bepalen.".to_string())?,
+        );
+    }
+    if let Some(obj) = args.as_object_mut() {
+        for value in obj.values_mut() {
+            if value.as_str() == Some(TODAY_PLACEHOLDER) {
+                *value = Value::String(today.to_string());
+            } else if value.as_str() == Some(SCHOOLYEAR_PLACEHOLDER) {
+                if let Some(id) = schoolyear_id {
+                    *value = Value::Number(id.into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_tool_use_failed(message: &str) -> bool {
+    message.to_lowercase().contains("tool_use_failed")
+}
+
+/// System hint for the single retry after Groq's `tool_use_failed`.
+fn tool_use_failed_retry_message(error: &str, closing: bool, layout: &str) -> String {
+    if closing {
+        return "Geef nu antwoord alleen in tekst, zonder tools.".to_string();
+    }
+    let lower = error.to_lowercase();
+    let unknown = lower.contains("not in request.tools")
+        || lower.contains("not in tools")
+        || lower.contains("unknown tool")
+        || lower.contains("onbekende tool")
+        || lower.contains("tool not found")
+        || lower.contains("no such tool")
+        || lower.contains("does not exist")
+        || lower.contains("invalid tool")
+        || lower.contains("unrecognized tool")
+        || lower.contains("is not available");
+    if unknown {
+        if layout == "compact" {
+            "De vorige tool-aanroep mislukte: onbekende tool. Kies een aangeboden tool of gebruik run."
+                .to_string()
+        } else {
+            "De vorige tool-aanroep mislukte: onbekende tool. Kies alleen een toolnaam uit de beschikbare lijst."
+                .to_string()
+        }
+    } else {
+        let run_hint = if layout == "compact" {
+            ", of gebruik run"
+        } else {
+            ""
+        };
+        format!(
+            "De vorige tool-aanroep had ongeldige argumenten: {}. Controleer de argumenten en probeer opnieuw{}.",
+            providers::truncate(error, 500),
+            run_hint
+        )
+    }
 }
 
 /// Send a chat message with full Magister data access via tool calling.
@@ -851,8 +1232,6 @@ pub async fn ai_chat_with_tools(
     opened_grade_ids: Option<Vec<i64>>,
 ) -> Result<AiChatWithToolsResult, String> {
     let mut config = state.config.lock().map_err(|e| e.to_string())?.clone();
-    let profile =
-        crate::ai::profile::pick_profile(config.provider.as_key(), &config.model, &config.ai_mode);
     // Frontend AI-Planning settings (same store as Settings); the AI replan
     // and free-slot tools respect them instead of silently using defaults.
     let plan_settings = plan_settings
@@ -863,114 +1242,109 @@ pub async fn ai_chat_with_tools(
     let opened_grade_set: std::collections::HashSet<i64> =
         opened_grade_ids.unwrap_or_default().into_iter().collect();
 
-    let mut messages: Vec<providers::AiMessage> = serde_json::from_str(&messages_json)
+    let messages: Vec<providers::AiMessage> = serde_json::from_str(&messages_json)
         .map_err(|e| format!("Ongeldig berichtformaat: {}", e))?;
-
-    // Prepend system prompt with page context and tools enabled.
-    // Filtering happens first so listed tools always match offered tools.
-    let mut tools = tools::get_all_tool_defs();
-    // Notes tools follow the Geheugen settings: unreadable when chats opt
-    // out entirely, write tools hidden when editing is disabled.
-    if !config.ai_notes_use_in_chats {
-        tools.retain(|t| !tools::NOTES_TOOLS.contains(&t.name.as_str()));
-    } else if !config.ai_notes_ai_can_edit {
-        tools.retain(|t| !tools::NOTES_WRITE_TOOLS.contains(&t.name.as_str()));
-    }
-    // Deterministic router: only the packs this message needs are offered.
-    let last_user = messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.clone())
-        .unwrap_or_default();
-    let packs =
-        crate::ai::router::route_packs(&last_user, page_context.as_deref(), &[], profile.max_tools);
-    let pack_set: std::collections::HashSet<&str> = packs.iter().map(|p| p.as_str()).collect();
-    tools.retain(|t| pack_set.contains(t.pack.as_str()));
-    let pack_refs: Vec<&str> = packs.iter().map(|p| p.as_str()).collect();
     let notes = notes_prompt_for(
         &notes_state,
         config.ai_notes_use_in_chats,
         config.ai_notes_ai_can_edit,
     )
     .await;
-    let system_prompt = crate::ai_client::build_school_context_system_prompt_with_profile(
+    let provider = providers::get_provider(&config.provider);
+    run_tool_loop(
+        provider.as_ref(),
+        &mut config,
+        messages,
         page_context.as_deref(),
-        Some(&tools),
+        person_id,
+        &plan_settings,
+        &opened_grade_set,
+        &notes_state,
+        &schedule_state,
+        &client,
+        &state.pending_actions,
         notes.as_ref(),
-        Some(&profile),
-        Some(&pack_refs),
-    );
-    let diag_est_system = estimate_tokens_chars(&system_prompt);
-    let diag_est_tools = estimate_tokens_chars(&serde_json::to_string(&tools).unwrap_or_default());
-    let diag_n_tools = tools.len() as u64;
-    let diag_packs = packs.clone();
-    messages.insert(0, providers::AiMessage::simple("system", system_prompt));
+        Some(&app),
+    )
+    .await
+}
 
-    // Profile history budget: keep the system prompt + newest turns. On lite
-    // the dropped turns become a deterministic summary (no extra LLM call).
-    let dropped = fit_history_for_request(&mut messages, profile.history_tokens);
-    if profile.deterministic_summary() {
-        if let Some(summary) = deterministic_history_summary(&dropped) {
-            messages.insert(
-                1,
-                providers::AiMessage::simple(
-                    "system",
-                    format!("Samenvatting van eerdere berichten: {summary}"),
-                ),
-            );
-        }
-    }
+/// Desktop tool loop (shared by the chat command and the Settings tool test
+/// through the same command). Mirrors the web loop policy.
+#[allow(clippy::too_many_arguments)]
+async fn run_tool_loop(
+    provider: &dyn providers::AiProvider,
+    config: &mut AiConfig,
+    incoming_messages: Vec<providers::AiMessage>,
+    page_context: Option<&str>,
+    person_id: i64,
+    plan_settings: &crate::ai::schedule::ScheduleSettings,
+    opened_grade_set: &std::collections::HashSet<i64>,
+    notes_state: &crate::commands::ai_notes::AiNotesState,
+    schedule_state: &crate::commands::ai_schedule::AiScheduleState,
+    client: &SharedClient,
+    pending_actions: &PendingActionStore,
+    notes: Option<&crate::commands::ai_notes::NotesPrompt>,
+    app: Option<&AppHandle>,
+) -> Result<AiChatWithToolsResult, String> {
+    let raw_profile =
+        crate::ai::profile::pick_profile(config.provider.as_key(), &config.model, &config.ai_mode);
+    let (mut layout, mut profile) = crate::ai_client::resolve_layout(config, &raw_profile);
+    let allowed_tools = settings_allowed_tools(config);
+    let allowed_names: Vec<String> = allowed_tools.iter().map(|t| t.name.clone()).collect();
+    let mut offered_tools = offered_tools_for_layout(layout, &allowed_tools);
+    let notes_can_edit = config.ai_notes_ai_can_edit;
 
-    let diag_est_history = messages
+    // NOW is computed once per turn and reused for every round and retry.
+    let turn_utc = chrono::Utc::now();
+    let turn_now = crate::ai::time::now_amsterdam_at(turn_utc);
+    let now_block = crate::ai::time::format_now_block_at(turn_utc);
+    let static_prompt = crate::ai_client::static_system_prompt(layout);
+    let dynamic_block = crate::ai_client::dynamic_system_block(page_context, notes, &now_block);
+    let mut current_messages =
+        build_turn_messages(incoming_messages, &static_prompt, &dynamic_block, &profile);
+
+    let mut diag_est_system = estimate_tokens_chars(&static_prompt);
+    let mut diag_est_tools =
+        estimate_tokens_chars(&serde_json::to_string(&offered_tools).unwrap_or_default());
+    let mut diag_n_tools = offered_tools.len() as u64;
+    let diag_packs: Vec<String> = Vec::new();
+    let diag_est_history = current_messages
         .iter()
         .skip(1)
         .map(|m| estimate_tokens_chars(&m.content))
         .sum::<u64>();
 
-    // Call AI with tools (round cap comes from the active model profile).
-    // Desktop executes sequentially: execute_tool needs &mut MagisterClient
-    // and concurrent token refreshes would storm the rotating refresh token
-    // (see the staleness guard in client.rs) — the web loop parallelises
-    // reads instead. Policy otherwise mirrors TS runToolLoop.
-    let provider = providers::get_provider(&config.provider);
-
     let start_gen = AI_CHAT_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
     let cancelled = || AI_CHAT_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != start_gen;
     let should_stop = || cancelled();
 
-    let mut current_messages = messages.clone();
     let mut final_content = String::new();
     let mut staged_pending_actions: Vec<Value> = Vec::new();
-    // Phase 3 budget: all successful tool payloads of this turn counted together.
     let mut budget = crate::ai::budget::TurnBudget::with_limits(
         profile.turn_max_chars,
         profile.tool_result_max_chars,
     );
-    // Dedupe: identical calls within the turn share one execution + note.
-    let mut dedupe: HashMap<String, (String, bool)> = HashMap::new();
-    // Compact per-turn tool trace for persistence (item 4).
+    // key -> (ok, structured payload, resolved args for the trace)
+    let mut dedupe: HashMap<String, (bool, Value, Value)> = HashMap::new();
     let mut trace: Vec<TurnTrace> = Vec::new();
-    // Diagnostics (item 12): per-turn metadata only.
     let diag_start = std::time::Instant::now();
     let mut diag_tools: Vec<String> = Vec::new();
-    // Bulk cap (plan item 5): max AI plan item writes per turn.
     let mut plan_writes: usize = 0;
     let mut plan_changed = false;
     let mut tool_calls_seen = false;
     let mut budget_tripped = false;
     let mut trim_retried = false;
     let mut rounds_used: usize = 0;
-
     let mut round: usize = 0;
     let mut stopped = false;
+    let mut tool_use_retry_done = false;
+
     while round < profile.max_rounds {
         if cancelled() {
             stopped = true;
             break;
         }
-        // Text throttle: accumulate deltas, flush ~7x/sec or per 1000 chars
-        // so the UI renders live without event spam.
         let mut text_buf = String::new();
         let mut last_flush = std::time::Instant::now();
         let mut on_text = |delta: String| {
@@ -979,18 +1353,18 @@ pub async fn ai_chat_with_tools(
                 || last_flush.elapsed() >= std::time::Duration::from_millis(150)
             {
                 let d = std::mem::take(&mut text_buf);
-                emit_activity(&app, "text", None, Some(&d));
+                emit_activity(app, "text", None, Some(&d));
                 last_flush = std::time::Instant::now();
             }
         };
         let mut on_attempt = |_attempt: u32| {
-            emit_activity(&app, "answer", None, None);
+            emit_activity(app, "answer", None, None);
         };
         let mut result = match chat_stream_with_retry(
-            provider.as_ref(),
-            &config,
+            provider,
+            config,
             &current_messages,
-            &tools,
+            &offered_tools,
             &should_stop,
             &mut on_attempt,
             &mut on_text,
@@ -998,12 +1372,43 @@ pub async fn ai_chat_with_tools(
         .await
         {
             Ok(r) => r,
+            Err(e) if is_tool_use_failed(&e) && !tool_use_retry_done => {
+                tool_use_retry_done = true;
+                current_messages.push(providers::AiMessage::simple(
+                    "system",
+                    tool_use_failed_retry_message(&e, false, layout),
+                ));
+                continue;
+            }
             Err(e) if is_context_overflow(&e) && !trim_retried => {
                 trim_retried = true;
                 trim_history(&mut current_messages);
-                // One step leaner for the retry (same conversation).
-                config.ai_mode = crate::ai::profile::downgrade(&profile).name;
-                continue; // same round again, trimmed
+                // One step leaner for the retry (same conversation). Lite now
+                // also switches the layout to compact.
+                let next_raw = crate::ai::profile::downgrade(&profile);
+                config.ai_mode = next_raw.name.clone();
+                let (new_layout, new_profile) = crate::ai_client::resolve_layout(config, &next_raw);
+                if new_layout != layout || new_profile.name != profile.name {
+                    layout = new_layout;
+                    profile = new_profile;
+                    offered_tools = offered_tools_for_layout(layout, &allowed_tools);
+                    let new_static = crate::ai_client::static_system_prompt(layout);
+                    if let Some(first) = current_messages.first_mut() {
+                        if first.role == "system" {
+                            first.content = new_static.clone();
+                        }
+                    }
+                    diag_est_system = estimate_tokens_chars(&new_static);
+                    diag_est_tools = estimate_tokens_chars(
+                        &serde_json::to_string(&offered_tools).unwrap_or_default(),
+                    );
+                    diag_n_tools = offered_tools.len() as u64;
+                    budget = crate::ai::budget::TurnBudget::with_limits(
+                        profile.turn_max_chars,
+                        profile.tool_result_max_chars,
+                    );
+                }
+                continue;
             }
             Err(e) => {
                 record_ai_diag(AiDiagEntry {
@@ -1032,18 +1437,14 @@ pub async fn ai_chat_with_tools(
                 return Err(e);
             }
         };
-        // Flush any throttled remainder of this round's deltas.
         if !text_buf.is_empty() {
             let d = std::mem::take(&mut text_buf);
-            emit_activity(&app, "text", None, Some(&d));
+            emit_activity(app, "text", None, Some(&d));
         }
 
-        // Store the text content (AI might respond with only tool calls and no text — that's fine)
         if !result.content.is_empty() {
             final_content = result.content.clone();
         }
-
-        // If no tool calls, accept the reply.
         if result.tool_calls.is_empty() {
             break;
         }
@@ -1051,11 +1452,7 @@ pub async fn ai_chat_with_tools(
         rounds_used = round + 1;
         repair_tool_call_args(&mut result.tool_calls);
 
-        // Add assistant message with the tool calls to history.
-        // Keep the original content (even empty) — some models like DeepSeek/Claude
-        // return empty content when they only call tools (thinking mode).
-        // Do NOT fabricate text content, as that would confuse the model in the next round.
-        // IMPORTANT: Include the tool_calls so the API knows these tool results are a response to this message.
+        // Keep the model's original call names and ids in history.
         current_messages.push(providers::AiMessage {
             role: "assistant".to_string(),
             content: result.content.clone(),
@@ -1064,70 +1461,116 @@ pub async fn ai_chat_with_tools(
             tool_calls: Some(result.tool_calls.clone()),
         });
 
-        // Execute each tool call — schedule tools are handled via AiScheduleState,
-        // Magister tools via MagisterClient. Both are auto-applying (schedule is sandboxed),
-        // while Magister writes remain staged for user confirmation.
-        // Every call gets a result (timeout or structured error, never a throw).
         let mut pending_trace: Vec<ToolCallTrace> = Vec::new();
         'calls: for tool_call in &result.tool_calls {
             if cancelled() {
                 stopped = true;
                 break 'calls;
             }
-            if !diag_tools.contains(&tool_call.name) {
-                diag_tools.push(tool_call.name.clone());
-            }
-            let key = dedupe_key(&tool_call.name, &tool_call.arguments);
-            let mut round_trace: Option<ToolCallTrace> = None;
-            let result_content = if let Some((cached, was_ok)) = dedupe.get(&key) {
-                round_trace = Some(ToolCallTrace {
-                    name: tool_call.name.clone(),
-                    args: tool_call.arguments.clone(),
-                    ok: *was_ok,
-                    text: cached.clone(),
-                });
-                format!(
-                    "{}\n[Notitie: identieke tool-aanroep als eerder deze beurt — cached resultaat hergebruikt.]",
-                    cached
-                )
-            } else {
-                // Bulk cap: max 10 AI plan item writes per turn, counted on
-                // attempts (prevents retry storms from a bad generation).
-                if PLAN_WRITE_TOOLS.contains(&tool_call.name.as_str()) {
+            let expanded =
+                compact::expand_call(&tool_call.name, &tool_call.arguments, &allowed_names);
+            let expanded_calls: Vec<CompactCall> = match expanded {
+                ExpandResult::Calls(calls) => calls,
+                ExpandResult::Error(message) => {
+                    let error_data = serde_json::json!({ "error": message });
+                    let formatted = format_result(&error_data, profile.tool_result_max_chars);
+                    if !diag_tools.contains(&tool_call.name) {
+                        diag_tools.push(tool_call.name.clone());
+                    }
+                    pending_trace.push(ToolCallTrace {
+                        name: tool_call.name.clone(),
+                        args: tool_call.arguments.clone(),
+                        ok: false,
+                        text: formatted.clone(),
+                        data: Some(error_data),
+                    });
+                    current_messages.push(providers::AiMessage {
+                        role: "tool".to_string(),
+                        content: formatted,
+                        tool_call_id: Some(tool_call.id.clone()),
+                        name: Some(tool_call.name.clone()),
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+            };
+
+            let mut outcomes: Vec<ExpandedOutcome> = Vec::new();
+            for call in expanded_calls {
+                // Expand happens before write caps, scoping, diagnostics, trace
+                // and execution; repair real-tool args afterwards.
+                let mut repaired = providers::ToolCall {
+                    id: tool_call.id.clone(),
+                    name: call.name,
+                    arguments: Value::Object(call.args),
+                    status: providers::ToolCallStatus::Pending,
+                    thought_signature: None,
+                };
+                repair_tool_call_args(std::slice::from_mut(&mut repaired));
+                let call_name = repaired.name;
+                let call_args = repaired.arguments;
+                if !diag_tools.contains(&call_name) {
+                    diag_tools.push(call_name.clone());
+                }
+                let key = dedupe_key(&call_name, &call_args);
+                if let Some((was_ok, cached_data, cached_args)) = dedupe.get(&key).cloned() {
+                    let formatted = format_result(&cached_data, profile.tool_result_max_chars);
+                    pending_trace.push(ToolCallTrace {
+                        name: call_name.clone(),
+                        args: cached_args,
+                        ok: was_ok,
+                        text: formatted,
+                        data: Some(cached_data.clone()),
+                    });
+                    outcomes.push(ExpandedOutcome {
+                        name: call_name,
+                        ok: was_ok,
+                        data: cached_data,
+                        duplicate: true,
+                    });
+                    continue;
+                }
+                if PLAN_WRITE_TOOLS.contains(&call_name.as_str()) {
                     if plan_writes >= MAX_PLAN_WRITES_PER_TURN {
-                        let text = serde_json::to_string(&serde_json::json!({
+                        let error_data = serde_json::json!({
                             "error": format!(
                                 "Limiet planwijzigingen bereikt (max {} per beurt). Vat samen wat je hebt gedaan en vraag de gebruiker welke wijzigingen eerst moeten.",
                                 MAX_PLAN_WRITES_PER_TURN
                             ),
                             "retryable": false,
-                        }))
-                        .unwrap_or_else(|_| "{}".to_string());
-                        round_trace = Some(ToolCallTrace {
-                            name: tool_call.name.clone(),
-                            args: tool_call.arguments.clone(),
-                            ok: false,
-                            text: text.clone(),
                         });
-                        dedupe.insert(key, (text.clone(), false));
-                        if let Some(t) = round_trace.take() {
-                            pending_trace.push(t);
-                        }
-                        current_messages.push(providers::AiMessage {
-                            role: "tool".to_string(),
-                            content: text,
-                            tool_call_id: Some(tool_call.id.clone()),
-                            name: Some(tool_call.name.clone()),
-                            tool_calls: None,
+                        let formatted = format_result(&error_data, profile.tool_result_max_chars);
+                        pending_trace.push(ToolCallTrace {
+                            name: call_name.clone(),
+                            args: call_args.clone(),
+                            ok: false,
+                            text: formatted,
+                            data: Some(error_data.clone()),
+                        });
+                        dedupe.insert(key, (false, error_data.clone(), call_args.clone()));
+                        outcomes.push(ExpandedOutcome {
+                            name: call_name,
+                            ok: false,
+                            data: error_data,
+                            duplicate: false,
                         });
                         continue;
                     }
                     plan_writes += 1;
                 }
-                let secs = tool_timeout_secs(&tool_call.name);
-                emit_activity(&app, "tool", Some(&tool_call.name), None);
+                let secs = tool_timeout_secs(&call_name);
+                emit_activity(app, "tool", Some(&call_name), None);
+                let grade_vak_filter = if call_name == "get_full_grade_overview" {
+                    call_args
+                        .get("vak")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
                 let is_schedule_tool = matches!(
-                    tool_call.name.as_str(),
+                    call_name.as_str(),
                     "get_ai_schedule"
                         | "create_ai_schedule_item"
                         | "update_ai_schedule_item"
@@ -1146,33 +1589,36 @@ pub async fn ai_chat_with_tools(
                         | "get_unfinished_homework"
                 );
                 let exec = async {
-                    if is_notes_tool(&tool_call.name) {
-                        handle_notes_tool(
-                            &tool_call.name,
-                            &tool_call.arguments,
-                            &notes_state,
-                            config.ai_notes_ai_can_edit,
-                            &app,
+                    if is_notes_tool(&call_name) {
+                        let result = handle_notes_tool(
+                            &call_name,
+                            &call_args,
+                            notes_state,
+                            notes_can_edit,
+                            app,
                         )
-                        .await
+                        .await;
+                        (result, call_args.clone())
                     } else if is_schedule_tool {
-                        handle_schedule_tool(
-                            &tool_call.name,
-                            &tool_call.arguments,
-                            &schedule_state,
-                            &client,
+                        let result = handle_schedule_tool(
+                            &call_name,
+                            &call_args,
+                            schedule_state,
+                            client,
                             person_id,
-                            &plan_settings,
-                            &app,
+                            plan_settings,
+                            app,
                         )
-                        .await
+                        .await;
+                        (result, call_args.clone())
                     } else {
-                        let mut tool_args = tool_call.arguments.clone();
-                        if tool_call.name == "search_everything" {
+                        let mut tool_args = call_args.clone();
+                        let mut traced_args = call_args.clone();
+                        if call_name == "search_everything" {
                             // Desktop notes live in the managed notes state; inject
                             // them so search_everything covers the AI-Geheugen too.
                             let snapshot =
-                                crate::commands::ai_notes::ai_read_notes(&notes_state).await;
+                                crate::commands::ai_notes::ai_read_notes(notes_state).await;
                             if let Some(obj) = tool_args.as_object_mut() {
                                 if let Some(content) =
                                     snapshot.get("content").and_then(|v| v.as_str())
@@ -1193,90 +1639,156 @@ pub async fn ai_chat_with_tools(
                             }
                         }
                         let mut c = client.lock().await;
-                        execute_tool_with_opened_grades(
+                        if call_name == "get_full_grade_overview" {
+                            if let Err(error) = resolve_grade_overview_placeholders(
+                                &mut c,
+                                &mut tool_args,
+                                person_id,
+                                pending_actions,
+                                opened_grade_set,
+                                &turn_now.date,
+                            )
+                            .await
+                            {
+                                let result = tools::ToolResult {
+                                    tool: call_name.clone(),
+                                    success: false,
+                                    data: serde_json::json!({ "error": error }),
+                                    error: Some(error),
+                                };
+                                return (result, traced_args);
+                            }
+                            traced_args = tool_args.clone();
+                        }
+                        let mut tr = execute_tool_with_opened_grades(
                             &mut c,
-                            &tool_call.name,
+                            &call_name,
                             &tool_args,
                             person_id,
-                            &state.pending_actions,
-                            &opened_grade_set,
+                            pending_actions,
+                            opened_grade_set,
                         )
-                        .await
+                        .await;
+                        if tr.success {
+                            if let Some(vak) = grade_vak_filter.as_deref() {
+                                if call_name == "get_full_grade_overview" {
+                                    tr.data = filter_grade_overview(&tr.data, vak);
+                                }
+                            }
+                        }
+                        (tr, traced_args)
                     }
                 };
-                let tool_result = match tokio::time::timeout(
+                let (tool_result, resolved_args) = match tokio::time::timeout(
                     std::time::Duration::from_secs(secs),
                     exec,
                 )
                 .await
                 {
-                    Err(_) => tools::ToolResult {
-                        tool: tool_call.name.clone(),
-                        success: false,
-                        data: serde_json::json!({
-                            "error": format!("Time-out bij tool {} (>{}s)", tool_call.name, secs),
-                            "retryable": true,
-                        }),
-                        error: Some(format!("Time-out bij tool {} (>{}s)", tool_call.name, secs)),
-                    },
-                    Ok(tr) => tr,
+                    Err(_) => (
+                        tools::ToolResult {
+                            tool: call_name.clone(),
+                            success: false,
+                            data: serde_json::json!({
+                                "error": format!("Time-out bij tool {} (>{}s)", call_name, secs),
+                                "retryable": true,
+                            }),
+                            error: Some(format!("Time-out bij tool {} (>{}s)", call_name, secs)),
+                        },
+                        call_args.clone(),
+                    ),
+                    Ok(pair) => pair,
                 };
-                if !tool_result.success {
+                let (outcome_ok, outcome_data) = if !tool_result.success {
                     log::error!(
                         "AI tool '{}' failed. Arguments: {} Error: {}",
-                        tool_call.name,
-                        tool_call.arguments,
+                        call_name,
+                        call_args,
                         tool_result.error.as_deref().unwrap_or("Onbekende fout")
                     );
-                    let text = match tool_result.data.get("error").and_then(|v| v.as_str()) {
-                        Some(_) => serde_json::to_string(&tool_result.data)
-                            .unwrap_or_else(|_| "{}".to_string()),
-                        None => format!(
-                            "Fout bij ophalen van data: {}",
-                            tool_result.error.as_deref().unwrap_or("Onbekende fout")
-                        ),
+                    let message = tool_result
+                        .error
+                        .clone()
+                        .or_else(|| {
+                            tool_result
+                                .data
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| "Onbekende fout".to_string());
+                    let error_data = match tool_result.data.get("error") {
+                        Some(_) => tool_result.data.clone(),
+                        None if tool_result.data.is_object()
+                            && tool_result
+                                .data
+                                .as_object()
+                                .map(|o| !o.is_empty())
+                                .unwrap_or(false) =>
+                        {
+                            let mut data = tool_result.data.clone();
+                            if let Some(obj) = data.as_object_mut() {
+                                obj.insert("error".to_string(), Value::String(message));
+                            }
+                            data
+                        }
+                        None => serde_json::json!({
+                            "error": format!("Fout bij ophalen van data: {}", message)
+                        }),
                     };
-                    round_trace = Some(ToolCallTrace {
-                        name: tool_call.name.clone(),
-                        args: tool_call.arguments.clone(),
+                    let formatted = format_result(&error_data, profile.tool_result_max_chars);
+                    pending_trace.push(ToolCallTrace {
+                        name: call_name.clone(),
+                        args: resolved_args.clone(),
                         ok: false,
-                        text: text.clone(),
+                        text: formatted,
+                        data: Some(error_data.clone()),
                     });
-                    dedupe.insert(key.clone(), (text.clone(), false));
-                    text
+                    dedupe.insert(key, (false, error_data.clone(), resolved_args.clone()));
+                    (false, error_data)
                 } else {
-                    // Surface staged write actions to the frontend so it can render a
-                    // confirm/cancel card for each one.
                     if tool_result.data.get("status").and_then(|v| v.as_str())
                         == Some("pending_user_confirmation")
                     {
                         staged_pending_actions.push(tool_result.data.clone());
                     }
-                    if PLAN_WRITE_TOOLS.contains(&tool_call.name.as_str()) {
+                    if PLAN_WRITE_TOOLS.contains(&call_name.as_str()) {
                         plan_changed = true;
                     }
                     let (payload, hit) = budget.account(&tool_result.data);
                     if hit {
                         budget_tripped = true;
                     }
-                    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-                    round_trace = Some(ToolCallTrace {
-                        name: tool_call.name.clone(),
-                        args: tool_call.arguments.clone(),
+                    let formatted = format_result(&payload, profile.tool_result_max_chars);
+                    pending_trace.push(ToolCallTrace {
+                        name: call_name.clone(),
+                        args: resolved_args.clone(),
                         ok: true,
-                        text: text.clone(),
+                        text: formatted,
+                        data: Some(payload.clone()),
                     });
-                    dedupe.insert(key, (text.clone(), true));
-                    text
-                }
-            };
-            if let Some(t) = round_trace.take() {
-                // Completed calls of this round join the persistence trace.
-                pending_trace.push(t);
+                    dedupe.insert(key, (true, payload.clone(), resolved_args.clone()));
+                    (true, payload)
+                };
+                outcomes.push(ExpandedOutcome {
+                    name: call_name,
+                    ok: outcome_ok,
+                    data: outcome_data,
+                    duplicate: false,
+                });
+            }
+
+            let duplicate_any = outcomes.iter().any(|o| o.duplicate);
+            let model_value = aggregate_outcomes(&tool_call.name, &outcomes, &allowed_names);
+            let mut content = format_result(&model_value, profile.tool_result_max_chars);
+            if duplicate_any {
+                content.push_str(
+                    "\n[Notitie: identieke tool-aanroep als eerder deze beurt — cached resultaat hergebruikt.]",
+                );
             }
             current_messages.push(providers::AiMessage {
                 role: "tool".to_string(),
-                content: result_content,
+                content,
                 tool_call_id: Some(tool_call.id.clone()),
                 name: Some(tool_call.name.clone()),
                 tool_calls: None,
@@ -1291,7 +1803,6 @@ pub async fn ai_chat_with_tools(
         if stopped {
             break;
         }
-
         round += 1;
     }
 
@@ -1315,7 +1826,7 @@ pub async fn ai_chat_with_tools(
             n_tools: Some(diag_n_tools),
             packs: diag_packs.clone(),
         });
-        emit_activity(&app, "idle", None, None);
+        emit_activity(app, "idle", None, None);
         return Ok(AiChatWithToolsResult {
             content: final_content,
             pending_actions: staged_pending_actions,
@@ -1333,61 +1844,76 @@ pub async fn ai_chat_with_tools(
     if tool_calls_seen && (hit_limit || tripped_quiet) && !cancelled() {
         let mut closing = current_messages.clone();
         closing.push(providers::AiMessage::simple("system", FINAL_NUDGE));
-        emit_activity(&app, "answer", None, None);
-        let mut on_attempt = |_attempt: u32| {
-            emit_activity(&app, "answer", None, None);
-        };
+        emit_activity(app, "answer", None, None);
         let mut close_buf = String::new();
         let mut close_flush = std::time::Instant::now();
-        let mut on_text = |delta: String| {
-            close_buf.push_str(&delta);
-            if close_buf.len() >= 1000
-                || close_flush.elapsed() >= std::time::Duration::from_millis(150)
+        let mut closing_retried = false;
+        loop {
+            let mut on_attempt = |_attempt: u32| {
+                emit_activity(app, "answer", None, None);
+            };
+            let mut on_text = |delta: String| {
+                close_buf.push_str(&delta);
+                if close_buf.len() >= 1000
+                    || close_flush.elapsed() >= std::time::Duration::from_millis(150)
+                {
+                    let d = std::mem::take(&mut close_buf);
+                    emit_activity(app, "text", None, Some(&d));
+                    close_flush = std::time::Instant::now();
+                }
+            };
+            match chat_stream_with_retry(
+                provider,
+                config,
+                &closing,
+                &[],
+                &should_stop,
+                &mut on_attempt,
+                &mut on_text,
+            )
+            .await
             {
-                let d = std::mem::take(&mut close_buf);
-                emit_activity(&app, "text", None, Some(&d));
-                close_flush = std::time::Instant::now();
+                Ok(r) if !r.content.is_empty() => {
+                    final_content = r.content;
+                    break;
+                }
+                Ok(_) => break,
+                Err(e) if is_tool_use_failed(&e) && !closing_retried => {
+                    closing_retried = true;
+                    closing.push(providers::AiMessage::simple(
+                        "system",
+                        tool_use_failed_retry_message(&e, true, layout),
+                    ));
+                    continue;
+                }
+                Err(e) if final_content.is_empty() => {
+                    record_ai_diag(AiDiagEntry {
+                        ts: now_millis(),
+                        platform: "desktop".to_string(),
+                        provider: provider_id(&config.provider).to_string(),
+                        model: config.model.clone(),
+                        op: "tools".to_string(),
+                        status: "error".to_string(),
+                        duration_ms: diag_start.elapsed().as_millis() as u64,
+                        error_class: Some(diag_error_class(&e).to_string()),
+                        tool_names: diag_tools.clone(),
+                        message_shape: diag_message_shape(&closing),
+                        provider_type: diag_provider_type(&e),
+                        profile: Some(profile.name.clone()),
+                        est_tokens_system: Some(diag_est_system),
+                        est_tokens_tools: Some(diag_est_tools),
+                        est_tokens_history: Some(diag_est_history),
+                        n_tools: Some(diag_n_tools),
+                        packs: diag_packs.clone(),
+                    });
+                    return Err(e);
+                }
+                Err(_) => break,
             }
-        };
-        match chat_stream_with_retry(
-            provider.as_ref(),
-            &config,
-            &closing,
-            &[],
-            &should_stop,
-            &mut on_attempt,
-            &mut on_text,
-        )
-        .await
-        {
-            Ok(r) if !r.content.is_empty() => final_content = r.content,
-            Err(e) if final_content.is_empty() => {
-                record_ai_diag(AiDiagEntry {
-                    ts: now_millis(),
-                    platform: "desktop".to_string(),
-                    provider: provider_id(&config.provider).to_string(),
-                    model: config.model.clone(),
-                    op: "tools".to_string(),
-                    status: "error".to_string(),
-                    duration_ms: diag_start.elapsed().as_millis() as u64,
-                    error_class: Some(diag_error_class(&e).to_string()),
-                    tool_names: diag_tools.clone(),
-                    message_shape: diag_message_shape(&closing),
-                    provider_type: diag_provider_type(&e),
-                    profile: Some(profile.name.clone()),
-                    est_tokens_system: Some(diag_est_system),
-                    est_tokens_tools: Some(diag_est_tools),
-                    est_tokens_history: Some(diag_est_history),
-                    n_tools: Some(diag_n_tools),
-                    packs: diag_packs.clone(),
-                });
-                return Err(e);
-            }
-            _ => {}
         }
         if !close_buf.is_empty() {
             let d = std::mem::take(&mut close_buf);
-            emit_activity(&app, "text", None, Some(&d));
+            emit_activity(app, "text", None, Some(&d));
         }
     }
 
@@ -1414,7 +1940,7 @@ pub async fn ai_chat_with_tools(
         n_tools: Some(diag_n_tools),
         packs: diag_packs,
     });
-    emit_activity(&app, "idle", None, None);
+    emit_activity(app, "idle", None, None);
 
     Ok(AiChatWithToolsResult {
         content: final_content,
@@ -1529,13 +2055,13 @@ fn slot_json(slot: &crate::ai::schedule::FreeSlot) -> Value {
 /// Lessons fetch is best-effort: on failure only AI items are subtracted and
 /// the caller is told via `lessons_checked: false`.
 async fn day_lessons(
-    client: &State<'_, SharedClient>,
+    client: &SharedClient,
     person_id: i64,
     day: chrono::NaiveDate,
 ) -> (Vec<crate::models::calendar::CalendarEvent>, bool) {
     let day_str = day.format("%Y-%m-%d").to_string();
     match crate::commands::ai_schedule::fetch_magister_events_inner(
-        (**client).clone(),
+        client.clone(),
         person_id,
         &day_str,
         &day_str,
@@ -1548,7 +2074,7 @@ async fn day_lessons(
 }
 
 async fn suggest_free_slots(
-    schedule_state: &State<'_, crate::commands::ai_schedule::AiScheduleState>,
+    schedule_state: &crate::commands::ai_schedule::AiScheduleState,
     lessons: &[crate::models::calendar::CalendarEvent],
     plan_settings: &crate::ai::schedule::ScheduleSettings,
     day: chrono::NaiveDate,
@@ -1569,7 +2095,7 @@ async fn suggest_free_slots(
 
 /// Record an AI plan mutation for undo (max 20, oldest dropped).
 async fn push_undo(
-    schedule_state: &State<'_, crate::commands::ai_schedule::AiScheduleState>,
+    schedule_state: &crate::commands::ai_schedule::AiScheduleState,
     op: &str,
     item_id: String,
     before: Option<crate::models::ai_schedule::AiScheduleItem>,
@@ -1588,7 +2114,10 @@ async fn push_undo(
     }
 }
 
-fn emit_schedule_changed(app: &AppHandle) {
+fn emit_schedule_changed(app: Option<&AppHandle>) {
+    let Some(app) = app else {
+        return;
+    };
     let _ = app.emit("ai-schedule-changed", serde_json::json!({ "source": "ai" }));
 }
 
@@ -1597,9 +2126,9 @@ fn emit_schedule_changed(app: &AppHandle) {
 async fn handle_notes_tool(
     tool_name: &str,
     args: &Value,
-    notes_state: &State<'_, crate::commands::ai_notes::AiNotesState>,
+    notes_state: &crate::commands::ai_notes::AiNotesState,
     writable: bool,
-    app: &AppHandle,
+    app: Option<&AppHandle>,
 ) -> tools::ToolResult {
     use crate::commands::ai_notes as notes;
     if tool_name != "read_notes" && !writable {
@@ -1646,7 +2175,9 @@ async fn handle_notes_tool(
     match outcome {
         Ok(data) => {
             if let Some(rev) = data.get("revision").and_then(|v| v.as_u64()) {
-                let _ = app.emit("ai-notes-changed", serde_json::json!({ "revision": rev }));
+                if let Some(app) = app {
+                    let _ = app.emit("ai-notes-changed", serde_json::json!({ "revision": rev }));
+                }
             }
             tools::ToolResult {
                 tool: tool_name.to_string(),
@@ -1667,11 +2198,11 @@ async fn handle_notes_tool(
 async fn handle_schedule_tool(
     tool_name: &str,
     args: &Value,
-    schedule_state: &State<'_, crate::commands::ai_schedule::AiScheduleState>,
-    client: &State<'_, SharedClient>,
+    schedule_state: &crate::commands::ai_schedule::AiScheduleState,
+    client: &SharedClient,
     person_id: i64,
     plan_settings: &crate::ai::schedule::ScheduleSettings,
-    app: &AppHandle,
+    app: Option<&AppHandle>,
 ) -> tools::ToolResult {
     match tool_name {
         "get_day_overview"
@@ -1904,11 +2435,11 @@ async fn handle_schedule_tool(
             } else {
                 None
             };
-            let (lessons, lessons_checked) = day_lessons(&client, person_id, day).await;
+            let (lessons, lessons_checked) = day_lessons(client, person_id, day).await;
             let lesson_conflict = lesson_overlap(&lessons, &item.start, &item.end);
             if ai_conflict.is_some() || lesson_conflict.is_some() {
                 let suggestions =
-                    suggest_free_slots(&schedule_state, &lessons, plan_settings, day, 0, 3).await;
+                    suggest_free_slots(schedule_state, &lessons, plan_settings, day, 0, 3).await;
                 let (kind, what) = match (&ai_conflict, &lesson_conflict) {
                     (Some(id), _) => ("ai_item", id.clone()),
                     (_, Some(les)) => ("les", les.clone()),
@@ -1933,7 +2464,7 @@ async fn handle_schedule_tool(
             items.push(item.clone());
             schedule_state.save(&items);
             push_undo(
-                &schedule_state,
+                schedule_state,
                 "create_ai_schedule_item",
                 item.id.clone(),
                 None,
@@ -2084,11 +2615,11 @@ async fn handle_schedule_tool(
                         Some(&id),
                     )
                 };
-                let (lessons, lessons_checked) = day_lessons(&client, person_id, day).await;
+                let (lessons, lessons_checked) = day_lessons(client, person_id, day).await;
                 let lesson_conflict = lesson_overlap(&lessons, &item.start, &item.end);
                 if ai_conflict.is_some() || lesson_conflict.is_some() {
                     let suggestions =
-                        suggest_free_slots(&schedule_state, &lessons, plan_settings, day, 0, 3)
+                        suggest_free_slots(schedule_state, &lessons, plan_settings, day, 0, 3)
                             .await;
                     let (kind, what) = match (&ai_conflict, &lesson_conflict) {
                         (Some(cid), _) => ("ai_item", cid.clone()),
@@ -2129,7 +2660,7 @@ async fn handle_schedule_tool(
                 schedule_state.save(&snapshot);
             }
             push_undo(
-                &schedule_state,
+                schedule_state,
                 "update_ai_schedule_item",
                 id.clone(),
                 Some(before),
@@ -2167,7 +2698,7 @@ async fn handle_schedule_tool(
                     schedule_state.save(&snapshot);
                     drop(items);
                     push_undo(
-                        &schedule_state,
+                        schedule_state,
                         "complete_ai_schedule_item",
                         id.clone(),
                         Some(before),
@@ -2211,7 +2742,7 @@ async fn handle_schedule_tool(
                     schedule_state.save(&snapshot);
                     drop(items);
                     push_undo(
-                        &schedule_state,
+                        schedule_state,
                         "dismiss_ai_schedule_item",
                         id.clone(),
                         Some(before),
@@ -2293,7 +2824,7 @@ async fn handle_schedule_tool(
                 schedule_state.save(&snapshot);
                 drop(items);
                 push_undo(
-                    &schedule_state,
+                    schedule_state,
                     "set_homework_duration",
                     cloned.id.clone(),
                     Some(before),
@@ -2341,7 +2872,7 @@ async fn handle_schedule_tool(
             schedule_state.save(&snapshot);
             drop(items);
             push_undo(
-                &schedule_state,
+                schedule_state,
                 "set_homework_duration",
                 new_item.id.clone(),
                 None,
@@ -2367,7 +2898,7 @@ async fn handle_schedule_tool(
                 };
             }
             // Need to clone client Arc for inner
-            let client_clone = (**client).clone();
+            let client_clone = client.clone();
             // Respect the frontend AI-Planning settings (threaded through the
             // chat call) instead of silently using defaults.
             let settings = plan_settings.clone();
@@ -2467,7 +2998,7 @@ async fn handle_schedule_tool(
                     schedule_state.save(&snapshot);
                     drop(items);
                     push_undo(
-                        &schedule_state,
+                        schedule_state,
                         "delete_ai_schedule_item",
                         id.clone(),
                         Some(before),
@@ -2578,11 +3109,11 @@ async fn handle_schedule_tool(
                     Some(&id),
                 )
             };
-            let (lessons, lessons_checked) = day_lessons(&client, person_id, day).await;
+            let (lessons, lessons_checked) = day_lessons(client, person_id, day).await;
             let lesson_conflict = lesson_overlap(&lessons, &new_start_str, &new_end_str);
             if ai_conflict.is_some() || lesson_conflict.is_some() {
                 let suggestions =
-                    suggest_free_slots(&schedule_state, &lessons, plan_settings, day, 0, 3).await;
+                    suggest_free_slots(schedule_state, &lessons, plan_settings, day, 0, 3).await;
                 let (kind, what) = match (&ai_conflict, &lesson_conflict) {
                     (Some(cid), _) => ("ai_item", cid.clone()),
                     (_, Some(les)) => ("les", les.clone()),
@@ -2627,7 +3158,7 @@ async fn handle_schedule_tool(
                 schedule_state.save(&snapshot);
             }
             push_undo(
-                &schedule_state,
+                schedule_state,
                 "move_ai_schedule_item",
                 id.clone(),
                 Some(before),
@@ -2724,7 +3255,7 @@ async fn handle_schedule_tool(
             let start_str = start_day.format("%Y-%m-%d").to_string();
             let end_str = end_day.format("%Y-%m-%d").to_string();
             let lessons = crate::commands::ai_schedule::fetch_magister_events_inner(
-                (**client).clone(),
+                client.clone(),
                 person_id,
                 &start_str,
                 &end_str,
@@ -2861,13 +3392,16 @@ pub async fn ai_page_insight(
     };
 
     let config = state.config.lock().map_err(|e| e.to_string())?.clone();
-    let system_prompt =
-        crate::ai_client::build_school_context_system_prompt(Some(&page_context), None, None);
-
-    let ai_messages = vec![
-        providers::AiMessage::simple("system", system_prompt),
-        providers::AiMessage::simple("user", query),
-    ];
+    let turn_utc = chrono::Utc::now();
+    let now_block = crate::ai::time::format_now_block_at(turn_utc);
+    let static_prompt = crate::ai_client::static_no_tools_system_prompt();
+    let dynamic_block =
+        crate::ai_client::dynamic_system_block(Some(&page_context), None, &now_block);
+    let ai_messages = build_no_tools_turn_messages(
+        vec![providers::AiMessage::simple("user", query)],
+        &static_prompt,
+        &dynamic_block,
+    );
 
     crate::ai_client::send_chat(&config, &ai_messages).await
 }
@@ -3189,6 +3723,7 @@ mod tests {
 
     #[test]
     fn diag_buffer_caps_at_fifty() {
+        let _guard = diag_guard();
         {
             let mut buf = AI_DIAGNOSTICS.lock().unwrap();
             buf.clear();
@@ -3219,5 +3754,785 @@ mod tests {
         assert_eq!(listed[0].ts, 59);
         assert!(clear_ai_diagnostics().is_ok());
         assert!(get_ai_diagnostics().is_empty());
+    }
+
+    static DIAG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn diag_guard() -> std::sync::MutexGuard<'static, ()> {
+        DIAG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "friday-ai-loop-{}-{}-{}",
+            name,
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    struct TestEnv {
+        notes_state: crate::commands::ai_notes::AiNotesState,
+        schedule_state: crate::commands::ai_schedule::AiScheduleState,
+        client: SharedClient,
+        pending_actions: PendingActionStore,
+    }
+
+    fn test_env(name: &str) -> TestEnv {
+        let dir = temp_dir(name);
+        TestEnv {
+            notes_state: crate::commands::ai_notes::AiNotesState::new(dir.clone()),
+            schedule_state: crate::commands::ai_schedule::AiScheduleState::new(dir),
+            client: Arc::new(tokio::sync::Mutex::new(crate::client::MagisterClient::new())),
+            pending_actions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordedRequest {
+        messages: Vec<AiMessage>,
+        tools: Vec<tools::ToolDef>,
+    }
+
+    struct FakeProvider {
+        responses: Mutex<VecDeque<Result<providers::AiChatResult, String>>>,
+        requests: Mutex<Vec<RecordedRequest>>,
+    }
+
+    impl FakeProvider {
+        fn new(responses: Vec<Result<providers::AiChatResult, String>>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl providers::AiProvider for FakeProvider {
+        async fn chat(
+            &self,
+            _config: &AiConfig,
+            messages: &[AiMessage],
+            tool_defs: &[tools::ToolDef],
+        ) -> Result<providers::AiChatResult, String> {
+            self.requests.lock().unwrap().push(RecordedRequest {
+                messages: messages.to_vec(),
+                tools: tool_defs.to_vec(),
+            });
+            let mut queue = self.responses.lock().unwrap();
+            if queue.is_empty() {
+                return Ok(providers::AiChatResult {
+                    content: "klaar".to_string(),
+                    tool_calls: vec![],
+                });
+            }
+            queue.pop_front().unwrap()
+        }
+
+        async fn validate_key(&self, _config: &AiConfig) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    fn text_result(content: &str) -> Result<providers::AiChatResult, String> {
+        Ok(providers::AiChatResult {
+            content: content.to_string(),
+            tool_calls: vec![],
+        })
+    }
+
+    fn tool_call_result(
+        id: &str,
+        name: &str,
+        arguments: Value,
+    ) -> Result<providers::AiChatResult, String> {
+        Ok(providers::AiChatResult {
+            content: String::new(),
+            tool_calls: vec![providers::ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments,
+                status: providers::ToolCallStatus::Pending,
+                thought_signature: None,
+            }],
+        })
+    }
+
+    fn full_config() -> AiConfig {
+        AiConfig {
+            api_key: "k".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4.1".to_string(),
+            enabled: true,
+            provider: AiProviderType::OpenAI,
+            use_data_access: true,
+            has_api_key: true,
+            ai_notes_ai_can_edit: true,
+            ai_notes_use_in_chats: true,
+            ai_mode: "full".to_string(),
+            chat_session_id: None,
+        }
+    }
+
+    fn groq_config() -> AiConfig {
+        AiConfig {
+            provider: AiProviderType::OpenAICompatible,
+            base_url: "https://api.groq.com/openai/v1".to_string(),
+            model: "openai/gpt-oss-120b".to_string(),
+            ..full_config()
+        }
+    }
+
+    async fn run_loop(
+        env: &TestEnv,
+        provider: &FakeProvider,
+        config: &mut AiConfig,
+        messages: Vec<AiMessage>,
+        page_context: Option<&str>,
+    ) -> Result<AiChatWithToolsResult, String> {
+        let plan_settings = crate::ai::schedule::ScheduleSettings::default();
+        let opened = std::collections::HashSet::new();
+        run_tool_loop(
+            provider,
+            config,
+            messages,
+            page_context,
+            1,
+            &plan_settings,
+            &opened,
+            &env.notes_state,
+            &env.schedule_state,
+            &env.client,
+            &env.pending_actions,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[test]
+    fn message_order_is_static_history_system_block_newest_user() {
+        let incoming = vec![
+            AiMessage::simple("system", "Samenvatting: eerder"),
+            AiMessage::simple("system", "Feiten uit recente toolresultaten"),
+            AiMessage::simple("user", "oud"),
+            AiMessage::simple("assistant", "antwoord"),
+            AiMessage::simple("user", "nieuw"),
+        ];
+        let profile = crate::ai::profile::profile("full");
+        let out = build_turn_messages(incoming, "STATIC", "DYNAMIC", &profile);
+        let roles: Vec<&str> = out.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            vec![
+                "system",
+                "user",
+                "assistant",
+                "system",
+                "system",
+                "system",
+                "user"
+            ]
+        );
+        assert_eq!(out[0].content, "STATIC");
+        assert_eq!(out[1].content, "oud");
+        assert_eq!(out[2].content, "antwoord");
+        assert_eq!(out[3].content, "Samenvatting: eerder");
+        assert_eq!(out[4].content, "Feiten uit recente toolresultaten");
+        assert_eq!(out[5].content, "DYNAMIC");
+        assert_eq!(out[6].content, "nieuw");
+    }
+
+    #[test]
+    fn no_tools_message_order_matches_web() {
+        let incoming = vec![
+            AiMessage::simple("system", "Samenvatting: eerder"),
+            AiMessage::simple("system", "Feiten uit recente toolresultaten"),
+            AiMessage::simple("user", "oud"),
+            AiMessage::simple("assistant", "antwoord"),
+            AiMessage::simple("user", "nieuw"),
+        ];
+        let out = build_no_tools_turn_messages(incoming, "STATIC", "DYNAMIC");
+        let roles: Vec<&str> = out.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(
+            roles,
+            vec![
+                "system",
+                "user",
+                "assistant",
+                "system",
+                "system",
+                "system",
+                "user"
+            ]
+        );
+        assert_eq!(out[0].content, "STATIC");
+        assert_eq!(out[1].content, "oud");
+        assert_eq!(out[2].content, "antwoord");
+        assert_eq!(out[3].content, "Samenvatting: eerder");
+        assert_eq!(out[4].content, "Feiten uit recente toolresultaten");
+        assert_eq!(out[5].content, "DYNAMIC");
+        assert_eq!(out[6].content, "nieuw");
+
+        let page_insight = build_no_tools_turn_messages(
+            vec![AiMessage::simple("user", "Vraag")],
+            "STATIC",
+            "DYNAMIC",
+        );
+        let roles: Vec<&str> = page_insight.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["system", "system", "user"]);
+        assert_eq!(page_insight[0].content, "STATIC");
+        assert_eq!(page_insight[1].content, "DYNAMIC");
+        assert_eq!(page_insight[2].content, "Vraag");
+    }
+
+    #[tokio::test]
+    async fn run_send_message_only_stages_pending_action() {
+        let _guard = diag_guard();
+        let env = test_env("run-send");
+        let mut config = groq_config();
+        let provider = FakeProvider::new(vec![
+            tool_call_result(
+                "c1",
+                "run",
+                serde_json::json!({
+                    "tool": "send_message",
+                    "args": {
+                        "subject": "Huiswerk",
+                        "body": "Vraag over het huiswerk",
+                        "recipients": [{ "id": 123, "type": "docent" }]
+                    }
+                }),
+            ),
+            text_result("Het bericht staat klaar om te versturen."),
+        ]);
+        let out = run_loop(
+            &env,
+            &provider,
+            &mut config,
+            vec![AiMessage::simple(
+                "user",
+                "Stuur een bericht naar mijn docent.",
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.pending_actions.len(), 1);
+        assert_eq!(
+            out.pending_actions[0]["status"],
+            "pending_user_confirmation"
+        );
+        assert_eq!(out.pending_actions[0]["action_type"], "send_message");
+        assert_eq!(env.pending_actions.lock().unwrap().len(), 1);
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let names: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "agenda",
+                "zoek",
+                "cijfers",
+                "plan_toevoegen",
+                "plan_wijzig",
+                "run"
+            ]
+        );
+        let second = &requests[1].messages;
+        let assistant = second
+            .iter()
+            .find(|m| m.role == "assistant" && m.tool_calls.is_some())
+            .expect("assistant tool call");
+        let call = &assistant.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.name, "run");
+        assert_eq!(call.id, "c1");
+        let tool_messages: Vec<&AiMessage> = second.iter().filter(|m| m.role == "tool").collect();
+        assert_eq!(tool_messages.len(), 1);
+        assert_eq!(tool_messages[0].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(tool_messages[0].name.as_deref(), Some("run"));
+        assert!(
+            !tool_messages[0].content.trim_start().starts_with('{'),
+            "model content should be formatted: {}",
+            tool_messages[0].content
+        );
+        assert!(tool_messages[0]
+            .content
+            .contains("pending_user_confirmation"));
+        assert_eq!(out.trace.len(), 1);
+        assert_eq!(out.trace[0].calls[0].name, "send_message");
+        assert!(!out.trace[0].calls[0].text.trim_start().starts_with('{'));
+        let trace_data = out.trace[0].calls[0].data.as_ref().unwrap();
+        assert_eq!(trace_data["action_type"], "send_message");
+    }
+
+    #[tokio::test]
+    async fn disabled_tool_is_refused_through_run() {
+        let _guard = diag_guard();
+        let env = test_env("run-disabled");
+        let mut config = groq_config();
+        config.ai_notes_use_in_chats = false;
+        let provider = FakeProvider::new(vec![
+            tool_call_result(
+                "c1",
+                "run",
+                serde_json::json!({ "tool": "read_notes", "args": {} }),
+            ),
+            text_result("Notities zijn uitgeschakeld."),
+        ]);
+        let out = run_loop(
+            &env,
+            &provider,
+            &mut config,
+            vec![AiMessage::simple("user", "Lees mijn notities.")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(out.pending_actions.is_empty());
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let run_def = requests[0].tools.iter().find(|t| t.name == "run").unwrap();
+        assert!(!run_def.description.contains("read_notes("));
+        let tool_message = requests[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&tool_message.content).expect("errors stay JSON");
+        assert!(parsed["error"]
+            .as_str()
+            .unwrap()
+            .contains("niet ingeschakeld"));
+        assert_eq!(out.trace[0].calls[0].ok, false);
+    }
+
+    #[tokio::test]
+    async fn consecutive_turns_have_identical_static_prompt_and_tools() {
+        let _guard = diag_guard();
+        let env = test_env("identical");
+        for mut config in [full_config(), groq_config()] {
+            let first = FakeProvider::new(vec![text_result("een")]);
+            run_loop(
+                &env,
+                &first,
+                &mut config,
+                vec![AiMessage::simple("user", "Hallo")],
+                None,
+            )
+            .await
+            .unwrap();
+            let second = FakeProvider::new(vec![text_result("twee")]);
+            run_loop(
+                &env,
+                &second,
+                &mut config,
+                vec![AiMessage::simple("user", "Nog eens")],
+                None,
+            )
+            .await
+            .unwrap();
+            let r1 = first.requests();
+            let r2 = second.requests();
+            assert_eq!(r1[0].messages[0].content, r2[0].messages[0].content);
+            assert_eq!(
+                serde_json::to_string(&r1[0].tools).unwrap(),
+                serde_json::to_string(&r2[0].tools).unwrap()
+            );
+            assert!(!r1[0].messages[0].content.contains("NU:"));
+            let messages = &r1[0].messages;
+            assert_eq!(messages.last().unwrap().role, "user");
+            assert_eq!(messages[messages.len() - 2].role, "system");
+            assert!(messages[messages.len() - 2].content.contains("NU:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn every_question_gets_the_full_tool_set_of_its_layout() {
+        let _guard = diag_guard();
+        let env = test_env("toolsets");
+        let allowed_count = settings_allowed_tools(&full_config()).len();
+        for question in ["Wanneer is mijn volgende toets?", "ja, doe maar"] {
+            let mut config = full_config();
+            let provider = FakeProvider::new(vec![text_result("ok")]);
+            run_loop(
+                &env,
+                &provider,
+                &mut config,
+                vec![AiMessage::simple("user", question)],
+                None,
+            )
+            .await
+            .unwrap();
+            let requests = provider.requests();
+            assert_eq!(requests[0].tools.len(), allowed_count);
+            let names: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+            for needed in [
+                "get_calendar_events",
+                "get_grades",
+                "find_upcoming_tests",
+                "send_message",
+            ] {
+                assert!(
+                    names.contains(&needed),
+                    "{} missing for {}",
+                    needed,
+                    question
+                );
+            }
+
+            let mut compact_config = groq_config();
+            let provider = FakeProvider::new(vec![text_result("ok")]);
+            run_loop(
+                &env,
+                &provider,
+                &mut compact_config,
+                vec![AiMessage::simple("user", question)],
+                None,
+            )
+            .await
+            .unwrap();
+            let requests = provider.requests();
+            let names: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(
+                names,
+                vec![
+                    "agenda",
+                    "zoek",
+                    "cijfers",
+                    "plan_toevoegen",
+                    "plan_wijzig",
+                    "run"
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_test_with_tools_uses_same_layout_as_chat() {
+        let _guard = diag_guard();
+        let env = test_env("settings-test");
+        let settings_prompt =
+            "Roep de tool get_today_summary aan en antwoord daarna met precies: OK.";
+        let settings_context = Some("Test vanuit Instellingen: controleer of tool calling werkt.");
+        for mut config in [groq_config(), full_config()] {
+            let chat_provider = FakeProvider::new(vec![text_result("ok")]);
+            run_loop(
+                &env,
+                &chat_provider,
+                &mut config,
+                vec![AiMessage::simple("user", "Hoe gaat het?")],
+                None,
+            )
+            .await
+            .unwrap();
+            let settings_provider = FakeProvider::new(vec![text_result("OK")]);
+            run_loop(
+                &env,
+                &settings_provider,
+                &mut config,
+                vec![AiMessage::simple("user", settings_prompt)],
+                settings_context,
+            )
+            .await
+            .unwrap();
+            let chat = &chat_provider.requests()[0];
+            let settings = &settings_provider.requests()[0];
+            assert_eq!(chat.messages[0].content, settings.messages[0].content);
+            assert_eq!(
+                serde_json::to_string(&chat.tools).unwrap(),
+                serde_json::to_string(&settings.tools).unwrap()
+            );
+            let names: Vec<&str> = settings.tools.iter().map(|t| t.name.as_str()).collect();
+            if config.base_url.contains("groq") {
+                assert_eq!(
+                    names,
+                    vec![
+                        "agenda",
+                        "zoek",
+                        "cijfers",
+                        "plan_toevoegen",
+                        "plan_wijzig",
+                        "run"
+                    ]
+                );
+            } else {
+                assert_eq!(names.len(), 54);
+            }
+            let dynamic = settings
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "system" && m.content.contains("Test vanuit Instellingen"))
+                .unwrap();
+            assert!(dynamic.content.contains("NU:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_use_failed_retries_once_with_hint() {
+        let _guard = diag_guard();
+        let env = test_env("tool-use-failed");
+        let mut config = groq_config();
+        let provider = FakeProvider::new(vec![
+            Err(
+                "AI-fout (400): Tool call validation failed: attempted to call tool 'foo' which was not in request.tools (type=invalid_request_error, code=tool_use_failed)"
+                    .to_string(),
+            ),
+            text_result("Antwoord"),
+        ]);
+        let out = run_loop(
+            &env,
+            &provider,
+            &mut config,
+            vec![AiMessage::simple("user", "Vraag")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.content, "Antwoord");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let hint = requests[1]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "system")
+            .unwrap();
+        assert!(
+            hint.content.to_lowercase().contains("gebruik run"),
+            "{}",
+            hint.content
+        );
+
+        let mut config = groq_config();
+        let bad_args = FakeProvider::new(vec![
+            Err(
+                "AI-fout (400): invalid arguments: start must be a date (code=tool_use_failed)"
+                    .to_string(),
+            ),
+            text_result("ok"),
+        ]);
+        run_loop(
+            &env,
+            &bad_args,
+            &mut config,
+            vec![AiMessage::simple("user", "Vraag")],
+            None,
+        )
+        .await
+        .unwrap();
+        let bad_requests = bad_args.requests();
+        let hint = bad_requests[1]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "system")
+            .unwrap();
+        assert!(
+            hint.content.contains("start must be a date"),
+            "{}",
+            hint.content
+        );
+
+        let mut config = groq_config();
+        let always_fails = FakeProvider::new(vec![
+            Err("AI-fout (400): invalid arguments (code=tool_use_failed)".to_string()),
+            Err("AI-fout (400): invalid arguments (code=tool_use_failed)".to_string()),
+        ]);
+        let out = run_loop(
+            &env,
+            &always_fails,
+            &mut config,
+            vec![AiMessage::simple("user", "Vraag")],
+            None,
+        )
+        .await;
+        assert!(out.is_err());
+        assert_eq!(always_fails.requests().len(), 2);
+    }
+
+    #[test]
+    fn tool_use_failed_messages_name_the_problem() {
+        let unknown = tool_use_failed_retry_message(
+            "Tool 'x' was not in request.tools (tool_use_failed)",
+            false,
+            "compact",
+        );
+        assert!(unknown.to_lowercase().contains("gebruik run"));
+        let args = tool_use_failed_retry_message(
+            "invalid arguments for get_grades (tool_use_failed)",
+            false,
+            "full",
+        );
+        assert!(args.contains("invalid arguments for get_grades"));
+        assert!(!args.to_lowercase().contains("run"), "{}", args);
+        let compact_args = tool_use_failed_retry_message(
+            "invalid arguments for get_grades (tool_use_failed)",
+            false,
+            "compact",
+        );
+        assert!(compact_args.to_lowercase().contains("gebruik run"));
+        let closing = tool_use_failed_retry_message("whatever tool_use_failed", true, "compact");
+        assert!(closing.to_lowercase().contains("antwoord alleen in tekst"));
+    }
+
+    #[test]
+    fn cijfers_helpers_pick_current_year_and_filter_subject() {
+        let schoolyears = serde_json::json!({ "items": [
+            { "id": 1, "is_current": false },
+            { "id": 2, "is_current": true }
+        ]});
+        assert_eq!(pick_current_schoolyear_id(&schoolyears), Some(2));
+        assert_eq!(
+            pick_current_schoolyear_id(&serde_json::json!({ "items": [{ "id": "7" }] })),
+            Some(7)
+        );
+        let overview = serde_json::json!({
+            "vakken": [
+                { "vak": "Wiskunde", "gemiddelde": 7.5 },
+                { "vak": "Nederlands", "gemiddelde": 6.5 }
+            ],
+            "count": 2
+        });
+        let filtered = filter_grade_overview(&overview, "wis");
+        assert_eq!(filtered["count"], 1);
+        assert_eq!(filtered["vakken"][0]["vak"], "Wiskunde");
+        let none = filter_grade_overview(&overview, "biologie");
+        assert_eq!(none["count"], 0);
+        assert!(none["vakken"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cijfers_expansion_passes_vak_and_placeholders() {
+        let allowed: Vec<String> = tools::get_all_tool_defs()
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        match compact::expand_call(
+            "cijfers",
+            &serde_json::json!({ "vak": "wiskunde" }),
+            &allowed,
+        ) {
+            ExpandResult::Calls(calls) => {
+                assert_eq!(calls[0].name, "get_full_grade_overview");
+                assert_eq!(calls[0].args["schoolyear_id"], SCHOOLYEAR_PLACEHOLDER);
+                assert_eq!(calls[0].args["einde"], TODAY_PLACEHOLDER);
+                assert_eq!(calls[0].args["vak"], "wiskunde");
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn agenda_merge_returns_others_with_note() {
+        let outcomes = vec![
+            ExpandedOutcome {
+                name: "get_calendar_events".to_string(),
+                ok: true,
+                data: serde_json::json!({ "items": [{ "id": 1 }], "count": 1 }),
+                duplicate: false,
+            },
+            ExpandedOutcome {
+                name: "get_ai_schedule".to_string(),
+                ok: false,
+                data: serde_json::json!({ "error": "timeout" }),
+                duplicate: false,
+            },
+        ];
+        let allowed = vec![
+            "get_calendar_events".to_string(),
+            "get_ai_schedule".to_string(),
+        ];
+        let merged = aggregate_outcomes("agenda", &outcomes, &allowed);
+        assert!(merged.get("rooster").is_some());
+        let note = merged["opmerking"].as_str().unwrap();
+        assert!(note.contains("plan niet opgehaald: timeout"));
+        assert!(note.contains("huiswerk is uitgeschakeld"));
+    }
+
+    #[tokio::test]
+    async fn cijfers_trace_args_are_resolved_for_the_trace() {
+        let _guard = diag_guard();
+        use crate::client::TokenSet;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/leerlingen/1/aanmeldingen"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "Items": [
+                    { "Id": 1, "Naam": "2025-2026", "Van": "2025-08-01", "Tot": "2026-07-31", "IsActief": false },
+                    { "Id": 2, "Naam": "2026-2027", "Van": "2026-08-01", "Tot": "2027-07-31", "IsActief": true }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/personen/1/aanmeldingen/2/cijfers/cijferoverzichtvooraanmelding",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "CijferVakken": [
+                    { "Vak": { "Omschrijving": "Wiskunde", "Afkorting": "WI" }, "Gemiddelde": 7.5, "Cijfers": [] },
+                    { "Vak": { "Omschrijving": "Frans", "Afkorting": "FA" }, "Gemiddelde": 6.5, "Cijfers": [] }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut env = test_env("cijfers-trace");
+        let mut client = crate::client::MagisterClient::new();
+        client.token_set = Some(TokenSet {
+            access_token: "mock_access_token".to_string(),
+            id_token: "mock_id_token".to_string(),
+            refresh_token: "mock_refresh_token".to_string(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(3600),
+            api_endpoint: server.uri(),
+            person_id: Some(1),
+            account_uuid: None,
+        });
+        env.client = Arc::new(tokio::sync::Mutex::new(client));
+
+        let mut config = groq_config();
+        let provider = FakeProvider::new(vec![
+            tool_call_result("c1", "cijfers", serde_json::json!({ "vak": "wis" })),
+            text_result("Je hebt een 7,5 voor wiskunde."),
+        ]);
+        let out = run_loop(
+            &env,
+            &provider,
+            &mut config,
+            vec![AiMessage::simple(
+                "user",
+                "Wat is mijn cijfer voor wiskunde?",
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.trace.len(), 1);
+        let call = &out.trace[0].calls[0];
+        assert_eq!(call.name, "get_full_grade_overview");
+        assert_eq!(call.args["schoolyear_id"], 2);
+        assert_eq!(call.args["einde"], crate::ai::time::today_amsterdam());
+        let args_json = serde_json::to_string(&call.args).unwrap();
+        assert!(
+            !args_json.contains("{{"),
+            "unresolved placeholders: {args_json}"
+        );
+        let data = call.data.as_ref().expect("structured trace data");
+        assert_eq!(data["count"], 1);
+        assert_eq!(data["vakken"][0]["vak"], "Wiskunde");
     }
 }

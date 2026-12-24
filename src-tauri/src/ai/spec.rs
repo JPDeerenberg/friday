@@ -48,9 +48,6 @@ const PACK_SECTIONS: &[(&str, &str)] = &[
     ("search", "PACK_SEARCH"),
 ];
 
-/// Lite/core profiles send only these packs.
-pub const CORE_PACKS: &[&str] = &["plan", "tests"];
-
 fn tool_specs_static() -> &'static Vec<ToolSpec> {
     static SPECS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
     SPECS.get_or_init(|| {
@@ -163,20 +160,6 @@ pub fn render_tool_list(tools: &[(&str, &str)]) -> String {
         .join("\n")
 }
 
-pub struct PromptInput<'a> {
-    pub now: &'a str,
-    /// Formatted notes block, or None when disabled/unavailable.
-    pub notes: Option<&'a str>,
-    /// Page context text, or None when absent.
-    pub context: Option<&'a str>,
-    /// Rendered tool list, or None for the no-tools prompt.
-    pub tool_list: Option<&'a str>,
-    /// `core` | `packs` | `full`; None keeps the legacy full behavior.
-    pub prompt_mode: Option<&'a str>,
-    /// Pack keys for `packs` mode; None means all packs.
-    pub packs: Option<&'a [&'a str]>,
-}
-
 pub struct DynamicPromptInput<'a> {
     pub now: &'a str,
     /// Formatted notes block, or None when disabled/unavailable.
@@ -244,58 +227,6 @@ pub fn render_dynamic_block(input: &DynamicPromptInput) -> String {
     render_dynamic_with(prompt_sections(), input)
 }
 
-/// Legacy combined renderer kept until the loops switch to
-/// render_static_prompt + render_dynamic_block. Composes DYNAMIC with the old
-/// TOOLS/NO_TOOLS/pack selection so existing callers and tests keep working.
-pub fn render_prompt(sections: &PromptSections, input: &PromptInput) -> String {
-    let fill_tool_list = |template: &str| -> String {
-        template.replacen("{{TOOL_LIST}}", input.tool_list.unwrap_or(""), 1)
-    };
-    let dynamic = render_dynamic_with(
-        sections,
-        &DynamicPromptInput {
-            now: input.now,
-            notes: input.notes,
-            context: input.context,
-        },
-    );
-    let mode = input.prompt_mode.unwrap_or(if input.tool_list.is_some() {
-        "full"
-    } else {
-        "core"
-    });
-    let mut parts: Vec<String> = vec![sections.head.clone(), dynamic];
-    if let Some(list) = input.tool_list {
-        let _ = list;
-        if mode == "full" {
-            parts.push(fill_tool_list(&sections.tools));
-        }
-        let selected: Vec<String> = if mode == "core" {
-            CORE_PACKS.iter().map(|p| p.to_string()).collect()
-        } else if mode == "packs" {
-            input
-                .packs
-                .map(|p| p.iter().map(|s| s.to_string()).collect())
-                .unwrap_or_else(|| sections.packs.iter().map(|(k, _)| k.clone()).collect())
-        } else {
-            sections.packs.iter().map(|(k, _)| k.clone()).collect()
-        };
-        for pack in selected {
-            if let Some((_, body)) = sections.packs.iter().find(|(k, _)| *k == pack) {
-                parts.push(fill_tool_list(body));
-            }
-        }
-    } else {
-        parts.push(sections.no_tools.clone());
-    }
-    parts.push(sections.tail_shared.clone());
-    parts
-        .into_iter()
-        .filter(|p| !p.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,7 +268,7 @@ mod tests {
 
     #[test]
     fn render_modes_have_no_leftovers() {
-        let s = prompt_sections();
+        let sections = prompt_sections();
         let specs = tool_specs();
         let pairs: Vec<(&str, &str)> = specs
             .iter()
@@ -348,30 +279,29 @@ mod tests {
         for line in list.lines() {
             assert!(line.starts_with("- "));
         }
-        let full = render_prompt(
-            s,
-            &PromptInput {
+        let full = [
+            render_static_prompt("full"),
+            render_dynamic_block(&DynamicPromptInput {
                 now: "NU: ...",
                 notes: Some("<notities/>"),
                 context: Some("ctx"),
-                tool_list: Some(&list),
-                prompt_mode: None,
-                packs: None,
-            },
-        );
+            }),
+            list,
+        ]
+        .join("\n\n");
         assert!(!full.contains("{{"));
         assert!(!full.contains("SECTION:"));
-        let plain = render_prompt(
-            s,
-            &PromptInput {
+        let plain = [
+            sections.head.clone(),
+            render_dynamic_block(&DynamicPromptInput {
                 now: "NU: ...",
                 notes: None,
                 context: None,
-                tool_list: None,
-                prompt_mode: None,
-                packs: None,
-            },
-        );
+            }),
+            sections.no_tools.clone(),
+            sections.tail_shared.clone(),
+        ]
+        .join("\n\n");
         assert!(!plain.contains("{{"));
         assert!(plain.contains("geen directe toegang"));
     }
