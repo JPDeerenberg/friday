@@ -56,9 +56,7 @@ export const SECTION_NAMES = [
   "TAIL_SHARED",
 ] as const;
 
-export type PromptMode = "core" | "packs" | "full";
 export type PromptLayout = "full" | "compact";
-export const CORE_PACKS = ["plan", "tests"] as const;
 
 const MARKER_RE = /^<!-- SECTION:([A-Z_]+) -->$/;
 
@@ -120,20 +118,6 @@ export function getPromptSections(): PromptSections {
   return parsePromptSections(PROMPT_MD);
 }
 
-export interface PromptInput {
-  now: string;
-  /** Formatted notes block, or null when disabled/unavailable. */
-  notes: string | null;
-  /** Page context text, or null when absent. */
-  context: string | null;
-  /** Rendered tool list, or null for the no-tools prompt. */
-  toolList: string | null;
-  /** Profile prompt shape; omitted keeps the legacy `full` behavior. */
-  promptMode?: PromptMode;
-  /** Pack sections to include in `packs` mode; ignored in `core`/`full`. */
-  packs?: string[];
-}
-
 export interface DynamicPromptInput {
   now: string;
   /** Formatted notes block, or null when disabled/unavailable. */
@@ -181,45 +165,4 @@ export function renderDynamicBlock(
     .filter((p) => p.length > 0 && keep(p))
     .map(fill)
     .join("\n\n");
-}
-
-/**
- * Legacy combined renderer kept until the loops switch to
- * renderStaticPrompt + renderDynamicBlock. Composes DYNAMIC with the old
- * TOOLS/NO_TOOLS/pack selection so existing callers and tests keep working.
- */
-export function renderPrompt(
-  sections: PromptSections,
-  input: PromptInput,
-): string {
-  const fillToolList = (template: string): string =>
-    template.replace("{{TOOL_LIST}}", input.toolList ?? "");
-  const mode: PromptMode =
-    input.promptMode ?? (input.toolList !== null ? "full" : "core");
-  const parts: string[] = [
-    sections.head,
-    renderDynamicBlock(
-      { now: input.now, notes: input.notes, context: input.context },
-      sections,
-    ),
-  ];
-  if (input.toolList !== null) {
-    // Only `full` repeats descriptions in the prompt; schemas already carry
-    // them for the leaner profiles.
-    if (mode === "full") parts.push(fillToolList(sections.tools));
-    const selected =
-      mode === "core"
-        ? [...CORE_PACKS]
-        : mode === "packs"
-          ? (input.packs ?? Object.keys(sections.packs))
-          : Object.keys(sections.packs);
-    for (const pack of selected) {
-      const body = sections.packs[pack];
-      if (body) parts.push(fillToolList(body));
-    }
-  } else {
-    parts.push(sections.no_tools);
-  }
-  parts.push(sections.tail_shared);
-  return parts.filter((p) => p.trim().length > 0).join("\n\n");
 }

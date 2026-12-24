@@ -17,6 +17,7 @@ import {
   MAX_ROUNDS,
   runToolLoop,
   sanitizeHistory,
+  toolUseFailedHint,
   toolTimeoutMs,
   trimHistory,
   withToolTimeout,
@@ -755,4 +756,407 @@ test("chat receives attempt index and text deltas", async () => {
   assert.strictEqual(r.content, "done");
   assert.deepStrictEqual(attempts, [0]);
   assert.deepStrictEqual(deltas, ["tok"]);
+});
+
+// ─── WP6: compact expansion, merge, structured trace, tool_use_failed ───────
+
+test("compact run expands before write detection, staging and trace", async () => {
+  const executed: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const writeChecked: string[] = [];
+  const seen: LoopChatMessage[][] = [];
+  const payload = { status: "pending_user_confirmation", action_id: "a1" };
+  const out = await runToolLoop(
+    baseDeps({
+      allowedTools: ["send_message"],
+      offeredTools: ["run", "send_message"],
+      initialMessages: [{ role: "user", content: "stuur een bericht" }],
+      isWriteTool: (name) => {
+        writeChecked.push(name);
+        return name === "send_message";
+      },
+      chat: async (msgs) => {
+        seen.push(structuredClone(msgs));
+        if (msgs.some((m) => m.role === "tool"))
+          return { content: "klaar", toolCalls: [] };
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "r1",
+              name: "run",
+              arguments: {
+                tool: "send_message",
+                args: {
+                  subject: "Hallo",
+                  body: "Test",
+                  recipients: [{ id: 1 }],
+                },
+              },
+            },
+          ],
+        };
+      },
+      executeTool: async (name, args) => {
+        executed.push({ name, args });
+        return { ok: true, data: payload, staged: payload };
+      },
+      onBudgetAccount: (data) => ({ payload: data, budgetHit: false }),
+    }),
+  );
+  assert.strictEqual(out.content, "klaar");
+  assert.strictEqual(executed.length, 1);
+  assert.strictEqual(executed[0].name, "send_message");
+  assert.deepStrictEqual(executed[0].args, {
+    subject: "Hallo",
+    body: "Test",
+    recipients: [{ id: 1 }],
+  });
+  assert.ok(writeChecked.includes("send_message"));
+  assert.ok(!writeChecked.includes("run"), "write detection sees expanded name");
+  assert.strictEqual(out.staged.length, 1);
+  assert.deepStrictEqual(out.staged[0], payload);
+  // Assistant replay keeps original compact name/id; tool result is one
+  // formatted plain-text block under the same id/name.
+  const second = seen[1];
+  const assistant = second.find((m) => m.role === "assistant");
+  assert.deepStrictEqual(
+    assistant?.tool_calls?.map((c) => ({ id: c.id, name: c.name })),
+    [{ id: "r1", name: "run" }],
+  );
+  const toolMsgs = second.filter((m) => m.role === "tool");
+  assert.strictEqual(toolMsgs.length, 1);
+  assert.strictEqual(toolMsgs[0].tool_call_id, "r1");
+  assert.strictEqual(toolMsgs[0].name, "run");
+  assert.match(toolMsgs[0].content, /status: pending_user_confirmation/);
+  assert.ok(
+    !toolMsgs[0].content.trim().startsWith("{"),
+    "model-facing content is formatResult text, not raw JSON",
+  );
+  // Trace keeps expanded tool + structured payload.
+  assert.strictEqual(out.trace[0].calls[0].name, "send_message");
+  assert.deepStrictEqual(out.trace[0].calls[0].data, payload);
+});
+
+test("compact agenda merges results into one tool message and notes disabled parts", async () => {
+  const seen: LoopChatMessage[][] = [];
+  const out = await runToolLoop(
+    baseDeps({
+      allowedTools: ["get_calendar_events", "get_assignments"],
+      offeredTools: ["agenda", "zoek", "cijfers", "plan_toevoegen", "plan_wijzig", "run"],
+      initialMessages: [{ role: "user", content: "wat heb ik deze week?" }],
+      chat: async (msgs) => {
+        seen.push(structuredClone(msgs));
+        if (msgs.some((m) => m.role === "tool"))
+          return { content: "gedaan", toolCalls: [] };
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "a1",
+              name: "agenda",
+              arguments: { start: "2026-10-05", end: "2026-10-06" },
+            },
+          ],
+        };
+      },
+      executeTool: async (name) => ({
+        ok: true,
+        data: name === "get_calendar_events" ? { items: [1] } : { items: [2] },
+      }),
+    }),
+  );
+  assert.strictEqual(out.content, "gedaan");
+  const toolMsgs = seen[1].filter((m) => m.role === "tool");
+  assert.strictEqual(toolMsgs.length, 1);
+  assert.strictEqual(toolMsgs[0].tool_call_id, "a1");
+  assert.strictEqual(toolMsgs[0].name, "agenda");
+  assert.match(toolMsgs[0].content, /get_calendar_events/);
+  assert.match(toolMsgs[0].content, /get_assignments/);
+  assert.match(toolMsgs[0].content, /Niet ingeschakeld: get_ai_schedule/);
+  assert.strictEqual(out.trace[0].calls.length, 2);
+  assert.deepStrictEqual(
+    out.trace[0].calls.map((c) => c.name),
+    ["get_calendar_events", "get_assignments"],
+  );
+  assert.deepStrictEqual(out.trace[0].calls[0].data, { items: [1] });
+});
+
+test("compact agenda returns successful parts plus note when one fails", async () => {
+  const seen: LoopChatMessage[][] = [];
+  const out = await runToolLoop(
+    baseDeps({
+      allowedTools: ["get_calendar_events", "get_ai_schedule", "get_assignments"],
+      initialMessages: [{ role: "user", content: "agenda" }],
+      chat: async (msgs) => {
+        seen.push(structuredClone(msgs));
+        if (msgs.some((m) => m.role === "tool"))
+          return { content: "ok", toolCalls: [] };
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "a1",
+              name: "agenda",
+              arguments: { start: "2026-10-05", end: "2026-10-06" },
+            },
+          ],
+        };
+      },
+      executeTool: async (name) =>
+        name === "get_ai_schedule"
+          ? { ok: false, data: null, error: "plan kapot" }
+          : { ok: true, data: { items: [name] } },
+    }),
+  );
+  const content = String(
+    seen[1].find((m) => m.role === "tool")?.content ?? "",
+  );
+  assert.match(content, /get_calendar_events/);
+  assert.match(content, /get_assignments/);
+  assert.match(content, /get_ai_schedule mislukt/);
+  assert.match(content, /plan kapot/);
+});
+
+test("refuses unknown/disabled compact targets before execution", async () => {
+  let executed = 0;
+  const seen: LoopChatMessage[][] = [];
+  const out = await runToolLoop(
+    baseDeps({
+      allowedTools: ["get_calendar_events"],
+      offeredTools: ["run", "agenda"],
+      initialMessages: [{ role: "user", content: "x" }],
+      chat: async (msgs) => {
+        seen.push(structuredClone(msgs));
+        if (msgs.some((m) => m.role === "tool"))
+          return { content: "klaar", toolCalls: [] };
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "r1",
+              name: "run",
+              arguments: { tool: "append_note", args: { text: "x" } },
+            },
+          ],
+        };
+      },
+      executeTool: async () => {
+        executed += 1;
+        return { ok: true, data: {} };
+      },
+    }),
+  );
+  assert.strictEqual(executed, 0);
+  assert.strictEqual(out.content, "klaar");
+  const content = String(
+    seen[1].find((m) => m.role === "tool")?.content ?? "",
+  );
+  assert.match(content, /niet ingeschakeld/);
+});
+
+test("tool_use_failed retries once with a Dutch system hint", async () => {
+  let calls = 0;
+  const seen: LoopChatMessage[][] = [];
+  const out = await runToolLoop(
+    baseDeps({
+      allowedTools: ["send_message", "run"],
+      offeredTools: ["run", "send_message"],
+      chat: async (msgs) => {
+        calls += 1;
+        seen.push(structuredClone(msgs));
+        if (calls === 1) {
+          throw new StatusError(
+            400,
+            "HTTP 400 Tool call validation failed (tool_use_failed): attempted unknown tool 'onbekend'",
+          );
+        }
+        return { content: "hersteld", toolCalls: [] };
+      },
+    }),
+  );
+  assert.strictEqual(out.content, "hersteld");
+  assert.strictEqual(calls, 2);
+  const hint = seen[1].filter((m) => m.role === "system").at(-1);
+  assert.match(String(hint?.content ?? ""), /gebruik run/);
+});
+
+test("tool_use_failed bad arguments hint names the error", () => {
+  const hint = toolUseFailedHint(
+    new Error(
+      "HTTP 400 Tool call validation failed (tool_use_failed): invalid arguments, missing start",
+    ),
+    { closing: false, offeredTools: ["agenda", "run"] },
+  );
+  assert.match(hint, /invalid arguments/);
+  assert.match(hint, /gebruik run/);
+});
+
+test("tool_use_failed on the closing call asks for plain text once", async () => {
+  let closingCalls = 0;
+  const closingSeen: LoopChatMessage[][] = [];
+  const out = await runToolLoop(
+    baseDeps({
+      maxRounds: 1,
+      allowedTools: ["send_message"],
+      initialMessages: [{ role: "user", content: "x" }],
+      chat: async (msgs, opts) => {
+        if (opts.toolsEnabled) {
+          return {
+            content: "",
+            toolCalls: [
+              { id: "1", name: "send_message", arguments: { x: 1 } },
+            ],
+          };
+        }
+        closingCalls += 1;
+        closingSeen.push(structuredClone(msgs));
+        if (closingCalls === 1) {
+          throw new StatusError(
+            400,
+            "HTTP 400 (tool_use_failed): model tried to call a tool",
+          );
+        }
+        return { content: "Alleen tekst", toolCalls: [] };
+      },
+      executeTool: async () => ({ ok: true, data: {} }),
+    }),
+  );
+  assert.strictEqual(out.content, "Alleen tekst");
+  assert.strictEqual(closingCalls, 2);
+  const hint = closingSeen[1].filter((m) => m.role === "system").at(-1);
+  assert.match(String(hint?.content ?? ""), /antwoord alleen in tekst/);
+});
+
+test("tool_use_failed schema mismatch echoes arguments instead of calling it unknown tool", () => {
+  const raw =
+    'Tool call validation failed: parameters for tool get_calendar_events did not match schema: {"required":["start","end"]} (tool_use_failed)';
+  const hint = toolUseFailedHint(new Error(raw), {
+    closing: false,
+    offeredTools: ["get_calendar_events", "run"],
+  });
+  assert.match(hint, /ongeldige argumenten/);
+  assert.match(hint, /did not match schema/);
+  assert.match(hint, /required/);
+  assert.doesNotMatch(hint, /onbekende tool/i);
+
+  const unknown = toolUseFailedHint(
+    new Error(
+      "Tool call validation failed: attempted to call tool 'foo' which was not in request.tools (tool_use_failed)",
+    ),
+    { closing: false, offeredTools: ["get_calendar_events", "run"] },
+  );
+  assert.match(unknown, /onbekende tool/i);
+  assert.match(unknown, /gebruik run/);
+});
+
+test("fuzzy real tool name resolves like desktop and replay keeps original call name", async () => {
+  const executed: string[] = [];
+  const seen: LoopChatMessage[][] = [];
+  const out = await runToolLoop(
+    baseDeps({
+      allowedTools: ["get_calendar_events", "get_grades"],
+      knownTools: ["get_calendar_events", "get_grades"],
+      offeredTools: ["get_calendar_events", "get_grades"],
+      initialMessages: [{ role: "user", content: "wat heb ik morgen?" }],
+      chat: async (msgs) => {
+        seen.push(structuredClone(msgs));
+        if (msgs.some((m) => m.role === "tool"))
+          return { content: "klaar", toolCalls: [] };
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "c1",
+              name: "get_calender_events",
+              arguments: { start: "2026-10-05", end: "2026-10-05" },
+            },
+          ],
+        };
+      },
+      executeTool: async (name) => {
+        executed.push(name);
+        return { ok: true, data: { items: [] } };
+      },
+    }),
+  );
+  assert.strictEqual(out.content, "klaar");
+  assert.deepStrictEqual(executed, ["get_calendar_events"]);
+  const assistant = seen[1].find((m) => m.role === "assistant");
+  assert.strictEqual(assistant?.tool_calls?.[0].id, "c1");
+  assert.strictEqual(
+    assistant?.tool_calls?.[0].name,
+    "get_calender_events",
+    "replay preserves the model's original call name",
+  );
+  const toolMsg = seen[1].find((m) => m.role === "tool");
+  assert.strictEqual(toolMsg?.name, "get_calender_events");
+  assert.strictEqual(out.trace[0].calls[0].name, "get_calendar_events");
+});
+
+test("maxRounds callback picks up a downgrade to lite mid-turn", async () => {
+  let limit = 12;
+  let toolRounds = 0;
+  let closingCalls = 0;
+  const out = await runToolLoop(
+    baseDeps({
+      maxRounds: () => limit,
+      chat: async (_msgs, opts) => {
+        if (!opts.toolsEnabled) {
+          closingCalls += 1;
+          return { content: "afgerond", toolCalls: [] };
+        }
+        toolRounds += 1;
+        if (toolRounds === 1) limit = 8;
+        return {
+          content: "",
+          toolCalls: [
+            { id: String(toolRounds), name: "get_grades", arguments: {} },
+          ],
+        };
+      },
+      executeTool: async () => ({ ok: true, data: { items: [] } }),
+    }),
+  );
+  assert.strictEqual(toolRounds, 8);
+  assert.strictEqual(closingCalls, 1);
+  assert.strictEqual(out.roundsUsed, 8);
+  assert.strictEqual(out.content, "afgerond");
+});
+
+test("trace uses executor-resolved args when executeTool returns them", async () => {
+  const out = await runToolLoop(
+    baseDeps({
+      allowedTools: ["get_full_grade_overview"],
+      initialMessages: [{ role: "user", content: "cijfers" }],
+      chat: async (msgs) => {
+        if (msgs.some((m) => m.role === "tool"))
+          return { content: "klaar", toolCalls: [] };
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "g1",
+              name: "get_full_grade_overview",
+              arguments: {
+                schoolyear_id: "{{schoolyear_id}}",
+                einde: "{{today}}",
+                vak: "wis",
+              },
+            },
+          ],
+        };
+      },
+      executeTool: async (_name, args) => ({
+        ok: true,
+        data: { vakken: [] },
+        args: { ...args, schoolyear_id: 99, einde: "2026-10-02" },
+      }),
+    }),
+  );
+  assert.strictEqual(out.content, "klaar");
+  assert.deepStrictEqual(out.trace[0].calls[0].args, {
+    schoolyear_id: 99,
+    einde: "2026-10-02",
+    vak: "wis",
+  });
 });

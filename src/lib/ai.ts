@@ -17,21 +17,30 @@ import {
   executeWebTool,
 } from "./web-ai-tools.ts";
 import { loadSettings } from "./stores.ts";
-import { formatNowBlock } from "./ai-time.ts";
+import { formatNowBlock, todayAmsterdam } from "./ai-time.ts";
 import { loadGradeRevealState } from "./grade-reveal.ts";
 import { formatNotesBlock, getNotes, type NotesPrompt } from "./ai-notes.ts";
 import {
   getPromptSections,
   getToolsSpec,
-  renderPrompt,
+  renderDynamicBlock,
+  renderStaticPrompt,
   renderToolList,
+  type PromptLayout,
 } from "./ai-spec.ts";
 import { TurnBudget, estimateTokens } from "./ai-budget.ts";
-import { routePacks } from "./ai-router.ts";
-import { repairToolArgs, resolveToolName, toolRepairHint } from "./ai-args.ts";
+import { repairToolArgs } from "./ai-args.ts";
+import {
+  SCHOOLYEAR_PLACEHOLDER,
+  TODAY_PLACEHOLDER,
+  compactToolDefs,
+} from "./ai-compact.ts";
+import { formatResult } from "./ai-format.ts";
 import {
   downgrade,
   pickProfile,
+  profileForLayout,
+  toolLayout,
   type AiMode,
   type AiProfile,
 } from "./ai-profile.ts";
@@ -420,13 +429,22 @@ export async function aiChat(
 ): Promise<string> {
   if (isWeb()) {
     const cfg = await requireWebAi();
-    const profile = pickProfile(cfg.provider, cfg.model, cfg.aiMode);
+    const chosen = pickProfile(cfg.provider, cfg.model, cfg.aiMode);
+    const layout = toolLayout(cfg.provider, cfg.baseUrl, chosen.name);
+    const profile = profileForLayout(chosen, layout);
     const { prompt: notes } = await notesPromptFor(
       cfg.notesUseInChats,
       cfg.notesAiCanEdit,
     );
     const diagStart = Date.now();
-    const systemPrompt = buildWebSystemPrompt(pageContext, false, notes);
+    const turnAt = new Date();
+    const systemPrompt = buildWebStaticPrompt(layout, false);
+    const dynamicBlock = buildWebDynamicBlock(pageContext, notes, turnAt);
+    const turnMessages = withDynamicBlock(
+      messages.map((m) => ({ role: m.role, content: m.content })),
+      dynamicBlock,
+    );
+    const estSystem = estimateTokens(`${systemPrompt}\n${dynamicBlock}`);
     try {
       const request: WebAiChatRequest = {
         provider: cfg.provider,
@@ -438,7 +456,10 @@ export async function aiChat(
         parallelToolCalls: profile.parallelToolCalls,
         inputTargetTokens: profile.inputTargetTokens,
         chatId,
-        messages: [{ role: "system", content: systemPrompt }, ...messages],
+        messages: [
+          { role: "system", content: systemPrompt },
+          ...turnMessages,
+        ],
         tools: [],
       };
       const out = await webBackend().aiProxyStreamChat(request, {
@@ -452,7 +473,7 @@ export async function aiChat(
         status: "ok",
         durationMs: Date.now() - diagStart,
         profile: profile.name,
-        estTokensSystem: estimateTokens(systemPrompt),
+        estTokensSystem: estSystem,
         estTokensTools: 0,
         estTokensHistory: estimateTokens(
           messages.map((m) => m.content).join("\n"),
@@ -474,7 +495,7 @@ export async function aiChat(
         messageShape: ["system", ...messages.map((m) => shapeOfMessage(m))],
         providerType: providerTypeOf(e),
         profile: profile.name,
-        estTokensSystem: estimateTokens(systemPrompt),
+        estTokensSystem: estSystem,
         estTokensHistory: estimateTokens(
           messages.map((m) => m.content).join("\n"),
         ),
@@ -629,7 +650,12 @@ export async function aiPageInsight(
           ? `Pagina: Cijfers\nData: ${dataJson}\nVraag: ${query}`
           : `Pagina: ${page}\nData: ${dataJson}\nVraag: ${query}`;
     const cfg = await requireWebAi();
-    const profile = pickProfile(cfg.provider, cfg.model, cfg.aiMode);
+    const chosen = pickProfile(cfg.provider, cfg.model, cfg.aiMode);
+    const layout = toolLayout(cfg.provider, cfg.baseUrl, chosen.name);
+    const profile = profileForLayout(chosen, layout);
+    const turnAt = new Date();
+    const systemPrompt = buildWebStaticPrompt(layout, false);
+    const dynamicBlock = buildWebDynamicBlock(pageContext, null, turnAt);
     const request: WebAiChatRequest = {
       provider: cfg.provider,
       baseUrl: cfg.baseUrl,
@@ -640,8 +666,8 @@ export async function aiPageInsight(
       parallelToolCalls: profile.parallelToolCalls,
       inputTargetTokens: profile.inputTargetTokens,
       messages: [
-        { role: "system", content: buildWebSystemPrompt(pageContext, false) },
-        { role: "user", content: query },
+        { role: "system", content: systemPrompt },
+        ...withDynamicBlock([{ role: "user", content: query }], dynamicBlock),
       ],
       tools: [],
     };
@@ -743,29 +769,26 @@ async function requireWebAi() {
   return cfg;
 }
 
-/**
- * Web twin of `build_school_context_system_prompt` (ai_client.rs).
- *
- * Single source of truth: `shared/ai-spec/prompt.nl.md`, rendered with the
- * same section order as desktop. `toolDefs` carries the settings-filtered
- * defs offered to the provider (defaults to the full spec); listed tools
- * always match offered tools.
- */
-export function buildWebSystemPrompt(
-  pageContext: string | undefined,
-  toolsEnabled: boolean,
-  notes?: NotesPrompt | null,
-  toolDefs?: Array<{ name: string; description: string }>,
-  profile?: AiProfile,
-  packs?: string[],
+/** Static system prompt for a layout; no date, time or per-turn input. */
+export function buildWebStaticPrompt(
+  layout: PromptLayout,
+  toolsEnabled: boolean = true,
 ): string {
-  // NOW block is rebuilt on every call so "vandaag" is never stale.
+  if (toolsEnabled) return renderStaticPrompt(layout);
   const sections = getPromptSections();
-  const list = toolsEnabled
-    ? renderToolList(toolDefs ?? getToolsSpec().tools)
-    : null;
-  return renderPrompt(sections, {
-    now: formatNowBlock(),
+  return [sections.head, sections.no_tools, sections.tail_shared]
+    .filter((p) => p.trim().length > 0)
+    .join("\n\n");
+}
+
+/** Per-turn dynamic block: NOW sentence, notes and screen context. */
+export function buildWebDynamicBlock(
+  pageContext: string | undefined,
+  notes?: NotesPrompt | null,
+  at: Date = new Date(),
+): string {
+  return renderDynamicBlock({
+    now: formatNowBlock(at),
     notes: notes
       ? formatNotesBlock(
           notes.content,
@@ -775,14 +798,148 @@ export function buildWebSystemPrompt(
         )
       : null,
     context: pageContext || null,
-    toolList: list,
-    promptMode: profile?.prompt,
-    packs,
   });
 }
 
+/** Insert the per-turn dynamic system block before the newest user message. */
+function withDynamicBlock<T extends { role: string; content: string }>(
+  messages: T[],
+  block: string,
+): T[] {
+  const out = [...messages];
+  if (!block) return out;
+  let at = -1;
+  for (let i = out.length - 1; i >= 0; i--) {
+    if (out[i].role === "user") {
+      at = i;
+      break;
+    }
+  }
+  const msg = { role: "system", content: block } as T;
+  if (at >= 0) out.splice(at, 0, msg);
+  else out.push(msg);
+  return out;
+}
+
+export interface WebToolPolicy {
+  layout: PromptLayout;
+  profile: AiProfile;
+  allowedDefs: Array<{
+    name: string;
+    pack?: string;
+    description: string;
+    parameters: unknown;
+  }>;
+  tools: Array<{
+    name: string;
+    description: string;
+    parameters: unknown;
+    pack?: string;
+  }>;
+}
+
 /**
- * Browser twin of desktop `ai_chat_with_tools`: up to 5 rounds of
+ * Tool selection + profile/layout for one web turn. `full` offers every tool
+ * the settings allow; `compact` offers the six compact tools. No pack routing.
+ */
+export function webToolPolicy(
+  config: {
+    provider: string;
+    baseUrl: string;
+    model: string;
+    aiMode?: AiMode;
+  },
+  notes: { enabled: boolean; writable: boolean },
+  overrideProfile?: AiProfile,
+): WebToolPolicy {
+  const chosen =
+    overrideProfile ??
+    pickProfile(config.provider, config.model, config.aiMode ?? "auto");
+  const layout = toolLayout(config.provider, config.baseUrl, chosen.name);
+  const profile = profileForLayout(chosen, layout);
+  const allowedDefs = WEB_TOOL_DEFS.filter(
+    (t) => notes.enabled || !NOTES_TOOLS.includes(t.name),
+  ).filter((t) => notes.writable || !NOTES_WRITE_TOOLS.includes(t.name));
+  const tools =
+    layout === "compact"
+      ? compactToolDefs(allowedDefs).map((d) => ({
+          name: d.name,
+          description: d.description,
+          parameters: d.parameters,
+        }))
+      : allowedDefs.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+          pack: t.pack,
+        }));
+  return { layout, profile, allowedDefs, tools };
+}
+
+function foldVak(s: string): string {
+  return s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+/** Filter a grade overview payload on the optional `vak` argument. */
+export function filterGradeOverviewByVak(
+  data: unknown,
+  vak: string | undefined,
+): unknown {
+  const query = foldVak(vak ?? "");
+  if (!query) return data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+  const obj = data as Record<string, unknown>;
+  const list = Array.isArray(obj["vakken"]) ? obj["vakken"] : null;
+  if (!list) return data;
+  const filtered = list.filter((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const name = foldVak(String((item as Record<string, unknown>)["vak"] ?? ""));
+    if (!name) return false;
+    return name.includes(query) || query.includes(name);
+  });
+  const out: Record<string, unknown> = {
+    ...obj,
+    vakken: filtered,
+    count: filtered.length,
+  };
+  if (filtered.length === 0) {
+    out["hint"] = `Geen cijfers gevonden voor vak '${vak ?? ""}'.`;
+  }
+  return out;
+}
+
+/**
+ * Legacy combined prompt helper (kept for callers/tests that render one
+ * string). The loops use buildWebStaticPrompt + buildWebDynamicBlock as two
+ * separate system messages; this never inserts a date into the static part.
+ */
+export function buildWebSystemPrompt(
+  pageContext: string | undefined,
+  toolsEnabled: boolean,
+  notes?: NotesPrompt | null,
+  toolDefs?: Array<{ name: string; description: string }>,
+  profile?: AiProfile,
+  _packs?: string[],
+): string {
+  const layout: PromptLayout =
+    profile?.name === "lite" ? "compact" : "full";
+  const parts = [buildWebStaticPrompt(layout, toolsEnabled)];
+  if (toolsEnabled) {
+    parts.push(
+      `Tools:\n${renderToolList(toolDefs ?? getToolsSpec().tools)}`,
+    );
+  }
+  const dynamic = buildWebDynamicBlock(pageContext, notes);
+  if (dynamic) parts.push(dynamic);
+  return parts.join("\n\n");
+}
+
+/**
+ * Browser twin of desktop `ai_chat_with_tools`: up to N rounds of
  * chat → execute tools locally via Tier-B → feed results back.
  * Write tools stage pending actions; nothing with side effects runs
  * without the user tapping confirm (same contract as desktop).
@@ -796,10 +953,9 @@ async function webChatWithToolsLoop(
   chatId?: string,
 ): Promise<AiChatWithToolsResult> {
   const cfg = await requireWebAi();
-  let profile = pickProfile(cfg.provider, cfg.model, cfg.aiMode);
   const tokens = await loadWebSession();
   if (!tokens) throw new Error("Niet ingelogd.");
-  const be = webBackend();
+  const backend = webBackend();
   const proxyBase = {
     provider: cfg.provider,
     baseUrl: cfg.baseUrl,
@@ -808,21 +964,23 @@ async function webChatWithToolsLoop(
     chatId,
   };
   const notes = await notesPromptFor(cfg.notesUseInChats, cfg.notesAiCanEdit);
-  const lastUser =
-    [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
-  const packs = routePacks(lastUser, pageContext, [], profile.maxTools);
-  const packSet = new Set<string>(packs);
-  const tools = WEB_TOOL_DEFS.filter((t) => packSet.has(t.pack))
-    .filter((t) => notes.enabled || !NOTES_TOOLS.includes(t.name))
-    .filter((t) => notes.writable || !NOTES_WRITE_TOOLS.includes(t.name))
-    .map((t) => ({
-      name: t.name,
-      pack: t.pack,
-      description: t.description as string,
-      parameters: t.parameters,
-    }));
+  const notesAccess = { enabled: notes.enabled, writable: notes.writable };
+  let policy = webToolPolicy(cfg, notesAccess);
+  let tools = policy.tools;
+  let profile = policy.profile;
+  let layout = policy.layout;
+  let staticPrompt = buildWebStaticPrompt(layout, true);
+  const offeredToolNames = tools.map((t) => t.name);
+  // Compute NOW once per turn, not per round.
+  const turnAt = new Date();
+  const turnToday = todayAmsterdam(turnAt);
+  const dynamicBlock = buildWebDynamicBlock(pageContext, notes.prompt, turnAt);
+  const initialMessages = withDynamicBlock(
+    messages.map((m) => ({ role: m.role, content: m.content })),
+    dynamicBlock,
+  );
   // Phase 3 budget: all successful tool payloads of this turn counted together.
-  const budget = new TurnBudget(
+  let budget = new TurnBudget(
     profile.turnMaxChars,
     profile.toolResultMaxChars,
   );
@@ -832,33 +990,69 @@ async function webChatWithToolsLoop(
   // Diagnostics (item 12): per-turn metadata only.
   const diagStart = Date.now();
   const diagTools: string[] = [];
-  const systemPrompt = buildWebSystemPrompt(
-    pageContext,
-    true,
-    notes.prompt,
-    tools.map((t) => ({
-      name: t.name,
-      description: t.description as string,
-    })),
-    profile,
-    packs,
-  );
-  const diagPacks = packs;
-  const diagMeta = {
-    profile: profile.name,
-    estTokensSystem: estimateTokens(systemPrompt),
-    estTokensTools: estimateTokens(JSON.stringify(tools)),
-    estTokensHistory: estimateTokens(messages.map((m) => m.content).join("\n")),
-    nTools: tools.length,
-    packs: diagPacks,
+  let schoolyearPromise: Promise<number> | null = null;
+  const toolCtx = { be: sessionTierA(), tokens, personId };
+
+  const resolveCurrentSchoolyear = async (): Promise<number> => {
+    const r = await executeWebTool(toolCtx, "get_schoolyears", {});
+    if (!r.success) {
+      throw new Error(r.error ?? "Schooljaar ophalen mislukt.");
+    }
+    const data = r.data as { items?: unknown[] } | null;
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const rec = (v: unknown): Record<string, unknown> | null =>
+      v && typeof v === "object" && !Array.isArray(v)
+        ? (v as Record<string, unknown>)
+        : null;
+    const current =
+      items.find(
+        (x) => rec(x)?.["is_current"] === true && rec(x)?.["id"] != null,
+      ) ?? items.find((x) => rec(x)?.["id"] != null);
+    const id = current ? rec(current)?.["id"] : undefined;
+    const num = typeof id === "number" ? id : Number(id);
+    if (!Number.isFinite(num)) {
+      throw new Error("Geen geldig current schooljaar gevonden.");
+    }
+    return num;
   };
 
+  const resolveToolArgs = async (
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    let out = args;
+    for (const [key, value] of Object.entries(args)) {
+      if (value === TODAY_PLACEHOLDER) {
+        if (out === args) out = { ...args };
+        out[key] = turnToday;
+      } else if (value === SCHOOLYEAR_PLACEHOLDER) {
+        schoolyearPromise ??= resolveCurrentSchoolyear();
+        const id = await schoolyearPromise;
+        if (out === args) out = { ...args };
+        out[key] = id;
+      }
+    }
+    return out;
+  };
+
+  const diagMeta = () => ({
+    profile: profile.name,
+    estTokensSystem: estimateTokens(`${staticPrompt}\n${dynamicBlock}`),
+    estTokensTools: estimateTokens(JSON.stringify(tools)),
+    estTokensHistory: estimateTokens(
+      messages.map((m) => m.content).join("\n"),
+    ),
+    nTools: tools.length,
+    packs: [] as string[],
+  });
+
   const out = await runToolLoop({
-    systemPrompt,
-    initialMessages: messages.map((m) => ({
-      role: m.role,
-      content: m.content,
-    })),
+    systemPrompt: staticPrompt,
+    initialMessages,
+    allowedTools: policy.allowedDefs.map((t) => t.name),
+    knownTools: WEB_TOOL_DEFS.map((t) => t.name),
+    offeredTools: offeredToolNames,
+    formatToolResult: (value) =>
+      formatResult(value, profile.toolResultMaxChars),
     chat: async (msgs, opts) => {
       for (let attempt = 0; ; attempt++) {
         try {
@@ -871,7 +1065,7 @@ async function webChatWithToolsLoop(
             parallelToolCalls: profile.parallelToolCalls,
             inputTargetTokens: profile.inputTargetTokens,
           };
-          const res = await be.aiProxyStreamChat(request, {
+          const res = await backend.aiProxyStreamChat(request, {
             signal: opts.signal,
             onText: (delta) => opts.onTextDelta?.(delta),
           });
@@ -889,47 +1083,73 @@ async function webChatWithToolsLoop(
             (info.kind === "rate_limited" &&
               /token|tpm|per minuut|per minute|too large/i.test(text));
           if (!oversize || profile.name === "lite" || attempt > 0) throw e;
-          profile = downgrade(profile);
+          const nextChosen = downgrade(profile);
+          if (nextChosen.name === profile.name) throw e;
+          policy = webToolPolicy(cfg, notesAccess, nextChosen);
+          profile = policy.profile;
+          layout = policy.layout;
+          tools = policy.tools;
+          offeredToolNames.splice(
+            0,
+            offeredToolNames.length,
+            ...tools.map((t) => t.name),
+          );
+          staticPrompt = buildWebStaticPrompt(layout, true);
+          budget = new TurnBudget(
+            profile.turnMaxChars,
+            profile.toolResultMaxChars,
+          );
+          if (msgs.length > 0 && msgs[0].role === "system") {
+            msgs[0] = { ...msgs[0], content: staticPrompt };
+          }
           hooks?.onNotice?.(
             "Ik schakel over naar zuinige modus omdat dit model weinig ruimte heeft.",
           );
         }
       }
     },
-    executeTool: async (name, args) => {
-      // Repair sloppy small-model calls before dispatch (T3.7).
-      const resolved = resolveToolName(
-        name,
-        WEB_TOOL_DEFS.map((t) => t.name),
-      );
-      if (!resolved) {
-        const error = toolRepairHint(
-          name,
-          "deze tool bestaat niet. Kies een tool uit de lijst.",
-        );
-        return { ok: false, data: { error, hint: error }, error };
-      }
-      const def = WEB_TOOL_DEFS.find((t) => t.name === resolved.name);
-      const repaired = repairToolArgs(args, def?.parameters);
-      name = resolved.name;
-      args = repaired.args;
-      if (!resolved.corrected && !diagTools.includes(name))
-        diagTools.push(name);
+    executeTool: async (name, rawArgs) => {
+      const def = WEB_TOOL_DEFS.find((t) => t.name === name);
+      const repaired = repairToolArgs(rawArgs, def?.parameters);
+      const args = repaired.args;
+      if (!diagTools.includes(name)) diagTools.push(name);
       // Bulk cap: max 10 AI plan item writes per turn, counted on attempts.
       if (PLAN_WRITE_TOOLS.includes(name)) {
         if (planWrites >= MAX_PLAN_WRITES_PER_TURN) {
           const error =
             `Limiet planwijzigingen bereikt (max ${MAX_PLAN_WRITES_PER_TURN} per beurt). ` +
             "Vat samen wat je hebt gedaan en vraag de gebruiker welke wijzigingen eerst moeten.";
-          return { ok: false, data: { error, retryable: false }, error };
+          return {
+            ok: false,
+            data: { error, retryable: false },
+            error,
+            args,
+          };
         }
         planWrites += 1;
       }
-      const r = await executeWebTool(
-        { be: sessionTierA(), tokens, personId },
-        name,
-        args,
-      );
+      let resolvedArgs: Record<string, unknown>;
+      try {
+        resolvedArgs = await resolveToolArgs(args);
+      } catch (e) {
+        const error = e instanceof Error ? e.message : String(e);
+        return {
+          ok: false,
+          data: { error, retryable: false },
+          error,
+          args,
+        };
+      }
+      let r = await executeWebTool(toolCtx, name, resolvedArgs);
+      const vakArg = resolvedArgs["vak"];
+      if (
+        r.success &&
+        name === "get_full_grade_overview" &&
+        typeof vakArg === "string" &&
+        vakArg.trim()
+      ) {
+        r = { ...r, data: filterGradeOverviewByVak(r.data, vakArg) };
+      }
       const data = r.data as Record<string, unknown> | null;
       const staged =
         r.success && data && data["status"] === "pending_user_confirmation"
@@ -946,6 +1166,7 @@ async function webChatWithToolsLoop(
         data: r.data,
         error: r.error ?? undefined,
         staged,
+        args: resolvedArgs,
       };
     },
     isWriteTool: (name) =>
@@ -967,7 +1188,7 @@ async function webChatWithToolsLoop(
       hooks?.onNotice?.(
         `Wachten op het tokenlimiet van de provider (${Math.max(1, Math.round(ms / 1000))} s)…`,
       ),
-    maxRounds: profile.maxRounds,
+    maxRounds: () => profile.maxRounds,
     signal,
   }).then(
     (out) => {
@@ -978,7 +1199,7 @@ async function webChatWithToolsLoop(
         status: out.stopped ? "stopped" : "ok",
         durationMs: Date.now() - diagStart,
         toolNames: diagTools,
-        ...diagMeta,
+        ...diagMeta(),
       });
       return out;
     },
@@ -995,7 +1216,7 @@ async function webChatWithToolsLoop(
         // 4xx shape logging: roles + counts only, never content/keys.
         messageShape: ["system", ...messages.map((m) => shapeOfMessage(m))],
         providerType: providerTypeOf(e),
-        ...diagMeta,
+        ...diagMeta(),
       });
       throw e;
     },

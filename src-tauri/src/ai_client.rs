@@ -39,34 +39,45 @@ pub async fn list_models(config: &AiConfig) -> Result<Vec<String>, String> {
     provider.list_models(config).await
 }
 
-/// Build the system prompt with school context.
-/// `tools` carries the settings-filtered defs offered to the provider
-/// (None = no-tools prompt); the same list is rendered, so offered and
-/// listed tools can never diverge.
-/// `notes` injects the AI-Geheugen block (None when disabled/unavailable).
-///
-/// Single source of truth: `shared/ai-spec/prompt.nl.md`, rendered with the
-/// same section order as the web twin (`src/lib/ai.ts`).
-pub fn build_school_context_system_prompt(
-    page_context: Option<&str>,
-    tools: Option<&[crate::ai::tools::ToolDef]>,
-    notes: Option<&crate::commands::ai_notes::NotesPrompt>,
-) -> String {
-    build_school_context_system_prompt_with_profile(page_context, tools, notes, None, None)
+/// Resolve the prompt/tool layout and the effective profile for a config.
+/// Compact layout always uses the `lite` budget values, whatever the AI mode.
+pub fn resolve_layout(
+    config: &AiConfig,
+    profile: &crate::ai::profile::AiProfile,
+) -> (&'static str, crate::ai::profile::AiProfile) {
+    let layout =
+        crate::ai::profile::tool_layout(config.provider.as_key(), &config.base_url, &profile.name);
+    (
+        layout,
+        crate::ai::profile::profile_for_layout(profile, layout),
+    )
 }
 
-/// Profile-aware variant: `core`/`packs` skip the repeated TOOL_LIST and
-/// include only the selected PACK sections.
-pub fn build_school_context_system_prompt_with_profile(
+/// Static system prompt for a layout; contains no date, time or per-turn input.
+pub fn static_system_prompt(layout: &str) -> String {
+    crate::ai::spec::render_static_prompt(layout)
+}
+
+/// Static no-tools system prompt, matching the web `buildWebStaticPrompt(layout, false)`.
+pub fn static_no_tools_system_prompt() -> String {
+    let sections = crate::ai::spec::prompt_sections();
+    [
+        sections.head.as_str(),
+        sections.no_tools.as_str(),
+        sections.tail_shared.as_str(),
+    ]
+    .into_iter()
+    .filter(|p| !p.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n")
+}
+
+/// Per-turn dynamic system block: NOW sentence, notes and page context.
+pub fn dynamic_system_block(
     page_context: Option<&str>,
-    tools: Option<&[crate::ai::tools::ToolDef]>,
     notes: Option<&crate::commands::ai_notes::NotesPrompt>,
-    profile: Option<&crate::ai::profile::AiProfile>,
-    packs: Option<&[&str]>,
+    now_block: &str,
 ) -> String {
-    use crate::ai::spec;
-    let sections = spec::prompt_sections();
-    let now = crate::ai::time::format_now_block();
     let notes_block = notes.map(|n| {
         crate::commands::ai_notes::format_notes_block(
             &n.content,
@@ -75,30 +86,13 @@ pub fn build_school_context_system_prompt_with_profile(
             n.writable,
         )
     });
-    let tool_list;
-    let tool_list_ref = match tools {
-        Some(defs) => {
-            let pairs: Vec<(&str, &str)> = defs
-                .iter()
-                .map(|t| (t.name.as_str(), t.description.as_str()))
-                .collect();
-            tool_list = spec::render_tool_list(&pairs);
-            Some(tool_list.as_str())
-        }
-        None => None,
-    };
-    spec::render_prompt(
-        sections,
-        &spec::PromptInput {
-            now: &now,
-            notes: notes_block.as_deref(),
-            context: page_context,
-            tool_list: tool_list_ref,
-            prompt_mode: profile.map(|p| p.prompt.as_str()),
-            packs,
-        },
-    )
+    crate::ai::spec::render_dynamic_block(&crate::ai::spec::DynamicPromptInput {
+        now: now_block,
+        notes: notes_block.as_deref(),
+        context: page_context,
+    })
 }
+
 fn validate_config(config: &AiConfig) -> Result<(), String> {
     if !config.enabled || config.api_key.is_empty() {
         return Err("AI is niet geconfigureerd. Ga naar Instellingen > AI om een API-sleutel in te stellen.".to_string());
@@ -112,39 +106,72 @@ mod tests {
     use crate::ai::time::today_amsterdam;
 
     #[test]
-    fn system_prompt_includes_real_today_date() {
-        let prompt = build_school_context_system_prompt(
-            None,
-            Some(&crate::ai::tools::get_all_tool_defs()),
-            None,
-        );
+    fn no_tools_static_prompt_is_dateless_and_dynamic_block_has_real_date() {
+        let static_prompt = static_no_tools_system_prompt();
+        let now = crate::ai::time::format_now_block();
         let today = today_amsterdam();
-
-        assert!(prompt.contains("NU:"), "moet het NU-blok bevatten");
+        assert!(static_prompt.contains("geen directe toegang"));
+        assert!(static_prompt.contains("Veiligheid:"));
+        assert!(!static_prompt.contains("NU:"));
+        assert!(!static_prompt.contains(&today));
+        assert!(!static_prompt.contains("Agenda: gebruik get_calendar_events"));
+        let dynamic = dynamic_system_block(Some("Testpagina"), None, &now);
+        assert!(dynamic.contains("NU:"), "moet het NU-blok bevatten");
         assert!(
-            prompt.contains(&today),
-            "moet de echte Amsterdamse datum {} bevatten, kreeg: {}",
-            today,
-            prompt.lines().next().unwrap_or("")
+            dynamic.contains(&today),
+            "moet de echte Amsterdamse datum {} bevatten",
+            today
         );
+        assert!(dynamic.contains("Gebruik deze datum als 'vandaag'"));
+        assert!(dynamic.contains("Testpagina"));
         assert!(
-            prompt.contains("Gebruik deze datum als 'vandaag'"),
-            "moet de instructie bevatten om deze datum als vandaag te gebruiken"
-        );
-        assert!(
-            !prompt.contains("get_current_time"),
+            !dynamic.contains("get_current_time"),
             "get_current_time hoort niet meer in de prompt (T3.1)"
         );
     }
 
     #[test]
-    fn system_prompt_date_context_present_for_all_modes() {
-        for tools in [Some(crate::ai::tools::get_all_tool_defs()), None] {
-            let with_page =
-                build_school_context_system_prompt(Some("Testpagina"), tools.as_deref(), None);
-            let without_page = build_school_context_system_prompt(None, tools.as_deref(), None);
-            assert!(with_page.contains("NU:"));
-            assert!(without_page.contains("NU:"));
-        }
+    fn dynamic_block_carries_date_context_with_and_without_page() {
+        let now = crate::ai::time::format_now_block();
+        let with_page = dynamic_system_block(Some("Testpagina"), None, &now);
+        let without_page = dynamic_system_block(None, None, &now);
+        assert!(with_page.contains("NU:"));
+        assert!(without_page.contains("NU:"));
+        assert!(with_page.contains("Testpagina"));
+        assert!(!without_page.contains("Huidige context van de app:"));
+    }
+
+    #[test]
+    fn layout_helpers_match_tool_layout_and_split_static_dynamic() {
+        let mut groq = AiConfig::default();
+        groq.provider = crate::ai::providers::AiProviderType::OpenAICompatible;
+        groq.base_url = "https://api.groq.com/openai/v1".to_string();
+        groq.model = "gpt-oss-120b".to_string();
+        groq.ai_mode = "full".to_string();
+        let raw =
+            crate::ai::profile::pick_profile(groq.provider.as_key(), &groq.model, &groq.ai_mode);
+        let (layout, effective) = resolve_layout(&groq, &raw);
+        assert_eq!(layout, "compact");
+        assert_eq!(effective.name, "lite");
+        let static_prompt = static_system_prompt(layout);
+        assert!(static_prompt.contains("Tools: gebruik `agenda`"));
+        assert!(!static_prompt.contains("NU:"));
+        assert!(!static_prompt.contains("Agenda: gebruik get_calendar_events"));
+        let dynamic = dynamic_system_block(
+            Some("Pagina: Instellingen"),
+            None,
+            "NU: vrijdag 2 oktober 2026, 14:35",
+        );
+        assert!(dynamic.contains("NU: vrijdag 2 oktober 2026, 14:35"));
+        assert!(dynamic.contains("Pagina: Instellingen"));
+
+        let openai = AiConfig::default();
+        let raw = crate::ai::profile::pick_profile(openai.provider.as_key(), &openai.model, "full");
+        let (layout, effective) = resolve_layout(&openai, &raw);
+        assert_eq!(layout, "full");
+        assert_eq!(effective.name, "full");
+        let static_prompt = static_system_prompt(layout);
+        assert!(static_prompt.contains("Agenda: gebruik get_calendar_events"));
+        assert!(!static_prompt.contains("NU:"));
     }
 }

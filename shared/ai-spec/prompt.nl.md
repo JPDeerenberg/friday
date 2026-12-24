@@ -4,8 +4,6 @@
      Renderers bouwen een statische prompt per layout (`full` = HEAD + alle
      PACK-secties + TAIL_SHARED; `compact` = HEAD + COMPACT + TAIL_SHARED) en
      een aparte dynamische blok per beurt (DYNAMIC: datum, notities, context).
-     `renderPrompt` blijft tijdelijk voor bestaande callers en voegt DYNAMIC
-     weer samen met de oude secties.
      UI-tekst is Nederlands; structuurwijzigingen hier testen beide kanten. -->
 
 <!-- SECTION:HEAD -->
