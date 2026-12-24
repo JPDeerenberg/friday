@@ -11,7 +11,9 @@ import {
   downgrade,
   getProfile,
   pickProfile,
+  profileForLayout,
   profileNames,
+  toolLayout,
 } from "./ai-profile.ts";
 
 test("shared profile cases resolve identically", () => {
@@ -24,6 +26,16 @@ test("shared profile cases resolve identically", () => {
   }
 });
 
+test("shared layout cases resolve identically", () => {
+  for (const c of CASES.layoutCases) {
+    assert.strictEqual(
+      toolLayout(c.provider, c.baseUrl, c.profile),
+      c.expected,
+      `${c.provider}/${c.baseUrl} (${c.profile})`,
+    );
+  }
+});
+
 test("full profile reproduces today's context budget", () => {
   const p = getProfile("full");
   assert.strictEqual(p.historyTokens, 24000);
@@ -32,12 +44,48 @@ test("full profile reproduces today's context budget", () => {
   assert.strictEqual(p.maxTokens, 8192);
 });
 
-test("lite and standard fit their input targets", () => {
-  assert.strictEqual(getProfile("lite").inputTargetTokens, 2500);
+test("lite uses the compact budget values", () => {
+  const p = getProfile("lite");
+  assert.strictEqual(p.inputTargetTokens, 7500);
+  assert.strictEqual(p.historyTokens, 2000);
+  assert.strictEqual(p.toolResultMaxChars, 3000);
+  assert.strictEqual(p.turnMaxChars, 9000);
+  assert.strictEqual(p.maxTokens, 1536);
+  assert.ok(p.maxTools <= 5);
+  assert.strictEqual(p.tpm, 8000);
   assert.strictEqual(getProfile("standard").inputTargetTokens, 10000);
-  assert.ok(getProfile("lite").maxTools <= 5);
   assert.ok(getProfile("standard").maxTools <= 14);
-  assert.strictEqual(getProfile("lite").tpm, 8000);
+});
+
+test("compact layout uses lite budgets whatever the AI mode", () => {
+  for (const mode of ["standard", "full"] as const) {
+    const chosen = pickProfile("groq", "llama-3.3-70b-versatile", mode);
+    const layout = toolLayout(
+      "groq",
+      "https://api.groq.com/openai/v1",
+      chosen.name,
+    );
+    assert.strictEqual(layout, "compact");
+    const effective = profileForLayout(chosen, layout);
+    assert.strictEqual(effective.name, "lite");
+    assert.strictEqual(effective.inputTargetTokens, 7500);
+    assert.strictEqual(effective.maxTokens, 1536);
+  }
+  const full = pickProfile("openai", "gpt-4.1", "full");
+  assert.strictEqual(profileForLayout(full, "full").name, "full");
+  assert.strictEqual(profileForLayout(full, "full").maxTokens, 8192);
+});
+
+test("mini models are no longer downgraded automatically", () => {
+  assert.strictEqual(
+    pickProfile("openai", "gpt-4.1-mini", "auto").name,
+    "standard",
+  );
+  assert.strictEqual(pickProfile("openai", "gpt-oss-20b", "auto").name, "lite");
+  assert.strictEqual(
+    pickProfile("openai", "gpt-oss-120b", "auto").name,
+    "standard",
+  );
 });
 
 test("downgrade walks full → standard → lite and stops", () => {

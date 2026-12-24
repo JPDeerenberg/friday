@@ -8,6 +8,7 @@
  */
 
 import PROFILES_JSON from "../../shared/ai-spec/profiles.json" with { type: "json" };
+import type { PromptLayout } from "./ai-spec.ts";
 
 export type AiProfileName = "lite" | "standard" | "full";
 export type AiMode = "auto" | AiProfileName;
@@ -88,6 +89,34 @@ export function downgrade(profile: AiProfile): AiProfile {
   if (profile.name === "full") return getProfile("standard");
   if (profile.name === "standard") return getProfile("lite");
   return profile;
+}
+
+/**
+ * Prompt/tool layout for a request. Groq (provider or host) and `lite`
+ * always use the compact layers, even when the user picked AI mode `full`.
+ */
+export function toolLayout(
+  provider: string,
+  baseUrl: string | null | undefined,
+  profileName: string,
+): PromptLayout {
+  const host = (baseUrl ?? "").toLowerCase();
+  if (
+    provider.toLowerCase() === "groq" ||
+    host.includes("api.groq.com") ||
+    profileName.toLowerCase() === "lite"
+  ) {
+    return "compact";
+  }
+  return "full";
+}
+
+/** Compact layout always uses lite budget values, whatever the AI mode. */
+export function profileForLayout(
+  profile: AiProfile,
+  layout: PromptLayout,
+): AiProfile {
+  return layout === "compact" ? getProfile("lite") : profile;
 }
 
 export function profileNames(): AiProfileName[] {

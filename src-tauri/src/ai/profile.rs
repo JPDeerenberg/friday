@@ -110,6 +110,28 @@ pub fn downgrade(current: &AiProfile) -> AiProfile {
     }
 }
 
+/// Prompt/tool layout for a request. Groq (provider or host) and `lite`
+/// always use the compact layers, even when the user picked AI mode `full`.
+pub fn tool_layout(provider: &str, base_url: &str, profile_name: &str) -> &'static str {
+    if provider.eq_ignore_ascii_case("groq")
+        || base_url.to_ascii_lowercase().contains("api.groq.com")
+        || profile_name.eq_ignore_ascii_case("lite")
+    {
+        "compact"
+    } else {
+        "full"
+    }
+}
+
+/// Compact layout always uses lite budget values, whatever the AI mode.
+pub fn profile_for_layout(current: &AiProfile, layout: &str) -> AiProfile {
+    if layout == "compact" {
+        profile("lite")
+    } else {
+        current.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +145,17 @@ mod tests {
         assert_eq!(p.max_tokens, 8192);
     }
 
+    #[test]
+    fn lite_uses_the_compact_budget_numbers() {
+        let p = profile("lite");
+        assert_eq!(p.input_target_tokens, 7500);
+        assert_eq!(p.history_tokens, 2000);
+        assert_eq!(p.tool_result_max_chars, 3000);
+        assert_eq!(p.turn_max_chars, 9000);
+        assert_eq!(p.max_tokens, 1536);
+        assert_eq!(p.tpm, Some(8000));
+    }
+
     #[derive(serde::Deserialize)]
     struct Case {
         provider: String,
@@ -132,8 +165,19 @@ mod tests {
     }
 
     #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LayoutCase {
+        provider: String,
+        base_url: String,
+        profile: String,
+        expected: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Cases {
         cases: Vec<Case>,
+        layout_cases: Vec<LayoutCase>,
     }
 
     #[test]
@@ -151,16 +195,33 @@ mod tests {
                 c.setting
             );
         }
+        for c in cases.layout_cases {
+            assert_eq!(
+                tool_layout(&c.provider, &c.base_url, &c.profile),
+                c.expected,
+                "{}/{} ({})",
+                c.provider,
+                c.base_url,
+                c.profile
+            );
+        }
     }
 
     #[test]
     fn auto_picks_lite_for_groq_and_small_models() {
         assert_eq!(pick_profile("groq", "llama-3.3-70b", "auto").name, "lite");
         assert_eq!(
-            pick_profile("openai_compatible", "openai/gpt-oss-120b", "auto").name,
+            pick_profile("openai_compatible", "gpt-oss-20b", "auto").name,
             "lite"
         );
-        assert_eq!(pick_profile("openai", "gpt-4.1-mini", "auto").name, "lite");
+        assert_eq!(
+            pick_profile("openai_compatible", "gpt-oss-120b", "auto").name,
+            "standard"
+        );
+        assert_eq!(
+            pick_profile("openai", "gpt-4.1-mini", "auto").name,
+            "standard"
+        );
         assert_eq!(
             pick_profile("deepseek", "deepseek-chat", "auto").name,
             "standard"
@@ -171,6 +232,23 @@ mod tests {
     fn user_override_wins() {
         assert_eq!(pick_profile("groq", "llama", "full").name, "full");
         assert_eq!(pick_profile("openai", "gpt-4.1", "lite").name, "lite");
+    }
+
+    #[test]
+    fn compact_layout_uses_lite_budgets_whatever_the_mode() {
+        for mode in ["standard", "full"] {
+            let chosen = pick_profile("groq", "llama-3.3-70b-versatile", mode);
+            let layout = tool_layout("groq", "https://api.groq.com/openai/v1", &chosen.name);
+            assert_eq!(layout, "compact");
+            let effective = profile_for_layout(&chosen, layout);
+            assert_eq!(effective.name, "lite");
+            assert_eq!(effective.input_target_tokens, 7500);
+            assert_eq!(effective.max_tokens, 1536);
+        }
+        let full = pick_profile("openai", "gpt-4.1", "full");
+        let effective = profile_for_layout(&full, "full");
+        assert_eq!(effective.name, "full");
+        assert_eq!(effective.max_tokens, 8192);
     }
 
     #[test]

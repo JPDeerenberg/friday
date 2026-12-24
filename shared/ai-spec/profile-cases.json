@@ -26,10 +26,16 @@
       "expected": "lite"
     },
     {
+      "provider": "openai_compatible",
+      "model": "gpt-oss-120b",
+      "setting": "auto",
+      "expected": "standard"
+    },
+    {
       "provider": "openai",
       "model": "gpt-4.1-mini",
       "setting": "auto",
-      "expected": "lite"
+      "expected": "standard"
     },
     {
       "provider": "openai",
@@ -78,6 +84,56 @@
       "model": "gpt-4.1",
       "setting": "lite",
       "expected": "lite"
+    }
+  ],
+  "layoutCases": [
+    {
+      "provider": "groq",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "profile": "full",
+      "expected": "compact"
+    },
+    {
+      "provider": "groq",
+      "baseUrl": "https://api.openai.com/v1",
+      "profile": "full",
+      "expected": "compact"
+    },
+    {
+      "provider": "GROQ",
+      "baseUrl": "",
+      "profile": "standard",
+      "expected": "compact"
+    },
+    {
+      "provider": "openai_compatible",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "profile": "standard",
+      "expected": "compact"
+    },
+    {
+      "provider": "openai",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "profile": "full",
+      "expected": "compact"
+    },
+    {
+      "provider": "openai",
+      "baseUrl": "https://api.openai.com/v1",
+      "profile": "lite",
+      "expected": "compact"
+    },
+    {
+      "provider": "openai",
+      "baseUrl": "https://api.openai.com/v1",
+      "profile": "standard",
+      "expected": "full"
+    },
+    {
+      "provider": "anthropic",
+      "baseUrl": "https://api.anthropic.com",
+      "profile": "full",
+      "expected": "full"
     }
   ]
 }
