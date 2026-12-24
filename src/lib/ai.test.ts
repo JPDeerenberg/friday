@@ -570,6 +570,74 @@ test("web loop: compact cijfers resolves placeholders and filters by vak", async
   }
 });
 
+test("web loop: compact prefetches next test and answers in one model call", async () => {
+  const env = installWebTestEnv();
+  try {
+    await configureWeb("openai_compatible");
+    const testDay = addDays(todayAmsterdam(), 2);
+    env.setMagisterRoutes([
+      [
+        "/afspraken",
+        {
+          Items: [
+            {
+              Id: 501,
+              Start: `${testDay}T09:00:00`,
+              Einde: `${testDay}T10:00:00`,
+              Omschrijving: "Wiskunde proefwerk",
+              Type: 0,
+              InfoType: 2,
+              Opmerking: "Proefwerk hoofdstuk 4",
+              Aantekening: "",
+              Inhoud: "",
+              Status: 1,
+              Afgerond: false,
+              DuurtHeleDag: false,
+              HeeftBijlagen: false,
+              Vakken: [{ Naam: "Wiskunde" }],
+            },
+          ],
+        },
+      ],
+    ]);
+    env.setScript([
+      {
+        content: "Je volgende toets is het wiskunde proefwerk.",
+        toolCalls: [],
+      },
+    ]);
+    const out = await aiChatWithTools(
+      [{ role: "user", content: "Wanneer is mijn volgende toets?" }],
+      undefined,
+      7,
+    );
+    assert.strictEqual(
+      out.content,
+      "Je volgende toets is het wiskunde proefwerk.",
+    );
+    assert.strictEqual(env.requests.length, 1, "answered in one model call");
+    const msgs = env.requests[0].body.messages;
+    const dynamic = msgs.find(
+      (m) =>
+        m.role === "system" &&
+        String(m["content"]).includes("### find_upcoming_tests"),
+    );
+    assert.ok(dynamic, "dynamic block carries prefetched data");
+    assert.match(String(dynamic["content"]), /Wiskunde proefwerk/);
+    assert.ok(env.magisterCalls.some((u) => u.includes("/afspraken")));
+    assert.strictEqual(out.trace[0].calls[0].name, "find_upcoming_tests");
+    assert.strictEqual(out.trace[0].calls[0].ok, true);
+    assert.deepStrictEqual(
+      env.requests[0].body.tools.map((t) => t["name"]),
+      ["agenda", "zoek", "cijfers", "plan_toevoegen", "plan_wijzig", "run"],
+    );
+  } finally {
+    env.restore();
+    await clearWebAiConfig();
+    await clearWebSession();
+  }
+});
+
 test("filterGradeOverviewByVak matches case-insensitively and reports empty", () => {
   const data = {
     vakken: [
