@@ -2,6 +2,22 @@
 
 Deze changelog is voor leerlingen geschreven. Nieuwe versies staan bovenaan.
 
+## 2.30.0
+
+### Nieuw
+
+- **AI werkt beter, ook met een gratis Groq-sleutel.** De AI krijgt nog maar zes korte tools in plaats van tientallen lange, dus de aanvraag is veel kleiner. Daardoor past hij vaker binnen de limiet, gebruikt hij minder tokens en blijft het antwoord sneller en betrouwbaarder. De vaste instructies en tools blijven hetzelfde, wat de kans op caching vergroot.
+- **Slimmere volgvragen.** De AI raakt niet meer de weg kwijt na "ja, doe maar": hij houdt de tools van je vorige vraag bij de hand.
+- **Minder wachten.** Veelvoorkomende vragen (toetsen, cijfers, huiswerk, rooster, plan) halen de gegevens alvast op, zodat de AI vaak in één keer kan antwoorden.
+- **Meerdere planblokken in één keer.** Vraag je om veel studieblokken, dan zie je één overzichtskaart met alle blokken en bevestig je ze in één klik. Eén keer ongedaan maken draait de hele reeks terug. Je kunt maximaal 25 blokken tegelijk toevoegen.
+
+### Opgelost
+
+- **AI-antwoord wordt niet meer overschreven.** Een goed antwoord als "Je wiskundeles is verplaatst" blijft staan; de AI vervangt het niet meer door "Er is nog niets gewijzigd".
+- **Voorbeelden in de AI-opdracht kloppen.** De AI krijgt voorbeelden met de juiste namen voor tijden en titels, zodat hij die tools goed aanroept.
+- **Veiliger bij lange gesprekken.** Een te groot verzoek laat geen tools meer wegvallen; oudere geschiedenis wordt netjes ingekort en anders krijg je een duidelijke melding dat het verzoek te groot is.
+- **AI herstelt zich van een verkeerde toolaanroep.** Als de AI een tool fout aanroept, probeert hij het één keer opnieuw met uitleg wat er misging.
+
 ## 2.27.0
 
 ### Nieuw

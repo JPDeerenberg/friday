@@ -863,6 +863,72 @@ mod tests {
     }
 
     #[test]
+    fn groq_compact_request_with_max_tool_result_fits_under_8000_tokens() {
+        let lite = crate::ai::profile::profile("lite");
+        let mut cfg = test_config();
+        cfg.base_url = "https://api.groq.com/openai/v1".to_string();
+        cfg.provider = AiProviderType::OpenAICompatible;
+        cfg.model = "openai/gpt-oss-20b".to_string();
+        let dynamic = crate::ai::spec::render_dynamic_block(&crate::ai::spec::DynamicPromptInput {
+            now: "NU: maandag 1 december 2026, 10:00 (Europe/Amsterdam)",
+            notes: None,
+            context: None,
+        });
+        let msgs = vec![
+            AiMessage::simple("system", crate::ai::spec::render_static_prompt("compact")),
+            AiMessage::simple("system", dynamic),
+            AiMessage::simple("user", "Leg uit wat ik morgen moet inleveren."),
+            AiMessage {
+                role: "assistant".to_string(),
+                content: String::new(),
+                tool_call_id: None,
+                name: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "c1".to_string(),
+                    name: "get_full_grade_overview".to_string(),
+                    arguments: serde_json::json!({}),
+                    status: ToolCallStatus::Pending,
+                    thought_signature: None,
+                }]),
+            },
+            AiMessage {
+                role: "tool".to_string(),
+                content: "x".repeat(lite.tool_result_max_chars),
+                tool_call_id: Some("c1".to_string()),
+                name: Some("get_full_grade_overview".to_string()),
+                tool_calls: None,
+            },
+        ];
+        let tools: Vec<ToolDef> =
+            crate::ai::compact::compact_tool_defs(crate::ai::spec::tool_specs())
+                .into_iter()
+                .map(|d| ToolDef {
+                    name: d.name,
+                    pack: "compact".to_string(),
+                    description: d.description,
+                    parameters: d.parameters,
+                })
+                .collect();
+        let (_, body) = build_request_body(&cfg, &msgs, &tools, false).unwrap();
+        let max_tokens = body["max_tokens"].as_u64().unwrap();
+        assert_eq!(max_tokens as usize, lite.max_tokens);
+        let input_tokens = wire_input_tokens(&body);
+        assert!(
+            input_tokens + max_tokens < 8_000,
+            "compact first tool-result request is {input_tokens} + {max_tokens} tokens"
+        );
+        let wire = body["messages"].as_array().unwrap();
+        let tool = wire
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool result survives the budget fit");
+        assert_eq!(
+            tool["content"].as_str().unwrap().chars().count(),
+            lite.tool_result_max_chars
+        );
+    }
+
+    #[test]
     fn non_groq_keeps_profile_max_tokens() {
         let mut cfg = test_config();
         cfg.ai_mode = "full".to_string();
