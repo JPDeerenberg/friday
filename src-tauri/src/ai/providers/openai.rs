@@ -134,12 +134,113 @@ fn sanitize_wire_messages(messages: &mut Vec<Value>) {
     *messages = out;
 }
 
-/// Trim a Groq request at the wire boundary: oldest history first (with the
-/// orphan guard), then tool definitions, then the system prompt. One pass, no
-/// retry loop; the cap is `~8000 - max_tokens` input tokens.
-fn fit_wire_budget(body: &mut Value, budget_tokens: u64) {
+const WIRE_TOO_LARGE_MESSAGE: &str = "Verzoek te groot voor dit model, ook na inkorten van de geschiedenis. Start een nieuwe chat of kies een zuiniger model in Instellingen > AI.";
+const TOOL_RESULT_MIN_CHARS: usize = 32;
+
+fn wire_role(msg: &Value) -> &str {
+    msg.get("role").and_then(Value::as_str).unwrap_or("")
+}
+
+/// Drop the oldest complete history turn (user message through everything
+/// before the next user message), keeping every system message and the
+/// current question. Returns whether anything was removed.
+fn drop_oldest_history_turn(messages: &mut Vec<Value>) -> bool {
+    let Some(keep_from) = messages
+        .iter()
+        .rposition(|m| wire_role(m) == "user")
+    else {
+        return false;
+    };
+    let Some(start) = messages
+        .iter()
+        .position(|m| wire_role(m) != "system")
+    else {
+        return false;
+    };
+    if start >= keep_from {
+        return false;
+    }
+    let end = messages
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(i, m)| *i < keep_from && wire_role(m) == "user")
+        .map(|(i, _)| i)
+        .unwrap_or(keep_from);
+    let drained: Vec<Value> = messages.drain(start..end).collect();
+    let systems: Vec<Value> = drained
+        .into_iter()
+        .filter(|m| wire_role(m) == "system")
+        .collect();
+    for (offset, msg) in systems.into_iter().enumerate() {
+        messages.insert(start + offset, msg);
+    }
+    sanitize_wire_messages(messages);
+    true
+}
+
+/// Halve the oldest tool result still above the floor. Returns whether
+/// anything changed.
+fn shorten_oldest_tool_result(messages: &mut [Value]) -> bool {
+    for msg in messages.iter_mut() {
+        if wire_role(msg) != "tool" {
+            continue;
+        }
+        let Some(content) = msg.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        let chars = content.chars().count();
+        if chars <= TOOL_RESULT_MIN_CHARS {
+            continue;
+        }
+        let cut: String = content.chars().take(chars / 2).collect();
+        msg["content"] = Value::String(format!("{cut}… (ingekort)"));
+        return true;
+    }
+    false
+}
+
+/// Fit a Groq request at the wire boundary. With tools present, tool
+/// definitions and the system prompt are never touched: drop the oldest whole
+/// history turns, then shorten the oldest tool results, then fail with a clear
+/// Dutch error. Without tools the old behaviour stays (history, then tools,
+/// then system prompt). The cap is `~8000 - max_tokens` input tokens.
+fn fit_wire_budget(body: &mut Value, budget_tokens: u64) -> Result<(), String> {
     if wire_input_tokens(body) <= budget_tokens {
-        return;
+        return Ok(());
+    }
+    let has_tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    if has_tools {
+        loop {
+            if wire_input_tokens(body) <= budget_tokens {
+                return Ok(());
+            }
+            let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+                break;
+            };
+            if !drop_oldest_history_turn(messages) {
+                break;
+            }
+        }
+        loop {
+            if wire_input_tokens(body) <= budget_tokens {
+                return Ok(());
+            }
+            let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+                break;
+            };
+            if !shorten_oldest_tool_result(messages) {
+                break;
+            }
+        }
+        return if wire_input_tokens(body) <= budget_tokens {
+            Ok(())
+        } else {
+            Err(WIRE_TOO_LARGE_MESSAGE.to_string())
+        };
     }
     // 1. Drop the oldest non-system history message until it fits.
     loop {
@@ -213,6 +314,19 @@ fn fit_wire_budget(body: &mut Value, budget_tokens: u64) {
         let cut: String = content.chars().take(keep).collect();
         system["content"] = Value::String(format!("{cut}… (ingekort)"));
     }
+    Ok(())
+}
+
+/// Provider error string for a failed OpenAI-family response. Keeps Groq's
+/// `tool_use_failed` marker even when the error body has no machine `type`.
+fn provider_error_message(status: u16, raw_body: &str) -> String {
+    let base = extract_error_message(raw_body, 500);
+    let marker = if raw_body.contains("tool_use_failed") && !base.contains("tool_use_failed") {
+        " (tool_use_failed)"
+    } else {
+        ""
+    };
+    format!("AI-fout ({status}): {base}{marker}")
 }
 
 /// Build the `/chat/completions` URL + JSON body (shared by chat/stream).
@@ -221,7 +335,7 @@ fn build_request_body(
     messages: &[AiMessage],
     tools: &[ToolDef],
     stream: bool,
-) -> (String, Value) {
+) -> Result<(String, Value), String> {
     let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
     // Sanitiser (mirrors `crates/web-api/src/ai.rs::openai_messages`): drop
     // assistant messages with empty content and no surviving tool calls
@@ -332,14 +446,17 @@ fn build_request_body(
             request_body["parallel_tool_calls"] = serde_json::Value::Bool(parallel);
         }
     }
+    if groq && config.model.to_ascii_lowercase().contains("gpt-oss") {
+        request_body["reasoning_effort"] = Value::String("low".to_string());
+    }
     if stream {
         request_body["stream"] = serde_json::Value::Bool(true);
     }
     if groq {
         let budget = GROQ_INPUT_TOKEN_CAP.saturating_sub(max_tokens as u64);
-        fit_wire_budget(&mut request_body, budget);
+        fit_wire_budget(&mut request_body, budget)?;
     }
-    (url, request_body)
+    Ok((url, request_body))
 }
 
 /// One tool call being assembled from stream deltas, keyed by `index`.
@@ -480,7 +597,7 @@ impl AiProvider for OpenAiProvider {
         messages: &[AiMessage],
         tools: &[ToolDef],
     ) -> Result<AiChatResult, String> {
-        let (url, request_body) = build_request_body(config, messages, tools, false);
+        let (url, request_body) = build_request_body(config, messages, tools, false)?;
         let client = super::ai_http_client();
 
         let mut request = client
@@ -503,9 +620,9 @@ impl AiProvider for OpenAiProvider {
             .map_err(|e| format!("Kon antwoord niet lezen: {}", e))?;
 
         if !status.is_success() {
-            let error_msg = extract_error_message(&raw_body, 500);
+            let error_msg = provider_error_message(status.as_u16(), &raw_body);
             log::error!("OpenAI API error ({}): {}", status.as_u16(), error_msg);
-            return Err(format!("AI-fout ({}): {}", status.as_u16(), error_msg));
+            return Err(error_msg);
         }
 
         let body: Value = serde_json::from_str(&raw_body)
@@ -577,7 +694,7 @@ impl AiProvider for OpenAiProvider {
         on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<AiChatResult, String> {
         use futures::StreamExt;
-        let (url, request_body) = build_request_body(config, messages, tools, true);
+        let (url, request_body) = build_request_body(config, messages, tools, true)?;
         let client = super::ai_http_client();
 
         let mut request = client
@@ -597,9 +714,9 @@ impl AiProvider for OpenAiProvider {
         let status = response.status();
         if !status.is_success() {
             let raw_body = response.text().await.unwrap_or_default();
-            let error_msg = extract_error_message(&raw_body, 500);
+            let error_msg = provider_error_message(status.as_u16(), &raw_body);
             log::error!("OpenAI API error ({}): {}", status.as_u16(), error_msg);
-            return Err(format!("AI-fout ({}): {}", status.as_u16(), error_msg));
+            return Err(error_msg);
         }
 
         let mut buf = String::new();
@@ -705,9 +822,9 @@ mod tests {
 
     #[test]
     fn request_body_marks_streaming() {
-        let (_, plain) = build_request_body(&test_config(), &[], &[], false);
+        let (_, plain) = build_request_body(&test_config(), &[], &[], false).unwrap();
         assert!(plain.get("stream").is_none());
-        let (url, streamed) = build_request_body(&test_config(), &[], &[], true);
+        let (url, streamed) = build_request_body(&test_config(), &[], &[], true).unwrap();
         assert!(url.ends_with("/chat/completions"));
         assert_eq!(streamed["stream"], true);
         assert_eq!(streamed["model"], "gpt-4.1-mini");
@@ -733,7 +850,7 @@ mod tests {
             description: "d".to_string(),
             parameters: serde_json::json!({"type": "object", "properties": {}}),
         }];
-        let (_, body) = build_request_body(&cfg, &msgs, &tools, false);
+        let (_, body) = build_request_body(&cfg, &msgs, &tools, false).unwrap();
         let max_tokens = body["max_tokens"].as_u64().unwrap();
         assert_eq!(max_tokens, 768, "lite profile max_tokens is the lower cap");
         assert!(
@@ -752,7 +869,7 @@ mod tests {
         let huge: Vec<AiMessage> = (0..20)
             .map(|i| AiMessage::simple("user", format!("{i} {}", "x".repeat(4000))))
             .collect();
-        let (_, body) = build_request_body(&cfg, &huge, &[], false);
+        let (_, body) = build_request_body(&cfg, &huge, &[], false).unwrap();
         assert_eq!(body["max_tokens"], 8192);
         assert_eq!(body["messages"].as_array().unwrap().len(), huge.len());
     }
@@ -790,7 +907,7 @@ mod tests {
                 format!("{i} {}", "x".repeat(4000)),
             ));
         }
-        let (_, body) = build_request_body(&cfg, &msgs, &[], false);
+        let (_, body) = build_request_body(&cfg, &msgs, &[], false).unwrap();
         let wire = body["messages"].as_array().unwrap();
         let mut known = std::collections::HashSet::new();
         for msg in wire {
@@ -897,7 +1014,7 @@ mod tests {
                 tool_calls: None,
             },
         ];
-        let (_, body) = build_request_body(&cfg, &msgs, &[], false);
+        let (_, body) = build_request_body(&cfg, &msgs, &[], false).unwrap();
         let wire = body["messages"].as_array().unwrap();
         // user + assistant-with-calls + its tool result; the whitespace-only
         // assistant and the orphan tool message are gone.
@@ -922,7 +1039,7 @@ mod tests {
             name: None,
             tool_calls: Some(vec![]),
         }];
-        let (_, body) = build_request_body(&cfg, &msgs, &[], false);
+        let (_, body) = build_request_body(&cfg, &msgs, &[], false).unwrap();
         let wire = body["messages"].as_array().unwrap();
         assert_eq!(wire.len(), 1);
         assert!(wire[0].get("tool_calls").is_none());
@@ -967,5 +1084,193 @@ mod tests {
         assert_eq!(entry.id, "call_1");
         assert_eq!(entry.name, "get_grades");
         assert_eq!(entry.arguments, "{\"top\":5}");
+    }
+
+    #[test]
+    fn groq_trim_with_tools_keeps_tools_and_system_byte_identical() {
+        let mut messages = vec![
+            serde_json::json!({"role": "system", "content": "SYSTEM PROMPT"}),
+            serde_json::json!({"role": "system", "content": "extra systeem"}),
+        ];
+        for i in 0..6 {
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": format!("oude vraag {i} {}", "x".repeat(4000))
+            }));
+            messages.push(serde_json::json!({
+                "role": "assistant",
+                "content": "oud antwoord"
+            }));
+        }
+        messages.push(serde_json::json!({"role": "user", "content": "huidige vraag"}));
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "get_grades", "arguments": "{}"}
+            }]
+        }));
+        messages.push(serde_json::json!({
+            "role": "tool",
+            "content": "R".repeat(12_000),
+            "tool_call_id": "c1",
+            "name": "get_grades"
+        }));
+        let mut body = serde_json::json!({
+            "model": "openai/gpt-oss-20b",
+            "messages": messages,
+            "tools": [
+                {"type": "function", "function": {
+                    "name": "get_grades",
+                    "description": "d",
+                    "parameters": {"type": "object", "properties": {}}
+                }},
+                {"type": "function", "function": {
+                    "name": "get_calendar_events",
+                    "description": "d2",
+                    "parameters": {"type": "object", "properties": {}}
+                }}
+            ],
+            "tool_choice": "auto",
+            "max_tokens": 2048
+        });
+        let tools_before = serde_json::to_string(&body["tools"]).unwrap();
+        let system_before: Vec<String> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .map(|m| serde_json::to_string(m).unwrap())
+            .collect();
+        assert!(wire_input_tokens(&body) > 1500);
+
+        fit_wire_budget(&mut body, 1500).expect("fits after trimming");
+
+        assert_eq!(
+            serde_json::to_string(&body["tools"]).unwrap(),
+            tools_before
+        );
+        let system_after: Vec<String> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .map(|m| serde_json::to_string(m).unwrap())
+            .collect();
+        assert_eq!(system_after, system_before);
+        assert_eq!(body["tool_choice"], "auto");
+        let wire = body["messages"].as_array().unwrap();
+        assert!(wire.iter().any(|m| m["content"] == "huidige vraag"));
+        let tool = wire
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool result stays");
+        let content = tool["content"].as_str().unwrap();
+        assert!(content.ends_with("… (ingekort)"), "{content}");
+        assert!(content.chars().count() < 12_000);
+        assert!(wire_input_tokens(&body) <= 1500);
+    }
+
+    #[test]
+    fn groq_trim_with_tools_errors_when_tools_and_system_cannot_fit() {
+        let mut body = serde_json::json!({
+            "model": "openai/gpt-oss-20b",
+            "messages": [
+                {"role": "system", "content": "S".repeat(4000)},
+                {"role": "user", "content": "vraag"}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_grades",
+                    "description": "D".repeat(4000),
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }]
+        });
+        let tools_before = serde_json::to_string(&body["tools"]).unwrap();
+        let system_before = serde_json::to_string(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["role"] == "system")
+                .unwrap(),
+        )
+        .unwrap();
+        let err = fit_wire_budget(&mut body, 100).unwrap_err();
+        assert!(err.to_lowercase().contains("verzoek te groot"), "{err}");
+        assert_eq!(
+            serde_json::to_string(&body["tools"]).unwrap(),
+            tools_before
+        );
+        let system_after = serde_json::to_string(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["role"] == "system")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(system_after, system_before);
+    }
+
+    #[test]
+    fn build_request_body_returns_too_large_error() {
+        let mut cfg = test_config();
+        cfg.base_url = "https://api.groq.com/openai/v1".to_string();
+        cfg.provider = AiProviderType::OpenAICompatible;
+        cfg.model = "openai/gpt-oss-20b".to_string();
+        let msgs = vec![
+            AiMessage::simple("system", "S".repeat(40_000)),
+            AiMessage::simple("user", "vraag"),
+        ];
+        let tools = vec![ToolDef {
+            name: "get_grades".to_string(),
+            pack: "grades".to_string(),
+            description: "D".repeat(40_000),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        }];
+        let err = build_request_body(&cfg, &msgs, &tools, false).unwrap_err();
+        assert!(err.to_lowercase().contains("verzoek te groot"), "{err}");
+    }
+
+    #[test]
+    fn groq_gpt_oss_sends_low_reasoning_effort() {
+        let mut cfg = test_config();
+        cfg.base_url = "https://api.groq.com/openai/v1".to_string();
+        cfg.provider = AiProviderType::OpenAICompatible;
+        cfg.model = "openai/gpt-oss-120b".to_string();
+        let msgs = vec![AiMessage::simple("user", "hoi")];
+        let (_, body) = build_request_body(&cfg, &msgs, &[], false).unwrap();
+        assert_eq!(body["reasoning_effort"], "low");
+
+        cfg.model = "llama-3.3-70b-versatile".to_string();
+        let (_, body) = build_request_body(&cfg, &msgs, &[], false).unwrap();
+        assert!(body.get("reasoning_effort").is_none());
+
+        cfg.base_url = "https://api.openai.com/v1".to_string();
+        cfg.model = "openai/gpt-oss-20b".to_string();
+        let (_, body) = build_request_body(&cfg, &msgs, &[], false).unwrap();
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn provider_error_keeps_groq_tool_use_failed_marker() {
+        let raw = r#"{"error":{"message":"Tool call validation failed","type":"invalid_request_error","code":"tool_use_failed","failed_generation":"..."}}"#;
+        let msg = provider_error_message(400, raw);
+        assert!(msg.contains("tool_use_failed"), "{msg}");
+        // Groq can omit the type; the marker must still survive.
+        let raw = r#"{"error":{"message":"Tool call validation failed","code":"tool_use_failed"}}"#;
+        let msg = provider_error_message(400, raw);
+        assert!(msg.contains("tool_use_failed"), "{msg}");
+        let msg = provider_error_message(
+            400,
+            r#"{"error":{"message":"Bad request","type":"invalid_request_error"}}"#,
+        );
+        assert!(!msg.contains("tool_use_failed"), "{msg}");
     }
 }

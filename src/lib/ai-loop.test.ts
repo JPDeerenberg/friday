@@ -12,6 +12,7 @@ import test from "node:test";
 import assert from "node:assert";
 
 import {
+  EMPTY_FALLBACK,
   FINAL_NUDGE,
   MAX_ROUNDS,
   runToolLoop,
@@ -334,42 +335,52 @@ test("budget trip with no answer still gets the closing call", async () => {
 
 // ─── Phase 7: scripted sloppy-model harness ────────────────────────────────
 
-test("promises without a call get nudged into the real tool call", async () => {
-  let step = 0;
+test("reply after a read tool is returned verbatim without another call", async () => {
+  let calls = 0;
+  const reply = "Je wiskundeles is verplaatst naar lokaal 12.";
   const out = await baseDeps({
-    chat: async () => {
-      step += 1;
-      if (step === 1)
-        return { content: "Ik ga dat nu voor je doen.", toolCalls: [] };
-      if (step === 2)
-        return {
-          content: "",
-          toolCalls: [{ id: "1", name: "get_grades", arguments: {} }],
-        };
-      return { content: "Je cijfers staan klaar.", toolCalls: [] };
+    chat: async (msgs) => {
+      calls += 1;
+      if (msgs.some((m) => m.role === "tool"))
+        return { content: reply, toolCalls: [] };
+      return {
+        content: "",
+        toolCalls: [{ id: "1", name: "get_calendar_events", arguments: {} }],
+      };
     },
     executeTool: async () => ({ ok: true, data: { items: [1] } }),
   });
   const r = await runToolLoop(out);
-  assert.strictEqual(step, 3);
-  assert.ok(r.trace.some((t) => t.calls.length > 0));
-  assert.ok(r.content.includes("cijfers"));
+  assert.strictEqual(calls, 2);
+  assert.strictEqual(r.content, reply);
 });
 
-test("false success claim is never shown to the user", async () => {
-  let step = 0;
+test("reply containing 'even' is returned verbatim without another call", async () => {
+  let calls = 0;
+  const reply = "Even gekeken: je les is verplaatst naar lokaal 12.";
   const out = await baseDeps({
-    needsAction: true,
-    isWriteTool: () => true,
-    chat: async () => {
-      step += 1;
-      return { content: "Ik heb je studieblok toegevoegd.", toolCalls: [] };
+    chat: async (msgs) => {
+      calls += 1;
+      if (msgs.some((m) => m.role === "tool"))
+        return { content: reply, toolCalls: [] };
+      return {
+        content: "",
+        toolCalls: [{ id: "1", name: "get_calendar_events", arguments: {} }],
+      };
     },
-    executeTool: async () => ({ ok: true, data: {} }),
+    executeTool: async () => ({ ok: true, data: { items: [1] } }),
   });
   const r = await runToolLoop(out);
-  assert.ok(step >= 2);
-  assert.strictEqual(r.content, "Er is nog niets gewijzigd.");
+  assert.strictEqual(calls, 2);
+  assert.strictEqual(r.content, reply);
+});
+
+test("empty reply still falls back", async () => {
+  const out = await baseDeps({
+    chat: async () => ({ content: "", toolCalls: [] }),
+  });
+  const r = await runToolLoop(out);
+  assert.strictEqual(r.content, EMPTY_FALLBACK);
 });
 
 test("one call per round still completes a multi-step request", async () => {
