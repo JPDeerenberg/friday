@@ -3,6 +3,8 @@
 pub mod args;
 pub mod attachment_reader;
 pub mod budget;
+pub mod compact;
+pub mod format;
 pub mod grade_calc;
 pub mod profile;
 pub mod providers;

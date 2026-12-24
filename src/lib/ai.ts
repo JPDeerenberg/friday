@@ -844,13 +844,6 @@ async function webChatWithToolsLoop(
     packs,
   );
   const diagPacks = packs;
-  const needsAction =
-    packs.some((p) =>
-      ["plan", "reminders", "messages", "notes", "calendar"].includes(p),
-    ) &&
-    /\b(voeg|maak|zet|plan|verplaats|verwijder|wijzig|stuur|herinner|noteer|schrijf|pas|ondoen)\b/i.test(
-      lastUser,
-    );
   const diagMeta = {
     profile: profile.name,
     estTokensSystem: estimateTokens(systemPrompt),
@@ -975,7 +968,6 @@ async function webChatWithToolsLoop(
         `Wachten op het tokenlimiet van de provider (${Math.max(1, Math.round(ms / 1000))} s)…`,
       ),
     maxRounds: profile.maxRounds,
-    needsAction,
     signal,
   }).then(
     (out) => {

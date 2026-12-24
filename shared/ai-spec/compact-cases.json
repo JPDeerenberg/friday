@@ -1,0 +1,641 @@
+{
+  "version": 1,
+  "runDescriptionCases": [
+    {
+      "name": "all allowed tools, minus the ten covered ones",
+      "expected": "Alle andere acties. Kies `tool` uit deze lijst (? = optioneel):\nget_calendar_event_detail(id,date?)\nget_grades(top?,skip?,schoolyear_id?,vak?,since?)\nget_schoolyears()\nget_assignment_detail(assignment_id)\nget_messages(folder?,top?)\nget_message_content(message_id)\nsend_message(subject,body,recipients)\nmark_messages_read(message_ids)\nget_absences(start?,end?,schoolyear_id?)\nget_studiewijzers()\nget_activities()\nget_bronnen()\nget_leermiddelen()\nget_profile_info()\nget_today_summary()\nget_server_info()\nread_notes()\nappend_note(section?,text)\nedit_note(old_text,new_text)\nreplace_notes(content,expected_revision)\nlist_files(scope?,subject?,start?,end?)\nread_attachment_text(file_id?,url?,filename?,offset?,max_chars?)\ncalculate_grade_scenario(schoolyear_id?,subject?,grades?,peildatum?,target_average?,next_grade?,next_grade_weight?,remaining_tests?,threshold?,simulation_grades?,include_simulation?,decimal_points?)\ncreate_calendar_event(start,einde,omschrijving,duurt_hele_dag?,lokatie?,inhoud?)\nupdate_calendar_event(id,start?,einde?,omschrijving?,lokatie?,inhoud?,duurt_hele_dag?)\ndelete_calendar_event(id)\ndelete_calendar_events(ids,confirm?)\nundo_last_calendar_change()\ndownload_file(url)\ndismiss_ai_schedule_item(id)\nset_homework_duration(assignment_id,estimated_minutes,urgency?,subject?)\nrun_update_ai_schedule()\nget_plan_settings()\nget_free_slots(date,end?,min_minutes?)\nundo_last_ai_plan_change()\nsearch_calendar(query?,vak?,docent?,lokaal?,only_tests?,only_homework?,start?,end?,schoolyear_id?,limit?,offset?)\nsearch_grades(vak?,query?,schoolyear_id?,all_years?,min?,max?,since?,limit?,offset?)\nsearch_messages(query,folder?,from?,to?,limit?,offset?)\nget_day_overview(date?)\nget_week_overview(week_start?)\nfind_upcoming_tests(weeks?)\nget_unfinished_homework()\nlist_subjects()\nlist_teachers()"
+    },
+    {
+      "name": "disabled and covered tools stay out of the run list",
+      "allowed": [
+        "get_calendar_events",
+        "get_calendar_event_detail",
+        "send_message",
+        "get_server_info",
+        "dismiss_ai_schedule_item"
+      ],
+      "expected": "Alle andere acties. Kies `tool` uit deze lijst (? = optioneel):\nget_calendar_event_detail(id,date?)\nsend_message(subject,body,recipients)\nget_server_info()\ndismiss_ai_schedule_item(id)"
+    },
+    {
+      "name": "only covered tools leaves just the header",
+      "allowed": [
+        "get_calendar_events",
+        "search_everything",
+        "update_ai_schedule_item"
+      ],
+      "expected": "Alle andere acties. Kies `tool` uit deze lijst (? = optioneel):"
+    }
+  ],
+  "cases": [
+    {
+      "name": "agenda expands to calendar, plan and assignments",
+      "call": "agenda",
+      "args": {
+        "start": "2026-12-07",
+        "end": "2026-12-13"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "get_calendar_events",
+            "args": {
+              "start": "2026-12-07",
+              "end": "2026-12-13"
+            }
+          },
+          {
+            "name": "get_ai_schedule",
+            "args": {
+              "start": "2026-12-07",
+              "end": "2026-12-13"
+            }
+          },
+          {
+            "name": "get_assignments",
+            "args": {
+              "start": "2026-12-07",
+              "end": "2026-12-13"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "agenda skips a disabled target",
+      "call": "agenda",
+      "args": {
+        "start": "2026-12-07",
+        "end": "2026-12-13"
+      },
+      "allowed": ["get_calendar_events", "get_assignments"],
+      "expected": {
+        "calls": [
+          {
+            "name": "get_calendar_events",
+            "args": {
+              "start": "2026-12-07",
+              "end": "2026-12-13"
+            }
+          },
+          {
+            "name": "get_assignments",
+            "args": {
+              "start": "2026-12-07",
+              "end": "2026-12-13"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "agenda with all targets disabled is refused",
+      "call": "agenda",
+      "args": {
+        "start": "2026-12-07",
+        "end": "2026-12-13"
+      },
+      "allowed": [],
+      "expected": {
+        "error": "agenda: geen van de agenda-tools is ingeschakeld."
+      }
+    },
+    {
+      "name": "agenda missing required end shows its schema",
+      "call": "agenda",
+      "args": {
+        "start": "2026-12-07"
+      },
+      "expected": {
+        "error": "Ontbrekende verplichte argumenten voor agenda: end. Parameters: {\"type\":\"object\",\"properties\":{\"start\":{\"type\":\"string\",\"description\":\"Startdatum yyyy-MM-dd\"},\"end\":{\"type\":\"string\",\"description\":\"Einddatum yyyy-MM-dd\"}},\"required\":[\"start\",\"end\"]}"
+      }
+    },
+    {
+      "name": "zoek expands to search_everything with range",
+      "call": "zoek",
+      "args": {
+        "query": "wiskunde toets",
+        "start": "2026-12-01",
+        "end": "2026-12-31"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "search_everything",
+            "args": {
+              "query": "wiskunde toets",
+              "start": "2026-12-01",
+              "end": "2026-12-31"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "zoek without dates only passes query",
+      "call": "zoek",
+      "args": {
+        "query": "mentor"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "search_everything",
+            "args": {
+              "query": "mentor"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "zoek with search disabled is refused",
+      "call": "zoek",
+      "args": {
+        "query": "mentor"
+      },
+      "allowed": [],
+      "expected": {
+        "error": "Tool 'search_everything' is niet ingeschakeld in de huidige instellingen."
+      }
+    },
+    {
+      "name": "cijfers expands with schoolyear and today placeholders plus vak",
+      "call": "cijfers",
+      "args": {
+        "vak": "Wiskunde"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "get_full_grade_overview",
+            "args": {
+              "schoolyear_id": "{{schoolyear_id}}",
+              "einde": "{{today}}",
+              "vak": "Wiskunde"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "cijfers without vak expands with placeholders only",
+      "call": "cijfers",
+      "args": {},
+      "expected": {
+        "calls": [
+          {
+            "name": "get_full_grade_overview",
+            "args": {
+              "schoolyear_id": "{{schoolyear_id}}",
+              "einde": "{{today}}"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "cijfers with grade overview disabled is refused",
+      "call": "cijfers",
+      "args": {},
+      "allowed": [],
+      "expected": {
+        "error": "Tool 'get_full_grade_overview' is niet ingeschakeld in de huidige instellingen."
+      }
+    },
+    {
+      "name": "plan_toevoegen maps every item and defaults item_type",
+      "call": "plan_toevoegen",
+      "args": {
+        "items": [
+          {
+            "title": "Wiskunde leren",
+            "start": "2026-12-07T16:00:00",
+            "end": "2026-12-07T17:00:00"
+          },
+          {
+            "title": "Frans herhalen",
+            "start": "2026-12-07T17:15:00",
+            "end": "2026-12-07T17:45:00",
+            "item_type": "homework_review"
+          }
+        ]
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "create_ai_schedule_item",
+            "args": {
+              "title": "Wiskunde leren",
+              "start": "2026-12-07T16:00:00",
+              "end": "2026-12-07T17:00:00",
+              "item_type": "study_block"
+            }
+          },
+          {
+            "name": "create_ai_schedule_item",
+            "args": {
+              "title": "Frans herhalen",
+              "start": "2026-12-07T17:15:00",
+              "end": "2026-12-07T17:45:00",
+              "item_type": "homework_review"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "plan_toevoegen item missing end shows the compact schema",
+      "call": "plan_toevoegen",
+      "args": {
+        "items": [
+          {
+            "title": "Wiskunde leren",
+            "start": "2026-12-07T16:00:00"
+          }
+        ]
+      },
+      "expected": {
+        "error": "Ontbrekende verplichte argumenten voor plan_toevoegen (item 1): end. Parameters: {\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"description\":\"Lijst van plan-items\",\"items\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"Titel van het item\"},\"start\":{\"type\":\"string\",\"description\":\"Start ISO 8601 (Europe/Amsterdam)\"},\"end\":{\"type\":\"string\",\"description\":\"Einde ISO 8601 (Europe/Amsterdam)\"},\"item_type\":{\"type\":\"string\",\"description\":\"Type item (standaard study_block)\"}},\"required\":[\"title\",\"start\",\"end\"]}}},\"required\":[\"items\"]}"
+      }
+    },
+    {
+      "name": "plan_toevoegen with create disabled is refused",
+      "call": "plan_toevoegen",
+      "args": {
+        "items": [
+          {
+            "title": "Wiskunde leren",
+            "start": "2026-12-07T16:00:00",
+            "end": "2026-12-07T17:00:00"
+          }
+        ]
+      },
+      "allowed": [],
+      "expected": {
+        "error": "Tool 'create_ai_schedule_item' is niet ingeschakeld in de huidige instellingen."
+      }
+    },
+    {
+      "name": "plan_toevoegen empty items is refused",
+      "call": "plan_toevoegen",
+      "args": {
+        "items": []
+      },
+      "expected": {
+        "error": "plan_toevoegen: items mag niet leeg zijn."
+      }
+    },
+    {
+      "name": "plan_wijzig klaar completes the item",
+      "call": "plan_wijzig",
+      "args": {
+        "id": "item-1",
+        "actie": "klaar"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "complete_ai_schedule_item",
+            "args": {
+              "id": "item-1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "plan_wijzig verwijder deletes the item",
+      "call": "plan_wijzig",
+      "args": {
+        "id": "item-2",
+        "actie": "verwijder"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "delete_ai_schedule_item",
+            "args": {
+              "id": "item-2"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "plan_wijzig only start moves the item",
+      "call": "plan_wijzig",
+      "args": {
+        "id": "item-3",
+        "start": "2026-12-08T15:00:00"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "move_ai_schedule_item",
+            "args": {
+              "id": "item-3",
+              "new_start": "2026-12-08T15:00:00"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "plan_wijzig title updates the item",
+      "call": "plan_wijzig",
+      "args": {
+        "id": "item-4",
+        "title": "Nieuwe titel"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "update_ai_schedule_item",
+            "args": {
+              "id": "item-4",
+              "title": "Nieuwe titel"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "plan_wijzig start plus end updates instead of moving",
+      "call": "plan_wijzig",
+      "args": {
+        "id": "item-5",
+        "start": "2026-12-08T15:00:00",
+        "end": "2026-12-08T16:00:00"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "update_ai_schedule_item",
+            "args": {
+              "id": "item-5",
+              "start": "2026-12-08T15:00:00",
+              "end": "2026-12-08T16:00:00"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "plan_wijzig only id falls through to update",
+      "call": "plan_wijzig",
+      "args": {
+        "id": "item-6"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "update_ai_schedule_item",
+            "args": {
+              "id": "item-6"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "plan_wijzig disabled target is refused",
+      "call": "plan_wijzig",
+      "args": {
+        "id": "item-7",
+        "actie": "klaar"
+      },
+      "allowed": ["update_ai_schedule_item"],
+      "expected": {
+        "error": "Tool 'complete_ai_schedule_item' is niet ingeschakeld in de huidige instellingen."
+      }
+    },
+    {
+      "name": "plan_wijzig missing id shows its schema",
+      "call": "plan_wijzig",
+      "args": {
+        "title": "Zonder id"
+      },
+      "expected": {
+        "error": "Ontbrekende verplichte argumenten voor plan_wijzig: id. Parameters: {\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"ID van het plan-item\"},\"start\":{\"type\":\"string\",\"description\":\"Nieuwe start ISO 8601 (Europe/Amsterdam)\"},\"end\":{\"type\":\"string\",\"description\":\"Nieuw einde ISO 8601 (Europe/Amsterdam)\"},\"title\":{\"type\":\"string\",\"description\":\"Nieuwe titel\"},\"actie\":{\"type\":\"string\",\"description\":\"klaar (voltooien) of verwijder (verwijderen)\"}},\"required\":[\"id\"]}"
+      }
+    },
+    {
+      "name": "plan_wijzig invalid actie is refused",
+      "call": "plan_wijzig",
+      "args": {
+        "id": "item-8",
+        "actie": "verplaats"
+      },
+      "expected": {
+        "error": "plan_wijzig: actie moet 'klaar' of 'verwijder' zijn."
+      }
+    },
+    {
+      "name": "run calls a real tool without args",
+      "call": "run",
+      "args": {
+        "tool": "get_studiewijzers"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "get_studiewijzers",
+            "args": {}
+          }
+        ]
+      }
+    },
+    {
+      "name": "run passes a real args object through",
+      "call": "run",
+      "args": {
+        "tool": "search_messages",
+        "args": {
+          "query": "mentor",
+          "limit": 5
+        }
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "search_messages",
+            "args": {
+              "query": "mentor",
+              "limit": 5
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "run parses args sent as a JSON string",
+      "call": "run",
+      "args": {
+        "tool": "send_message",
+        "args": "{\"subject\":\"Huiswerk\",\"body\":\"Wat is de opdracht?\",\"recipients\":[{\"id\":12},{\"id\":34,\"type\":\"docent\"}]}"
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "send_message",
+            "args": {
+              "subject": "Huiswerk",
+              "body": "Wat is de opdracht?",
+              "recipients": [
+                {
+                  "id": 12
+                },
+                {
+                  "id": 34,
+                  "type": "docent"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "run may target a real tool already covered by a compact tool",
+      "call": "run",
+      "args": {
+        "tool": "get_calendar_events",
+        "args": {
+          "start": "2026-12-07",
+          "end": "2026-12-13"
+        }
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "get_calendar_events",
+            "args": {
+              "start": "2026-12-07",
+              "end": "2026-12-13"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "run refuses an unknown target",
+      "call": "run",
+      "args": {
+        "tool": "bestaat_niet"
+      },
+      "expected": {
+        "error": "Onbekende tool: bestaat_niet. Kies een tool uit de lijst of gebruik run."
+      }
+    },
+    {
+      "name": "run refuses a disabled target",
+      "call": "run",
+      "args": {
+        "tool": "send_message",
+        "args": {
+          "subject": "x",
+          "body": "y",
+          "recipients": []
+        }
+      },
+      "allowed": ["search_everything"],
+      "expected": {
+        "error": "Tool 'send_message' is niet ingeschakeld in de huidige instellingen."
+      }
+    },
+    {
+      "name": "run refuses a nested run",
+      "call": "run",
+      "args": {
+        "tool": "run",
+        "args": {
+          "tool": "get_server_info"
+        }
+      },
+      "expected": {
+        "error": "run mag niet opnieuw run aanroepen. Kies een echte tool."
+      }
+    },
+    {
+      "name": "run missing required target arg shows the real tool schema",
+      "call": "run",
+      "args": {
+        "tool": "send_message",
+        "args": {
+          "subject": "Hoi"
+        }
+      },
+      "expected": {
+        "error": "Ontbrekende verplichte argumenten voor send_message: body, recipients. Parameters: {\"type\":\"object\",\"properties\":{\"subject\":{\"type\":\"string\",\"description\":\"Onderwerp van het bericht\"},\"body\":{\"type\":\"string\",\"description\":\"Inhoud van het bericht\"},\"recipients\":{\"type\":\"array\",\"description\":\"Lijst van ontvangers, elk met id en type (leerling/docent/klas).\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"type\":{\"type\":\"string\",\"enum\":[\"leerling\",\"docent\",\"klas\"],\"default\":\"leerling\"}},\"required\":[\"id\"]}}},\"required\":[\"subject\",\"body\",\"recipients\"]}"
+      }
+    },
+    {
+      "name": "run missing tool shows the compact run schema",
+      "call": "run",
+      "args": {},
+      "expected": {
+        "error": "Ontbrekende verplichte argumenten voor run: tool. Parameters: {\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"description\":\"Naam van de echte tool\"},\"args\":{\"description\":\"Argumenten voor de tool (object of JSON-string)\"}},\"required\":[\"tool\"]}"
+      }
+    },
+    {
+      "name": "run rejects invalid JSON in args",
+      "call": "run",
+      "args": {
+        "tool": "send_message",
+        "args": "{niet geldig"
+      },
+      "expected": {
+        "error": "run: args moet een JSON-object zijn."
+      }
+    },
+    {
+      "name": "run rejects a JSON args value that is not an object",
+      "call": "run",
+      "args": {
+        "tool": "send_message",
+        "args": "[]"
+      },
+      "expected": {
+        "error": "run: args moet een JSON-object zijn."
+      }
+    },
+    {
+      "name": "a real allowed tool called directly passes through unchanged",
+      "call": "get_calendar_events",
+      "args": {
+        "start": "2026-12-07",
+        "end": "2026-12-13",
+        "limit": 5
+      },
+      "expected": {
+        "calls": [
+          {
+            "name": "get_calendar_events",
+            "args": {
+              "start": "2026-12-07",
+              "end": "2026-12-13",
+              "limit": 5
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a real disabled tool called directly is refused",
+      "call": "send_message",
+      "args": {},
+      "allowed": [],
+      "expected": {
+        "error": "Tool 'send_message' is niet ingeschakeld in de huidige instellingen."
+      }
+    },
+    {
+      "name": "an unknown tool called directly is refused",
+      "call": "onbekend",
+      "args": {},
+      "expected": {
+        "error": "Onbekende tool: onbekend. Kies een tool uit de lijst of gebruik run."
+      }
+    }
+  ]
+}

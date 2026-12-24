@@ -804,55 +804,6 @@ fn dedupe_key(name: &str, args: &Value) -> String {
     format!("{}\n{}", name, canonical_json(args))
 }
 
-/// Repair sloppy model calls before dispatch (T3.7): fuzzy tool names,
-/// string→number/bool coercion, Dutch dates/times.
-fn is_write_tool_name(name: &str) -> bool {
-    name == "send_message"
-        || name == "mark_messages_read"
-        || name == "create_calendar_event"
-        || name == "update_calendar_event"
-        || name == "delete_calendar_event"
-        || name == "delete_calendar_events"
-        || name == "undo_last_calendar_change"
-        || crate::ai::tools::NOTES_WRITE_TOOLS.contains(&name)
-        || PLAN_WRITE_TOOLS.contains(&name)
-        || name == "run_update_ai_schedule"
-        || name == "undo_last_ai_plan_change"
-        || name == "set_reminder"
-        || name == "cancel_reminder"
-}
-
-fn claims_change(text: &str) -> bool {
-    let t = text.to_lowercase();
-    [
-        "toegevoegd",
-        "aangemaakt",
-        "verzonden",
-        "verstuurd",
-        "gepland",
-        "verwijderd",
-        "verplaatst",
-        "ingesteld",
-    ]
-    .iter()
-    .any(|w| t.contains(w))
-}
-
-fn promises_action(text: &str) -> bool {
-    let t = text.to_lowercase();
-    [
-        "ik ga",
-        "ik zal",
-        "ik voeg",
-        "ik plan",
-        "zo meteen",
-        "laat me",
-    ]
-    .iter()
-    .any(|w| t.contains(w))
-        || text.trim_end().ends_with(':')
-}
-
 fn repair_tool_call_args(calls: &mut [providers::ToolCall]) {
     let specs = crate::ai::spec::tool_specs();
     let names: Vec<&str> = specs.iter().map(|t| t.name.as_str()).collect();
@@ -937,16 +888,6 @@ pub async fn ai_chat_with_tools(
     let pack_set: std::collections::HashSet<&str> = packs.iter().map(|p| p.as_str()).collect();
     tools.retain(|t| pack_set.contains(t.pack.as_str()));
     let pack_refs: Vec<&str> = packs.iter().map(|p| p.as_str()).collect();
-    let needs_action = packs.iter().any(|p| {
-        matches!(
-            p.as_str(),
-            "plan" | "reminders" | "messages" | "notes" | "calendar"
-        )
-    }) && regex::Regex::new(
-        r"(?i)\b(voeg|maak|zet|plan|verplaats|verwijder|stuur|herinner|noteer|schrijf|pas)\b",
-    )
-    .map(|re| re.is_match(&last_user))
-    .unwrap_or(false);
     let notes = notes_prompt_for(
         &notes_state,
         config.ai_notes_use_in_chats,
@@ -1017,8 +958,6 @@ pub async fn ai_chat_with_tools(
     let mut plan_writes: usize = 0;
     let mut plan_changed = false;
     let mut tool_calls_seen = false;
-    let mut successful_writes = 0usize;
-    let mut nudges = 0usize;
     let mut budget_tripped = false;
     let mut trim_retried = false;
     let mut rounds_used: usize = 0;
@@ -1104,32 +1043,8 @@ pub async fn ai_chat_with_tools(
             final_content = result.content.clone();
         }
 
-        // If no tool calls, verify the reply before accepting it (T4.1/T4.2).
+        // If no tool calls, accept the reply.
         if result.tool_calls.is_empty() {
-            let text = result.content.trim().to_string();
-            let claim = claims_change(&text);
-            let asks = text.ends_with('?') || text.contains("?\n");
-            let needs_write = needs_action && successful_writes == 0 && !asks;
-            let promise = promises_action(&text);
-            if nudges < 2 && (needs_write || promise || (claim && successful_writes == 0)) {
-                nudges += 1;
-                current_messages.push(providers::AiMessage::simple(
-                    "assistant",
-                    result.content.clone(),
-                ));
-                current_messages.push(providers::AiMessage::simple(
-                    "system",
-                    if claim && successful_writes == 0 {
-                        "Je claimt een wijziging, maar er is geen geslaagde schrijftool. Voer de actie nu uit met de juiste tool, of zeg eerlijk dat er niets is gewijzigd."
-                    } else {
-                        "Je hebt de actie nog niet uitgevoerd. Roep nu de juiste tool aan. Kan het niet, zeg dat in één zin."
-                    },
-                ));
-                continue;
-            }
-            if claim && successful_writes == 0 {
-                final_content = "Er is nog niets gewijzigd.".to_string();
-            }
             break;
         }
         tool_calls_seen = true;
@@ -1306,12 +1221,6 @@ pub async fn ai_chat_with_tools(
                     },
                     Ok(tr) => tr,
                 };
-                if tool_result.success
-                    && is_write_tool_name(&tool_call.name)
-                    && tool_result.data.get("status").and_then(|v| v.as_str()) != Some("preview")
-                {
-                    successful_writes += 1;
-                }
                 if !tool_result.success {
                     log::error!(
                         "AI tool '{}' failed. Arguments: {} Error: {}",

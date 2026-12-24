@@ -1,0 +1,925 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "array of objects as table",
+      "input": [
+        {
+          "id": 1,
+          "titel": "Wiskunde\nhuiswerk",
+          "start": "2026-12-01T08:30:00",
+          "einde": "2026-12-01T09:20:00",
+          "lokaal": "Lokaal 12 | B",
+          "leeg": null,
+          "docent": {
+            "id": 5,
+            "naam": "Jansen"
+          }
+        },
+        {
+          "id": 2,
+          "titel": "Engels",
+          "start": "2026-12-01T09:30:00.000",
+          "einde": "2026-12-01T10:20:00",
+          "leeg": null,
+          "docent": {
+            "id": 6,
+            "naam": "De Vries"
+          },
+          "extra": "alleen hier"
+        }
+      ],
+      "maxChars": 6000,
+      "expected": "id|titel|start|einde|lokaal|docent.id|docent.naam|extra\n1|Wiskunde huiswerk|2026-12-01 08:30|2026-12-01 09:20|Lokaal 12   B|5|Jansen|\n2|Engels|2026-12-01 09:30|2026-12-01 10:20||6|De Vries|alleen hier"
+    },
+    {
+      "name": "id column kept even when empty in every row",
+      "input": [
+        {
+          "id": "",
+          "naam": "A"
+        },
+        {
+          "id": "",
+          "naam": "B"
+        }
+      ],
+      "maxChars": 6000,
+      "expected": "id|naam\n|A\n|B"
+    },
+    {
+      "name": "rows dropped from the end over maxChars",
+      "input": [
+        {
+          "id": 1,
+          "titel": "Les een",
+          "lokaal": "Lokaal 12"
+        },
+        {
+          "id": 2,
+          "titel": "Les twee",
+          "lokaal": "Lokaal 13"
+        },
+        {
+          "id": 3,
+          "titel": "Les drie",
+          "lokaal": "Lokaal 14"
+        },
+        {
+          "id": 4,
+          "titel": "Les vier",
+          "lokaal": "Lokaal 15"
+        },
+        {
+          "id": 5,
+          "titel": "Les vijf",
+          "lokaal": "Lokaal 16"
+        }
+      ],
+      "maxChars": 82,
+      "expected": "id|titel|lokaal\n1|Les een|Lokaal 12\n2|Les twee|Lokaal 13\n(+3 meer; gebruik offset)"
+    },
+    {
+      "name": "plain object with scalar lines and table under key",
+      "input": {
+        "count": 2,
+        "items": [
+          {
+            "id": 1,
+            "titel": "Les een",
+            "start": "2026-12-01T08:30:00"
+          },
+          {
+            "id": 2,
+            "titel": "Les twee",
+            "start": "2026-12-01T09:30:00"
+          }
+        ],
+        "bron": "agenda"
+      },
+      "maxChars": 6000,
+      "expected": "count: 2\nitems:\nid|titel|start\n1|Les een|2026-12-01 08:30\n2|Les twee|2026-12-01 09:30\nbron: agenda"
+    },
+    {
+      "name": "plain object table rows trimmed under key",
+      "input": {
+        "dagen": [
+          {
+            "id": 1,
+            "naam": "maandag lesrooster ochtend"
+          },
+          {
+            "id": 2,
+            "naam": "dinsdag lesrooster ochtend"
+          },
+          {
+            "id": 3,
+            "naam": "woensdag lesrooster ochtend"
+          },
+          {
+            "id": 4,
+            "naam": "donderdag lesrooster ochtend"
+          },
+          {
+            "id": 5,
+            "naam": "vrijdag lesrooster ochtend"
+          }
+        ],
+        "vak": "wiskunde"
+      },
+      "maxChars": 120,
+      "expected": "dagen:\nid|naam\n1|maandag lesrooster ochtend\n2|dinsdag lesrooster ochtend\n(+3 meer; gebruik offset)\nvak: wiskunde"
+    },
+    {
+      "name": "string passes through under cap",
+      "input": "Bijlage: dit is tekst met\nnieuwe regels en een | streep.",
+      "maxChars": 6000,
+      "expected": "Bijlage: dit is tekst met\nnieuwe regels en een | streep."
+    },
+    {
+      "name": "long string is capped unicode-safe",
+      "input": "🎓🎓🎓🎓🎓🎓🎓🎓🎓🎓🎓🎓",
+      "maxChars": 10,
+      "expected": "🎓🎓🎓🎓🎓🎓🎓🎓🎓…"
+    },
+    {
+      "name": "error stays JSON",
+      "input": {
+        "error": "Niet gevonden",
+        "code": 404
+      },
+      "maxChars": 6000,
+      "expected": "{\"error\":\"Niet gevonden\",\"code\":404}"
+    },
+    {
+      "name": "empty array and primitive arrays stay JSON",
+      "input": [],
+      "maxChars": 6000,
+      "expected": "[]"
+    },
+    {
+      "name": "array of scalars stays JSON",
+      "input": [1, 2, 3],
+      "maxChars": 6000,
+      "expected": "[1,2,3]"
+    },
+    {
+      "name": "30 lessons compact to at most 45 percent of JSON",
+      "input": [
+        {
+          "Id": 1000,
+          "Start": "2026-12-01T08:30:00",
+          "Einde": "2026-12-01T08:20:00",
+          "Omschrijving": "Wiskunde",
+          "Lokatie": "Lokaal 10",
+          "Docent": {
+            "Id": 5,
+            "Naam": "Jansen"
+          },
+          "Vak": {
+            "Id": 7,
+            "Naam": "Wiskunde"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1001,
+          "Start": "2026-12-01T09:30:00",
+          "Einde": "2026-12-01T09:20:00",
+          "Omschrijving": "Nederlands",
+          "Lokatie": "Lokaal 11",
+          "Docent": {
+            "Id": 6,
+            "Naam": "De Vries"
+          },
+          "Vak": {
+            "Id": 8,
+            "Naam": "Nederlands"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1002,
+          "Start": "2026-12-01T10:30:00",
+          "Einde": "2026-12-01T10:20:00",
+          "Omschrijving": "Engels",
+          "Lokatie": "Lokaal 12",
+          "Docent": {
+            "Id": 7,
+            "Naam": "Bakker"
+          },
+          "Vak": {
+            "Id": 9,
+            "Naam": "Engels"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1003,
+          "Start": "2026-12-01T11:30:00",
+          "Einde": "2026-12-01T11:20:00",
+          "Omschrijving": "Biologie",
+          "Lokatie": "Lokaal 13",
+          "Docent": {
+            "Id": 8,
+            "Naam": "Visser"
+          },
+          "Vak": {
+            "Id": 10,
+            "Naam": "Biologie"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1004,
+          "Start": "2026-12-01T12:30:00",
+          "Einde": "2026-12-01T12:20:00",
+          "Omschrijving": "Geschiedenis",
+          "Lokatie": "Lokaal 14",
+          "Docent": {
+            "Id": 9,
+            "Naam": "Smit"
+          },
+          "Vak": {
+            "Id": 11,
+            "Naam": "Geschiedenis"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1005,
+          "Start": "2026-12-01T13:30:00",
+          "Einde": "2026-12-01T13:20:00",
+          "Omschrijving": "Frans",
+          "Lokatie": "Lokaal 15",
+          "Docent": {
+            "Id": 10,
+            "Naam": "Mulder"
+          },
+          "Vak": {
+            "Id": 12,
+            "Naam": "Frans"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1006,
+          "Start": "2026-12-02T08:30:00",
+          "Einde": "2026-12-02T08:20:00",
+          "Omschrijving": "Wiskunde",
+          "Lokatie": "Lokaal 16",
+          "Docent": {
+            "Id": 5,
+            "Naam": "Jansen"
+          },
+          "Vak": {
+            "Id": 7,
+            "Naam": "Wiskunde"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1007,
+          "Start": "2026-12-02T09:30:00",
+          "Einde": "2026-12-02T09:20:00",
+          "Omschrijving": "Nederlands",
+          "Lokatie": "Lokaal 17",
+          "Docent": {
+            "Id": 6,
+            "Naam": "De Vries"
+          },
+          "Vak": {
+            "Id": 8,
+            "Naam": "Nederlands"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1008,
+          "Start": "2026-12-02T10:30:00",
+          "Einde": "2026-12-02T10:20:00",
+          "Omschrijving": "Engels",
+          "Lokatie": "Lokaal 10",
+          "Docent": {
+            "Id": 7,
+            "Naam": "Bakker"
+          },
+          "Vak": {
+            "Id": 9,
+            "Naam": "Engels"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1009,
+          "Start": "2026-12-02T11:30:00",
+          "Einde": "2026-12-02T11:20:00",
+          "Omschrijving": "Biologie",
+          "Lokatie": "Lokaal 11",
+          "Docent": {
+            "Id": 8,
+            "Naam": "Visser"
+          },
+          "Vak": {
+            "Id": 10,
+            "Naam": "Biologie"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1010,
+          "Start": "2026-12-02T12:30:00",
+          "Einde": "2026-12-02T12:20:00",
+          "Omschrijving": "Geschiedenis",
+          "Lokatie": "Lokaal 12",
+          "Docent": {
+            "Id": 9,
+            "Naam": "Smit"
+          },
+          "Vak": {
+            "Id": 11,
+            "Naam": "Geschiedenis"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1011,
+          "Start": "2026-12-02T13:30:00",
+          "Einde": "2026-12-02T13:20:00",
+          "Omschrijving": "Frans",
+          "Lokatie": "Lokaal 13",
+          "Docent": {
+            "Id": 10,
+            "Naam": "Mulder"
+          },
+          "Vak": {
+            "Id": 12,
+            "Naam": "Frans"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1012,
+          "Start": "2026-12-03T08:30:00",
+          "Einde": "2026-12-03T08:20:00",
+          "Omschrijving": "Wiskunde",
+          "Lokatie": "Lokaal 14",
+          "Docent": {
+            "Id": 5,
+            "Naam": "Jansen"
+          },
+          "Vak": {
+            "Id": 7,
+            "Naam": "Wiskunde"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1013,
+          "Start": "2026-12-03T09:30:00",
+          "Einde": "2026-12-03T09:20:00",
+          "Omschrijving": "Nederlands",
+          "Lokatie": "Lokaal 15",
+          "Docent": {
+            "Id": 6,
+            "Naam": "De Vries"
+          },
+          "Vak": {
+            "Id": 8,
+            "Naam": "Nederlands"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1014,
+          "Start": "2026-12-03T10:30:00",
+          "Einde": "2026-12-03T10:20:00",
+          "Omschrijving": "Engels",
+          "Lokatie": "Lokaal 16",
+          "Docent": {
+            "Id": 7,
+            "Naam": "Bakker"
+          },
+          "Vak": {
+            "Id": 9,
+            "Naam": "Engels"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1015,
+          "Start": "2026-12-03T11:30:00",
+          "Einde": "2026-12-03T11:20:00",
+          "Omschrijving": "Biologie",
+          "Lokatie": "Lokaal 17",
+          "Docent": {
+            "Id": 8,
+            "Naam": "Visser"
+          },
+          "Vak": {
+            "Id": 10,
+            "Naam": "Biologie"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1016,
+          "Start": "2026-12-03T12:30:00",
+          "Einde": "2026-12-03T12:20:00",
+          "Omschrijving": "Geschiedenis",
+          "Lokatie": "Lokaal 10",
+          "Docent": {
+            "Id": 9,
+            "Naam": "Smit"
+          },
+          "Vak": {
+            "Id": 11,
+            "Naam": "Geschiedenis"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1017,
+          "Start": "2026-12-03T13:30:00",
+          "Einde": "2026-12-03T13:20:00",
+          "Omschrijving": "Frans",
+          "Lokatie": "Lokaal 11",
+          "Docent": {
+            "Id": 10,
+            "Naam": "Mulder"
+          },
+          "Vak": {
+            "Id": 12,
+            "Naam": "Frans"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1018,
+          "Start": "2026-12-04T08:30:00",
+          "Einde": "2026-12-04T08:20:00",
+          "Omschrijving": "Wiskunde",
+          "Lokatie": "Lokaal 12",
+          "Docent": {
+            "Id": 5,
+            "Naam": "Jansen"
+          },
+          "Vak": {
+            "Id": 7,
+            "Naam": "Wiskunde"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1019,
+          "Start": "2026-12-04T09:30:00",
+          "Einde": "2026-12-04T09:20:00",
+          "Omschrijving": "Nederlands",
+          "Lokatie": "Lokaal 13",
+          "Docent": {
+            "Id": 6,
+            "Naam": "De Vries"
+          },
+          "Vak": {
+            "Id": 8,
+            "Naam": "Nederlands"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1020,
+          "Start": "2026-12-04T10:30:00",
+          "Einde": "2026-12-04T10:20:00",
+          "Omschrijving": "Engels",
+          "Lokatie": "Lokaal 14",
+          "Docent": {
+            "Id": 7,
+            "Naam": "Bakker"
+          },
+          "Vak": {
+            "Id": 9,
+            "Naam": "Engels"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1021,
+          "Start": "2026-12-04T11:30:00",
+          "Einde": "2026-12-04T11:20:00",
+          "Omschrijving": "Biologie",
+          "Lokatie": "Lokaal 15",
+          "Docent": {
+            "Id": 8,
+            "Naam": "Visser"
+          },
+          "Vak": {
+            "Id": 10,
+            "Naam": "Biologie"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1022,
+          "Start": "2026-12-04T12:30:00",
+          "Einde": "2026-12-04T12:20:00",
+          "Omschrijving": "Geschiedenis",
+          "Lokatie": "Lokaal 16",
+          "Docent": {
+            "Id": 9,
+            "Naam": "Smit"
+          },
+          "Vak": {
+            "Id": 11,
+            "Naam": "Geschiedenis"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1023,
+          "Start": "2026-12-04T13:30:00",
+          "Einde": "2026-12-04T13:20:00",
+          "Omschrijving": "Frans",
+          "Lokatie": "Lokaal 17",
+          "Docent": {
+            "Id": 10,
+            "Naam": "Mulder"
+          },
+          "Vak": {
+            "Id": 12,
+            "Naam": "Frans"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1024,
+          "Start": "2026-12-05T08:30:00",
+          "Einde": "2026-12-05T08:20:00",
+          "Omschrijving": "Wiskunde",
+          "Lokatie": "Lokaal 10",
+          "Docent": {
+            "Id": 5,
+            "Naam": "Jansen"
+          },
+          "Vak": {
+            "Id": 7,
+            "Naam": "Wiskunde"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1025,
+          "Start": "2026-12-05T09:30:00",
+          "Einde": "2026-12-05T09:20:00",
+          "Omschrijving": "Nederlands",
+          "Lokatie": "Lokaal 11",
+          "Docent": {
+            "Id": 6,
+            "Naam": "De Vries"
+          },
+          "Vak": {
+            "Id": 8,
+            "Naam": "Nederlands"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1026,
+          "Start": "2026-12-05T10:30:00",
+          "Einde": "2026-12-05T10:20:00",
+          "Omschrijving": "Engels",
+          "Lokatie": "Lokaal 12",
+          "Docent": {
+            "Id": 7,
+            "Naam": "Bakker"
+          },
+          "Vak": {
+            "Id": 9,
+            "Naam": "Engels"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1027,
+          "Start": "2026-12-05T11:30:00",
+          "Einde": "2026-12-05T11:20:00",
+          "Omschrijving": "Biologie",
+          "Lokatie": "Lokaal 13",
+          "Docent": {
+            "Id": 8,
+            "Naam": "Visser"
+          },
+          "Vak": {
+            "Id": 10,
+            "Naam": "Biologie"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1028,
+          "Start": "2026-12-05T12:30:00",
+          "Einde": "2026-12-05T12:20:00",
+          "Omschrijving": "Geschiedenis",
+          "Lokatie": "Lokaal 14",
+          "Docent": {
+            "Id": 9,
+            "Naam": "Smit"
+          },
+          "Vak": {
+            "Id": 11,
+            "Naam": "Geschiedenis"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        },
+        {
+          "Id": 1029,
+          "Start": "2026-12-05T13:30:00",
+          "Einde": "2026-12-05T13:20:00",
+          "Omschrijving": "Frans",
+          "Lokatie": "Lokaal 15",
+          "Docent": {
+            "Id": 10,
+            "Naam": "Mulder"
+          },
+          "Vak": {
+            "Id": 12,
+            "Naam": "Frans"
+          },
+          "DuurtHeleDag": false,
+          "IsOnlineDeelname": false,
+          "HeeftBijlagen": false,
+          "Status": 2,
+          "Type": 16,
+          "Subtype": null,
+          "Inhoud": null,
+          "Aantekening": null,
+          "Opmerking": null,
+          "Afgerond": false
+        }
+      ],
+      "maxChars": 6000,
+      "maxRatio": 0.45,
+      "expected": "Id|Start|Einde|Omschrijving|Lokatie|Docent.Id|Docent.Naam|Vak.Id|Vak.Naam|DuurtHeleDag|IsOnlineDeelname|HeeftBijlagen|Status|Type|Afgerond\n1000|2026-12-01 08:30|2026-12-01 08:20|Wiskunde|Lokaal 10|5|Jansen|7|Wiskunde|false|false|false|2|16|false\n1001|2026-12-01 09:30|2026-12-01 09:20|Nederlands|Lokaal 11|6|De Vries|8|Nederlands|false|false|false|2|16|false\n1002|2026-12-01 10:30|2026-12-01 10:20|Engels|Lokaal 12|7|Bakker|9|Engels|false|false|false|2|16|false\n1003|2026-12-01 11:30|2026-12-01 11:20|Biologie|Lokaal 13|8|Visser|10|Biologie|false|false|false|2|16|false\n1004|2026-12-01 12:30|2026-12-01 12:20|Geschiedenis|Lokaal 14|9|Smit|11|Geschiedenis|false|false|false|2|16|false\n1005|2026-12-01 13:30|2026-12-01 13:20|Frans|Lokaal 15|10|Mulder|12|Frans|false|false|false|2|16|false\n1006|2026-12-02 08:30|2026-12-02 08:20|Wiskunde|Lokaal 16|5|Jansen|7|Wiskunde|false|false|false|2|16|false\n1007|2026-12-02 09:30|2026-12-02 09:20|Nederlands|Lokaal 17|6|De Vries|8|Nederlands|false|false|false|2|16|false\n1008|2026-12-02 10:30|2026-12-02 10:20|Engels|Lokaal 10|7|Bakker|9|Engels|false|false|false|2|16|false\n1009|2026-12-02 11:30|2026-12-02 11:20|Biologie|Lokaal 11|8|Visser|10|Biologie|false|false|false|2|16|false\n1010|2026-12-02 12:30|2026-12-02 12:20|Geschiedenis|Lokaal 12|9|Smit|11|Geschiedenis|false|false|false|2|16|false\n1011|2026-12-02 13:30|2026-12-02 13:20|Frans|Lokaal 13|10|Mulder|12|Frans|false|false|false|2|16|false\n1012|2026-12-03 08:30|2026-12-03 08:20|Wiskunde|Lokaal 14|5|Jansen|7|Wiskunde|false|false|false|2|16|false\n1013|2026-12-03 09:30|2026-12-03 09:20|Nederlands|Lokaal 15|6|De Vries|8|Nederlands|false|false|false|2|16|false\n1014|2026-12-03 10:30|2026-12-03 10:20|Engels|Lokaal 16|7|Bakker|9|Engels|false|false|false|2|16|false\n1015|2026-12-03 11:30|2026-12-03 11:20|Biologie|Lokaal 17|8|Visser|10|Biologie|false|false|false|2|16|false\n1016|2026-12-03 12:30|2026-12-03 12:20|Geschiedenis|Lokaal 10|9|Smit|11|Geschiedenis|false|false|false|2|16|false\n1017|2026-12-03 13:30|2026-12-03 13:20|Frans|Lokaal 11|10|Mulder|12|Frans|false|false|false|2|16|false\n1018|2026-12-04 08:30|2026-12-04 08:20|Wiskunde|Lokaal 12|5|Jansen|7|Wiskunde|false|false|false|2|16|false\n1019|2026-12-04 09:30|2026-12-04 09:20|Nederlands|Lokaal 13|6|De Vries|8|Nederlands|false|false|false|2|16|false\n1020|2026-12-04 10:30|2026-12-04 10:20|Engels|Lokaal 14|7|Bakker|9|Engels|false|false|false|2|16|false\n1021|2026-12-04 11:30|2026-12-04 11:20|Biologie|Lokaal 15|8|Visser|10|Biologie|false|false|false|2|16|false\n1022|2026-12-04 12:30|2026-12-04 12:20|Geschiedenis|Lokaal 16|9|Smit|11|Geschiedenis|false|false|false|2|16|false\n1023|2026-12-04 13:30|2026-12-04 13:20|Frans|Lokaal 17|10|Mulder|12|Frans|false|false|false|2|16|false\n1024|2026-12-05 08:30|2026-12-05 08:20|Wiskunde|Lokaal 10|5|Jansen|7|Wiskunde|false|false|false|2|16|false\n1025|2026-12-05 09:30|2026-12-05 09:20|Nederlands|Lokaal 11|6|De Vries|8|Nederlands|false|false|false|2|16|false\n1026|2026-12-05 10:30|2026-12-05 10:20|Engels|Lokaal 12|7|Bakker|9|Engels|false|false|false|2|16|false\n1027|2026-12-05 11:30|2026-12-05 11:20|Biologie|Lokaal 13|8|Visser|10|Biologie|false|false|false|2|16|false\n1028|2026-12-05 12:30|2026-12-05 12:20|Geschiedenis|Lokaal 14|9|Smit|11|Geschiedenis|false|false|false|2|16|false\n1029|2026-12-05 13:30|2026-12-05 13:20|Frans|Lokaal 15|10|Mulder|12|Frans|false|false|false|2|16|false"
+    }
+  ]
+}
