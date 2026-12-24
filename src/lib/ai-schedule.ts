@@ -82,6 +82,8 @@ export interface PlanMutation {
   itemId: string;
   before: AiScheduleItem | null;
   after: AiScheduleItem | null;
+  /** Created item ids for a grouped batch undo entry (one undo entry). */
+  itemIds?: string[];
 }
 
 /** Max undo entries kept. Mirrors Rust UNDO_LIMIT. */
@@ -96,6 +98,19 @@ function recordMutation(
   after: AiScheduleItem | null,
 ): void {
   undoLog.push({ op, itemId, before, after });
+  while (undoLog.length > PLAN_UNDO_LIMIT) undoLog.shift();
+}
+
+/** Record one grouped batch creation (single undo entry for all item ids). */
+export function recordPlanBatchCreate(itemIds: string[]): void {
+  if (itemIds.length === 0) return;
+  undoLog.push({
+    op: "plan_add_batch",
+    itemId: itemIds[0],
+    before: null,
+    after: null,
+    itemIds: [...itemIds],
+  });
   while (undoLog.length > PLAN_UNDO_LIMIT) undoLog.shift();
 }
 
@@ -1082,7 +1097,12 @@ export async function getFreeSlots(
 
 /** Undo the last plan mutation (Phase 7 item 5). Web only. */
 export async function undoLastAiPlanChange(): Promise<{
-  undone: { op: string; item_id: string };
+  undone: {
+    op: string;
+    item_id: string;
+    item_ids?: string[];
+    count?: number;
+  };
   item: AiScheduleItem | null;
 }> {
   if (!isWeb())
@@ -1090,6 +1110,19 @@ export async function undoLastAiPlanChange(): Promise<{
   const entry = undoLog.pop();
   if (!entry) throw new Error("Niets om ongedaan te maken.");
   const items = await loadScheduleItems();
+  if (entry.itemIds && entry.itemIds.length > 0) {
+    const removeIds = new Set(entry.itemIds);
+    await webSaveAll(items.filter((i) => !removeIds.has(i.id)));
+    return {
+      undone: {
+        op: entry.op,
+        item_id: entry.itemId,
+        item_ids: [...entry.itemIds],
+        count: entry.itemIds.length,
+      },
+      item: null,
+    };
+  }
   if (!entry.before && entry.after) {
     await webSaveAll(items.filter((i) => i.id !== entry.itemId));
   } else if (entry.before) {

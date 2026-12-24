@@ -11,10 +11,12 @@ import {
   MAX_PLAN_WRITES_PER_TURN,
   NOTES_TOOLS,
   NOTES_WRITE_TOOLS,
+  PLAN_BATCH_THRESHOLD,
   PLAN_WRITE_TOOLS,
   WEB_TOOL_DEFS,
   confirmWebPendingAction,
   executeWebTool,
+  stagePlanAddBatch,
 } from "./web-ai-tools.ts";
 import { loadSettings } from "./stores.ts";
 import { formatNowBlock, todayAmsterdam } from "./ai-time.ts";
@@ -161,6 +163,12 @@ export interface PendingActionInfo {
   snapshot?: PendingActionEvent;
   undo_action?: string;
   count?: number | null;
+  items?: Array<{
+    title: string;
+    start: string;
+    end: string;
+    item_type?: string;
+  }>;
 }
 
 /** Live callbacks for a turn: streamed text deltas + liveness line. */
@@ -456,10 +464,7 @@ export async function aiChat(
         parallelToolCalls: profile.parallelToolCalls,
         inputTargetTokens: profile.inputTargetTokens,
         chatId,
-        messages: [
-          { role: "system", content: systemPrompt },
-          ...turnMessages,
-        ],
+        messages: [{ role: "system", content: systemPrompt }, ...turnMessages],
         tools: [],
       };
       const out = await webBackend().aiProxyStreamChat(request, {
@@ -867,12 +872,25 @@ export function webToolPolicy(
           description: d.description,
           parameters: d.parameters,
         }))
-      : allowedDefs.map((t) => ({
-          name: t.name,
-          description: t.description,
-          parameters: t.parameters,
-          pack: t.pack,
-        }));
+      : [
+          ...allowedDefs.map((t) => ({
+            name: t.name,
+            description: t.description,
+            parameters: t.parameters,
+            pack: t.pack,
+          })),
+          // Full layout also offers the compact bulk-add tool (same semantics).
+          ...(allowedDefs.some((t) => t.name === "create_ai_schedule_item")
+            ? compactToolDefs(allowedDefs)
+                .filter((d) => d.name === "plan_toevoegen")
+                .map((d) => ({
+                  name: d.name,
+                  description: d.description,
+                  parameters: d.parameters,
+                  pack: "compact",
+                }))
+            : []),
+        ];
   return { layout, profile, allowedDefs, tools };
 }
 
@@ -897,7 +915,9 @@ export function filterGradeOverviewByVak(
   if (!list) return data;
   const filtered = list.filter((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-    const name = foldVak(String((item as Record<string, unknown>)["vak"] ?? ""));
+    const name = foldVak(
+      String((item as Record<string, unknown>)["vak"] ?? ""),
+    );
     if (!name) return false;
     return name.includes(query) || query.includes(name);
   });
@@ -925,13 +945,10 @@ export function buildWebSystemPrompt(
   profile?: AiProfile,
   _packs?: string[],
 ): string {
-  const layout: PromptLayout =
-    profile?.name === "lite" ? "compact" : "full";
+  const layout: PromptLayout = profile?.name === "lite" ? "compact" : "full";
   const parts = [buildWebStaticPrompt(layout, toolsEnabled)];
   if (toolsEnabled) {
-    parts.push(
-      `Tools:\n${renderToolList(toolDefs ?? getToolsSpec().tools)}`,
-    );
+    parts.push(`Tools:\n${renderToolList(toolDefs ?? getToolsSpec().tools)}`);
   }
   const dynamic = buildWebDynamicBlock(pageContext, notes);
   if (dynamic) parts.push(dynamic);
@@ -980,10 +997,7 @@ async function webChatWithToolsLoop(
     dynamicBlock,
   );
   // Phase 3 budget: all successful tool payloads of this turn counted together.
-  let budget = new TurnBudget(
-    profile.turnMaxChars,
-    profile.toolResultMaxChars,
-  );
+  let budget = new TurnBudget(profile.turnMaxChars, profile.toolResultMaxChars);
   // Bulk cap + undo chip (plan item 5).
   let planWrites = 0;
   let planChanged = false;
@@ -992,6 +1006,141 @@ async function webChatWithToolsLoop(
   const diagTools: string[] = [];
   let schoolyearPromise: Promise<number> | null = null;
   const toolCtx = { be: sessionTierA(), tokens, personId };
+
+  interface WebBatchDescriptor {
+    items: Record<string, unknown>[];
+    staged: boolean;
+  }
+  interface WebBatchUnit {
+    kind: "direct" | "batch";
+    key: string;
+    descriptor?: WebBatchDescriptor;
+  }
+  const createPlanDef = WEB_TOOL_DEFS.find(
+    (t) => t.name === "create_ai_schedule_item",
+  );
+  let batchUnits: WebBatchUnit[] = [];
+  let batchCursor = 0;
+
+  const parseCallArgs = (raw: unknown): Record<string, unknown> | null => {
+    if (raw && typeof raw === "object" && !Array.isArray(raw))
+      return raw as Record<string, unknown>;
+    if (typeof raw === "string") {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+          return parsed as Record<string, unknown>;
+      } catch {
+        // Malformed arguments are handled by the loop.
+      }
+    }
+    return null;
+  };
+
+  const planCallKey = (args: Record<string, unknown>): string =>
+    JSON.stringify([
+      args["title"] ?? null,
+      args["start"] ?? null,
+      args["end"] ?? null,
+      args["item_type"] ?? null,
+    ]);
+
+  const repairPlanArgs = (
+    args: Record<string, unknown>,
+  ): Record<string, unknown> =>
+    repairToolArgs(args, createPlanDef?.parameters).args;
+
+  const expandedPlanItem = (item: unknown): Record<string, unknown> | null => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const rec = item as Record<string, unknown>;
+    if (
+      rec["title"] === undefined ||
+      rec["title"] === null ||
+      rec["start"] === undefined ||
+      rec["start"] === null ||
+      rec["end"] === undefined ||
+      rec["end"] === null
+    )
+      return null;
+    const rawType = rec["item_type"];
+    const itemType =
+      rawType === undefined ||
+      rawType === null ||
+      (typeof rawType === "string" && rawType.trim() === "")
+        ? "study_block"
+        : rawType;
+    return {
+      title: rec["title"],
+      start: rec["start"],
+      end: rec["end"],
+      item_type: itemType,
+    };
+  };
+
+  const preparePlanBatches = (toolCalls: LoopToolCall[]): void => {
+    batchUnits = [];
+    batchCursor = 0;
+    for (const call of toolCalls) {
+      if (call.name === "create_ai_schedule_item") {
+        const parsed = parseCallArgs(call.arguments);
+        if (!parsed) continue;
+        batchUnits.push({
+          kind: "direct",
+          key: planCallKey(repairPlanArgs(parsed)),
+        });
+        continue;
+      }
+      if (call.name !== "plan_toevoegen") continue;
+      const a = parseCallArgs(call.arguments);
+      const items = a?.["items"];
+      if (!Array.isArray(items)) continue;
+      if (items.length <= PLAN_BATCH_THRESHOLD) {
+        for (const item of items) {
+          const expanded = expandedPlanItem(item);
+          if (!expanded) continue;
+          batchUnits.push({
+            kind: "direct",
+            key: planCallKey(repairPlanArgs(expanded)),
+          });
+        }
+        continue;
+      }
+      const expandedItems = items.map(expandedPlanItem);
+      if (expandedItems.some((it) => it === null)) {
+        // Missing required fields: leave the original call untouched so the
+        // loop's compact expansion returns the error for the original id.
+        continue;
+      }
+      const repairedItems = expandedItems.map((it) =>
+        repairPlanArgs(it as Record<string, unknown>),
+      );
+      const descriptor: WebBatchDescriptor = {
+        items: repairedItems,
+        staged: false,
+      };
+      for (const item of repairedItems) {
+        batchUnits.push({
+          kind: "batch",
+          key: planCallKey(item),
+          descriptor,
+        });
+      }
+    }
+  };
+
+  const matchPlanUnit = (
+    name: string,
+    args: Record<string, unknown>,
+  ): WebBatchUnit | null => {
+    if (name !== "create_ai_schedule_item") return null;
+    const key = planCallKey(args);
+    for (let i = batchCursor; i < batchUnits.length; i++) {
+      if (batchUnits[i].key !== key) continue;
+      batchCursor = i + 1;
+      return batchUnits[i];
+    }
+    return null;
+  };
 
   const resolveCurrentSchoolyear = async (): Promise<number> => {
     const r = await executeWebTool(toolCtx, "get_schoolyears", {});
@@ -1038,9 +1187,7 @@ async function webChatWithToolsLoop(
     profile: profile.name,
     estTokensSystem: estimateTokens(`${staticPrompt}\n${dynamicBlock}`),
     estTokensTools: estimateTokens(JSON.stringify(tools)),
-    estTokensHistory: estimateTokens(
-      messages.map((m) => m.content).join("\n"),
-    ),
+    estTokensHistory: estimateTokens(messages.map((m) => m.content).join("\n")),
     nTools: tools.length,
     packs: [] as string[],
   });
@@ -1069,11 +1216,13 @@ async function webChatWithToolsLoop(
             signal: opts.signal,
             onText: (delta) => opts.onTextDelta?.(delta),
           });
+          const calls = (res.toolCalls ?? []) as LoopToolCall[];
+          preparePlanBatches(calls);
           return {
             content: res.content ?? "",
             // The backend forwards Gemini's thoughtSignature verbatim even
             // though its fallback type does not list it yet (web-api mirror).
-            toolCalls: (res.toolCalls ?? []) as LoopToolCall[],
+            toolCalls: calls,
           };
         } catch (e) {
           const info = classifyAiError(e);
@@ -1112,6 +1261,43 @@ async function webChatWithToolsLoop(
       const def = WEB_TOOL_DEFS.find((t) => t.name === name);
       const repaired = repairToolArgs(rawArgs, def?.parameters);
       const args = repaired.args;
+      const planUnit = matchPlanUnit(name, args);
+      if (planUnit?.kind === "batch" && planUnit.descriptor) {
+        const descriptor = planUnit.descriptor;
+        if (descriptor.staged) {
+          return { ok: true, data: "", args };
+        }
+        descriptor.staged = true;
+        if (!diagTools.includes("plan_toevoegen"))
+          diagTools.push("plan_toevoegen");
+        if (planWrites >= MAX_PLAN_WRITES_PER_TURN) {
+          const error =
+            `Limiet planwijzigingen bereikt (max ${MAX_PLAN_WRITES_PER_TURN} per beurt). ` +
+            "Vat samen wat je hebt gedaan en vraag de gebruiker welke wijzigingen eerst moeten.";
+          return {
+            ok: false,
+            data: { error, retryable: false },
+            error,
+            args,
+          };
+        }
+        planWrites += 1;
+        const stagedResult = await stagePlanAddBatch(toolCtx, descriptor.items);
+        if (stagedResult.success) {
+          return {
+            ok: true,
+            data: stagedResult.data,
+            staged: stagedResult.data as PendingActionInfo,
+            args,
+          };
+        }
+        return {
+          ok: false,
+          data: stagedResult.data,
+          error: stagedResult.error ?? undefined,
+          args,
+        };
+      }
       if (!diagTools.includes(name)) diagTools.push(name);
       // Bulk cap: max 10 AI plan item writes per turn, counted on attempts.
       if (PLAN_WRITE_TOOLS.includes(name)) {

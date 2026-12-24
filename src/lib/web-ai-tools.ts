@@ -56,18 +56,26 @@ import {
   completeAiScheduleItem,
   deleteAiScheduleItem,
   dismissAiScheduleItem,
+  dispatchScheduleChanged,
+  findScheduleOverlap,
   getAiSchedule,
   getAiScheduleItem,
   getFreeSlots,
   getPlanSettings,
   moveAiScheduleItem,
+  recordPlanBatchCreate,
   setHomeworkDuration,
   toPlanLessons,
   undoLastAiPlanChange,
   updateAiSchedule,
+  validateScheduleItem,
   PlanGuardrailError,
 } from "./ai-schedule.ts";
-import type { PlanLesson } from "./web-planner.ts";
+import {
+  loadScheduleItems,
+  saveScheduleItems,
+} from "./web-ai-schedule-store.ts";
+import { intervalsOverlapStr, type PlanLesson } from "./web-planner.ts";
 import { detectTest } from "./test-detection.ts";
 import { loadWebAiConfig } from "./web-ai-store.ts";
 
@@ -91,6 +99,293 @@ export const PLAN_WRITE_TOOLS = [
   "move_ai_schedule_item",
   "set_homework_duration",
 ];
+
+/** `plan_toevoegen` with more than this many items stages one batch card. */
+export const PLAN_BATCH_THRESHOLD = 3;
+/** Hard cap per batch (one plan write). Mirrors Rust. */
+export const MAX_PLAN_BATCH_ITEMS = 25;
+
+export interface PlanBatchItem {
+  title: string;
+  start: string;
+  end: string;
+  item_type: AiScheduleItem["item_type"];
+}
+
+const PLAN_ITEM_TYPES = [
+  "assignment_work",
+  "study_block",
+  "homework_review",
+  "custom",
+  "break",
+  "free_time",
+  "sleep",
+];
+
+function normalizePlanBatchItems(rawItems: unknown[]): {
+  items: PlanBatchItem[];
+  invalid: Array<{ index: number; error: string }>;
+} {
+  const items: PlanBatchItem[] = [];
+  const invalid: Array<{ index: number; error: string }> = [];
+  for (let i = 0; i < rawItems.length; i++) {
+    const rec = asRecord(rawItems[i]);
+    if (!rec) {
+      invalid.push({ index: i + 1, error: "moet een object zijn." });
+      continue;
+    }
+    const title =
+      typeof rec["title"] === "string" ? (rec["title"] as string).trim() : "";
+    let reason = "";
+    if (!title) reason = "Titel is verplicht.";
+    let startWall = "";
+    let endWall = "";
+    if (!reason) {
+      const startRaw =
+        typeof rec["start"] === "string" ? (rec["start"] as string) : "";
+      const endRaw =
+        typeof rec["end"] === "string" ? (rec["end"] as string) : "";
+      try {
+        startWall = toAmsterdamWall(startRaw);
+        endWall = toAmsterdamWall(endRaw);
+      } catch {
+        reason = "Ongeldige start/eind datum.";
+      }
+    }
+    if (!reason && endWall <= startWall) reason = "Eind moet na start liggen.";
+    if (reason) {
+      invalid.push({ index: i + 1, error: reason });
+      continue;
+    }
+    const rawType =
+      typeof rec["item_type"] === "string"
+        ? (rec["item_type"] as string).trim()
+        : "";
+    const itemType = !rawType
+      ? "study_block"
+      : PLAN_ITEM_TYPES.includes(rawType)
+        ? rawType
+        : "custom";
+    items.push({
+      title,
+      start: startWall,
+      end: endWall,
+      item_type: itemType as AiScheduleItem["item_type"],
+    });
+  }
+  return { items, invalid };
+}
+
+function planBatchError(
+  invalid: Array<{ index: number; error: string }>,
+): Record<string, unknown> {
+  const lines = invalid
+    .slice()
+    .sort((a, b) => a.index - b.index)
+    .map((x) => `item ${x.index}: ${x.error}`);
+  return {
+    error: `plan_toevoegen: ongeldige items: ${lines.join("; ")}.`,
+    invalid_items: invalid,
+  };
+}
+
+function lessonConflictLabel(lesson: PlanLesson): string {
+  const oms = (lesson.omschrijving ?? "").trim();
+  return oms || `les ${lesson.id}`;
+}
+
+function samePlanItem(
+  a: Pick<AiScheduleItem, "title" | "start" | "end" | "item_type">,
+  b: Pick<AiScheduleItem, "title" | "start" | "end" | "item_type">,
+): boolean {
+  return (
+    a.title.trim() === b.title.trim() &&
+    a.start === b.start &&
+    a.end === b.end &&
+    a.item_type === b.item_type
+  );
+}
+
+function webPlanNowIso(): string {
+  const d = new Date();
+  const p = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function newPlanBatchId(index: number): string {
+  const rand =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 8)
+      : Math.floor(Math.random() * 0xffffffff).toString(16);
+  return `ai-${Date.now()}-${index}-${rand}`;
+}
+
+/** Validate batch items (shape/dates + overlaps) as one all-or-nothing group. */
+async function validatePlanBatch(
+  ctx: WebToolContext,
+  rawItems: unknown[],
+): Promise<
+  { items: PlanBatchItem[] } | { errorData: Record<string, unknown> }
+> {
+  const { items, invalid } = normalizePlanBatchItems(rawItems);
+  if (invalid.length > 0) return { errorData: planBatchError(invalid) };
+  if (items.length === 0) {
+    return {
+      errorData: { error: "plan_toevoegen: items mag niet leeg zijn." },
+    };
+  }
+  const existing = await loadScheduleItems();
+  const { lessons } = await fetchPlanLessons(
+    ctx,
+    items.reduce((m, it) => (it.start < m ? it.start : m), items[0].start),
+    items.reduce((m, it) => (it.end > m ? it.end : m), items[0].end),
+  );
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const exempt = item.item_type === "free_time" || item.item_type === "sleep";
+    if (!exempt) {
+      const conflict = findScheduleOverlap(
+        existing,
+        item.start,
+        item.end,
+        null,
+      );
+      if (conflict) {
+        const existingItem = existing.find((it) => it.id === conflict);
+        if (!existingItem || !samePlanItem(existingItem, item)) {
+          invalid.push({
+            index: i + 1,
+            error: `Overlap met ai_item '${conflict}'.`,
+          });
+          continue;
+        }
+        // Identical item already exists (e.g. cached direct create earlier in
+        // this turn): keep it in the preview but do not write a duplicate.
+        continue;
+      }
+      let batchConflict = 0;
+      for (let j = 0; j < i; j++) {
+        const prev = items[j];
+        if (prev.item_type === "free_time" || prev.item_type === "sleep")
+          continue;
+        if (intervalsOverlapStr(item.start, item.end, prev.start, prev.end)) {
+          batchConflict = j + 1;
+          break;
+        }
+      }
+      if (batchConflict > 0) {
+        invalid.push({
+          index: i + 1,
+          error: `Overlap met item ${batchConflict} in deze batch.`,
+        });
+        continue;
+      }
+    }
+    for (const lesson of lessons) {
+      if (lesson.status === 4 || lesson.status === 5) continue;
+      if (
+        intervalsOverlapStr(item.start, item.end, lesson.start, lesson.einde)
+      ) {
+        invalid.push({
+          index: i + 1,
+          error: `Overlap met les '${lessonConflictLabel(lesson)}'.`,
+        });
+        break;
+      }
+    }
+  }
+  if (invalid.length > 0) return { errorData: planBatchError(invalid) };
+  return { items };
+}
+
+/**
+ * Stage one `plan_add_batch` pending action for >3 `plan_toevoegen` items.
+ * Writes nothing until the user confirms; validation is all-or-nothing.
+ */
+export async function stagePlanAddBatch(
+  ctx: WebToolContext,
+  rawItems: unknown[],
+): Promise<WebToolResult> {
+  const toolName = "plan_toevoegen";
+  if (rawItems.length > MAX_PLAN_BATCH_ITEMS) {
+    const data = {
+      error: `plan_toevoegen: maximaal ${MAX_PLAN_BATCH_ITEMS} items per keer (kreeg ${rawItems.length}).`,
+    };
+    return { tool: toolName, success: false, data, error: data.error };
+  }
+  const validated = await validatePlanBatch(ctx, rawItems);
+  if ("errorData" in validated) {
+    const message = String(validated.errorData["error"]);
+    return {
+      tool: toolName,
+      success: false,
+      data: validated.errorData,
+      error: message,
+    };
+  }
+  const action_id = stageAction("plan_add_batch", { items: validated.items });
+  const payload = {
+    status: "pending_user_confirmation",
+    action_id,
+    action_type: "plan_add_batch",
+    count: validated.items.length,
+    items: validated.items,
+    message: `Er zijn ${validated.items.length} planblokken klaargezet en ze wachten op bevestiging door de gebruiker. Er is nog NIETS toegevoegd aan Friday's Plan. Vertel de gebruiker dat er bevestiging nodig is.`,
+  };
+  return ok(toolName, payload);
+}
+
+/** Confirm a staged plan batch: atomic all-or-nothing write + grouped undo. */
+async function confirmWebPlanAddBatch(
+  ctx: WebToolContext,
+  _actionId: string,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const rawItems = Array.isArray(args["items"])
+    ? (args["items"] as unknown[])
+    : [];
+  const validated = await validatePlanBatch(ctx, rawItems);
+  if ("errorData" in validated) {
+    throw new Error(String(validated.errorData["error"]));
+  }
+  const existing = await loadScheduleItems();
+  const items = validated.items.filter(
+    (item) => !existing.some((ex) => samePlanItem(ex, item)),
+  );
+  const now = webPlanNowIso();
+  const created: AiScheduleItem[] = items.map((item, index) => ({
+    id: newPlanBatchId(index),
+    title: item.title,
+    description: null,
+    item_type: item.item_type,
+    start: item.start,
+    end: item.end,
+    status: "planned",
+    urgency: 3,
+    related_assignment_id: null,
+    related_calendar_event_id: null,
+    related_subject: null,
+    estimated_minutes: null,
+    duration_source: null,
+    source: "ai_chat",
+    created_at: now,
+    updated_at: now,
+    completed_at: null,
+  }));
+  for (const item of created) validateScheduleItem(item);
+  if (created.length > 0) {
+    try {
+      await saveScheduleItems([...existing, ...created]);
+    } catch (e) {
+      // Explicit rollback: never leave a partial batch or undo entry behind.
+      await saveScheduleItems(existing).catch(() => {});
+      throw e;
+    }
+    dispatchScheduleChanged();
+    recordPlanBatchCreate(created.map((it) => it.id));
+  }
+  return { status: "toegevoegd", count: created.length, items: created };
+}
 
 /** Setting-gate voor schrijfacties: uit = alleen lezen. Faalt open — de
  * opslagfout zelf is dan de zichtbare fout. */
@@ -273,6 +568,7 @@ export interface PendingAction {
   snapshot?: Record<string, unknown>;
   undo_action?: string;
   count?: number | null;
+  items?: PlanBatchItem[];
   // Raw staged args for replay on confirm.
   args: Record<string, unknown>;
   created_at: number;
@@ -5457,6 +5753,13 @@ export async function confirmWebPendingAction(
 
     case "undo_last_calendar_change":
       return webCalendarUndoDirect(ctx);
+
+    case "plan_add_batch":
+      return confirmWebPlanAddBatch(
+        ctx,
+        entry.action.action_id ?? actionId,
+        args,
+      );
 
     default:
       throw new Error(`Onbekend actietype: ${entry.action.action_type}`);

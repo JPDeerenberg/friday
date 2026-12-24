@@ -37,6 +37,7 @@ import {
   requiredGrade,
   resolveCalendarRange,
   slimCalendarEvent,
+  stagePlanAddBatch,
   weightedSum,
   __clearCalendarUndoForTests,
   __clearPendingForTests,
@@ -2390,4 +2391,154 @@ test("convenience tools: day/week overview, tests, homework, subjects, teachers"
     (globalThis as Record<string, any>)["localStorage"].setItem = originalSet;
   }
   assert.ok(weekStart <= today);
+});
+
+test("plan batch staging rejects lesson overlap before staging", async () => {
+  await resetPlanStore();
+  __clearPendingForTests();
+  const be = fakeBe({
+    afspraken: {
+      Items: [
+        {
+          Id: 5,
+          Start: "2026-09-21T08:30:00",
+          Einde: "2026-09-21T09:20:00",
+          Status: 1,
+          Omschrijving: "Wiskunde",
+        },
+      ],
+    },
+  });
+  const items = [0, 1, 2, 3].map((i) => ({
+    title: `Blok ${i + 1}`,
+    start: `2026-09-21T${String(8 + i).padStart(2, "0")}:45:00`,
+    end: `2026-09-21T${String(8 + i).padStart(2, "0")}:55:00`,
+  }));
+  const r = await stagePlanAddBatch(planCtx(be), items);
+  assert.strictEqual(r.success, false);
+  assert.match(r.error ?? "", /ongeldige items/);
+  assert.match(r.error ?? "", /item 1: Overlap met les 'Wiskunde'/);
+  assert.strictEqual(__pendingForTests().size, 0);
+  assert.strictEqual((await loadScheduleItems()).length, 0);
+});
+
+test("plan batch 25 items undoes as one entry even with full prior undo history", async () => {
+  await resetPlanStore();
+  __clearPendingForTests();
+  const be = fakeBe({ afspraken: { Items: [] } });
+  const ctx = planCtx(be);
+  const today = todayAmsterdam();
+  for (let i = 0; i < 20; i++) {
+    const day = addDays(today, 10 + i);
+    await createItem(be, {
+      title: `Normaal ${i}`,
+      start: `${day}T10:00:00`,
+      end: `${day}T10:30:00`,
+    });
+  }
+  assert.strictEqual(__undoLogForTests().length, 20);
+  const items = Array.from({ length: 25 }, (_, i) => {
+    const day = addDays(today, 1 + Math.floor(i / 8));
+    const hour = String(8 + (i % 8)).padStart(2, "0");
+    return {
+      title: `Batch ${i}`,
+      start: `${day}T${hour}:00:00`,
+      end: `${day}T${hour}:30:00`,
+    };
+  });
+  const staged = await stagePlanAddBatch(ctx, items);
+  assert.strictEqual(staged.success, true, `stage failed: ${staged.error}`);
+  const actionId = (staged.data as Record<string, unknown>)[
+    "action_id"
+  ] as string;
+  const confirmed = (await confirmWebPendingAction(ctx, actionId)) as Record<
+    string,
+    unknown
+  >;
+  assert.strictEqual(confirmed["count"], 25);
+  assert.strictEqual((await loadScheduleItems()).length, 45);
+  assert.strictEqual(__undoLogForTests().length, 20);
+
+  const undo1 = await executeWebTool(ctx, "undo_last_ai_plan_change", {});
+  assert.strictEqual(undo1.success, true, `undo1 failed: ${undo1.error}`);
+  const undone1 = (undo1.data as Record<string, unknown>)["undone"] as Record<
+    string,
+    unknown
+  >;
+  assert.strictEqual(undone1["op"], "plan_add_batch");
+  assert.strictEqual(undone1["count"], 25);
+  let stored = await loadScheduleItems();
+  assert.strictEqual(stored.length, 20);
+  assert.ok(stored.every((it) => it.title.startsWith("Normaal ")));
+
+  const undo2 = await executeWebTool(ctx, "undo_last_ai_plan_change", {});
+  assert.strictEqual(undo2.success, true, `undo2 failed: ${undo2.error}`);
+  const undone2 = (undo2.data as Record<string, unknown>)["undone"] as Record<
+    string,
+    unknown
+  >;
+  assert.strictEqual(undone2["op"], "create_ai_schedule_item");
+  stored = await loadScheduleItems();
+  assert.strictEqual(stored.length, 19);
+});
+
+test("plan batch confirm failure rolls back with no partial write or undo entry", async () => {
+  await resetPlanStore();
+  __clearPendingForTests();
+  const be = fakeBe({ afspraken: { Items: [] } });
+  const ctx = planCtx(be);
+  const day = addDays(todayAmsterdam(), 3);
+  const items = [0, 1, 2, 3].map((i) => {
+    const hour = String(8 + i).padStart(2, "0");
+    return {
+      title: `Batch ${i}`,
+      start: `${day}T${hour}:00:00`,
+      end: `${day}T${hour}:30:00`,
+    };
+  });
+  const staged = await stagePlanAddBatch(ctx, items);
+  assert.strictEqual(staged.success, true, `stage failed: ${staged.error}`);
+  const actionId = (staged.data as Record<string, unknown>)[
+    "action_id"
+  ] as string;
+  // Add a conflicting item after staging; confirm must fail atomically.
+  await createItem(be, {
+    title: "Bestaand",
+    start: `${day}T09:15:00`,
+    end: `${day}T09:45:00`,
+  });
+  assert.strictEqual(__undoLogForTests().length, 1);
+  await assert.rejects(
+    () => confirmWebPendingAction(ctx, actionId),
+    /ongeldige items.*Overlap/,
+  );
+  const stored = await loadScheduleItems();
+  assert.strictEqual(stored.length, 1);
+  assert.strictEqual(stored[0].title, "Bestaand");
+  assert.strictEqual(__undoLogForTests().length, 1);
+});
+
+test("plan batch lesson overlap label falls back to lesson id", async () => {
+  await resetPlanStore();
+  __clearPendingForTests();
+  const be = fakeBe({
+    afspraken: {
+      Items: [
+        {
+          Id: 5,
+          Start: "2026-09-21T08:30:00",
+          Einde: "2026-09-21T09:20:00",
+          Status: 1,
+        },
+      ],
+    },
+  });
+  const items = [0, 1, 2, 3].map((i) => ({
+    title: `Blok ${i + 1}`,
+    start: `2026-09-21T${String(8 + i).padStart(2, "0")}:45:00`,
+    end: `2026-09-21T${String(8 + i).padStart(2, "0")}:55:00`,
+  }));
+  const r = await stagePlanAddBatch(planCtx(be), items);
+  assert.strictEqual(r.success, false);
+  assert.match(r.error ?? "", /Overlap met les 'les 5'/);
 });

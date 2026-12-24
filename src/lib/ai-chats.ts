@@ -71,6 +71,17 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+// Appends within one millisecond must keep insertion order in IndexedDB.
+const lastMessageAt = new Map<string, number>();
+
+function nextMessageIso(conversationId: string): string {
+  const now = Date.now();
+  const last = lastMessageAt.get(conversationId) ?? 0;
+  const ts = now > last ? now : last + 1;
+  lastMessageAt.set(conversationId, ts);
+  return new Date(ts).toISOString();
+}
+
 function byUpdatedDesc(a: Conversation, b: Conversation): number {
   return a.updated_at < b.updated_at ? 1 : -1;
 }
@@ -154,11 +165,13 @@ export async function deleteConversation(id: string): Promise<void> {
   }
   memConversations.delete(id);
   memMessages.delete(id);
+  lastMessageAt.delete(id);
 }
 
 export async function clearAllConversations(): Promise<void> {
   memConversations.clear();
   memMessages.clear();
+  lastMessageAt.clear();
   memoryMode = false;
   try {
     await dbClearAll();
@@ -209,7 +222,7 @@ export async function appendMessage(
     ...msg,
     id: makeId(),
     conversation_id: conversationId,
-    created_at: nowIso(),
+    created_at: nextMessageIso(conversationId),
   };
   if (!memoryMode) {
     try {
