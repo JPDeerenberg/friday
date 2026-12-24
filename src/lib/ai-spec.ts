@@ -2,15 +2,12 @@
  * Shared AI spec: single source of truth for tools + system prompt.
  *
  * `shared/ai-spec/tools.json` holds every tool definition; `prompt.nl.md`
- * holds the Dutch system prompt as sections with `{{NOW}}`, `{{NOTES}}`,
- * `{{CONTEXT}}` and `{{TOOL_LIST}}` placeholders. Desktop consumes the same
- * files (`src-tauri/src/ai/spec.rs`); `ai-parity.test.ts` fails CI on drift.
- *
- * Section markers: `<!-- SECTION:NAME -->` with NAME in
- * HEAD, NOTES, CONTEXT, TOOLS, NO_TOOLS, TAIL_TOOLS, TAIL_SHARED.
- * Tools mode renders HEAD + NOTES + CONTEXT + TOOLS + TAIL_TOOLS +
- * TAIL_SHARED; no-tools mode renders HEAD + NOTES + CONTEXT + NO_TOOLS +
- * TAIL_SHARED. Empty NOTES/CONTEXT sections are skipped.
+ * holds the Dutch system prompt as sections. Static layouts:
+ * `full` = HEAD + all PACK sections + TAIL_SHARED;
+ * `compact` = HEAD + COMPACT + TAIL_SHARED.
+ * Volatile input (NOW sentence, NOTES, CONTEXT) lives in DYNAMIC and is
+ * rendered separately per turn. Desktop consumes the same files
+ * (`src-tauri/src/ai/spec.rs`); `ai-parity.test.ts` fails CI on drift.
  */
 
 import TOOLS_JSON from "../../shared/ai-spec/tools.json" with { type: "json" };
@@ -31,10 +28,10 @@ export interface ToolsSpec {
 
 export interface PromptSections {
   head: string;
-  notes: string;
-  context: string;
+  dynamic: string;
   tools: string;
   no_tools: string;
+  compact: string;
   tail_shared: string;
   /** PACK_<NAME> sections keyed by lowercase name ("plan", "tests", …). */
   packs: Record<string, string>;
@@ -42,8 +39,7 @@ export interface PromptSections {
 
 export const SECTION_NAMES = [
   "HEAD",
-  "NOTES",
-  "CONTEXT",
+  "DYNAMIC",
   "TOOLS",
   "NO_TOOLS",
   "PACK_CALENDAR",
@@ -55,10 +51,13 @@ export const SECTION_NAMES = [
   "PACK_NOTES",
   "PACK_REMINDERS",
   "PACK_INFO",
+  "PACK_SEARCH",
+  "COMPACT",
   "TAIL_SHARED",
 ] as const;
 
 export type PromptMode = "core" | "packs" | "full";
+export type PromptLayout = "full" | "compact";
 export const CORE_PACKS = ["plan", "tests"] as const;
 
 const MARKER_RE = /^<!-- SECTION:([A-Z_]+) -->$/;
@@ -87,10 +86,10 @@ export function parsePromptSections(md: string): PromptSections {
   }
   return {
     head: get("HEAD"),
-    notes: get("NOTES"),
-    context: get("CONTEXT"),
+    dynamic: get("DYNAMIC"),
     tools: get("TOOLS"),
     no_tools: get("NO_TOOLS"),
+    compact: get("COMPACT"),
     tail_shared: get("TAIL_SHARED"),
     packs,
   };
@@ -135,26 +134,79 @@ export interface PromptInput {
   packs?: string[];
 }
 
-/** Assemble the system prompt from template + inputs (pure). */
+export interface DynamicPromptInput {
+  now: string;
+  /** Formatted notes block, or null when disabled/unavailable. */
+  notes: string | null;
+  /** Page context text, or null when absent. */
+  context: string | null;
+}
+
+/** Static prompt for a layout; contains no date, time or per-turn input. */
+export function renderStaticPrompt(
+  layout: PromptLayout,
+  sections: PromptSections = getPromptSections(),
+): string {
+  const parts: string[] = [sections.head];
+  if (layout === "compact") {
+    if (sections.compact) parts.push(sections.compact);
+  } else {
+    for (const body of Object.values(sections.packs)) {
+      if (body) parts.push(body);
+    }
+  }
+  parts.push(sections.tail_shared);
+  return parts.filter((p) => p.trim().length > 0).join("\n\n");
+}
+
+/** Per-turn block: NOW sentence, notes and screen context (empty parts skipped). */
+export function renderDynamicBlock(
+  input: DynamicPromptInput,
+  sections: PromptSections = getPromptSections(),
+): string {
+  const keep = (p: string): boolean => {
+    if (p.includes("{{NOW}}") && !input.now) return false;
+    if (p.includes("{{NOTES}}") && !input.notes) return false;
+    if (p.includes("{{CONTEXT}}") && !input.context) return false;
+    return true;
+  };
+  const fill = (p: string): string =>
+    p
+      .replace("{{NOW}}", input.now)
+      .replace("{{NOTES}}", input.notes ?? "")
+      .replace("{{CONTEXT}}", input.context ?? "");
+  return sections.dynamic
+    .split("\n\n")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && keep(p))
+    .map(fill)
+    .join("\n\n");
+}
+
+/**
+ * Legacy combined renderer kept until the loops switch to
+ * renderStaticPrompt + renderDynamicBlock. Composes DYNAMIC with the old
+ * TOOLS/NO_TOOLS/pack selection so existing callers and tests keep working.
+ */
 export function renderPrompt(
   sections: PromptSections,
   input: PromptInput,
 ): string {
-  const fill = (template: string): string =>
-    template
-      .replace("{{NOW}}", input.now)
-      .replace("{{NOTES}}", input.notes ?? "")
-      .replace("{{CONTEXT}}", input.context ?? "")
-      .replace("{{TOOL_LIST}}", input.toolList ?? "");
+  const fillToolList = (template: string): string =>
+    template.replace("{{TOOL_LIST}}", input.toolList ?? "");
   const mode: PromptMode =
     input.promptMode ?? (input.toolList !== null ? "full" : "core");
-  const parts: string[] = [fill(sections.head)];
-  if (input.notes) parts.push(fill(sections.notes));
-  if (input.context) parts.push(fill(sections.context));
+  const parts: string[] = [
+    sections.head,
+    renderDynamicBlock(
+      { now: input.now, notes: input.notes, context: input.context },
+      sections,
+    ),
+  ];
   if (input.toolList !== null) {
     // Only `full` repeats descriptions in the prompt; schemas already carry
     // them for the leaner profiles.
-    if (mode === "full") parts.push(fill(sections.tools));
+    if (mode === "full") parts.push(fillToolList(sections.tools));
     const selected =
       mode === "core"
         ? [...CORE_PACKS]
@@ -163,7 +215,7 @@ export function renderPrompt(
           : Object.keys(sections.packs);
     for (const pack of selected) {
       const body = sections.packs[pack];
-      if (body) parts.push(fill(body));
+      if (body) parts.push(fillToolList(body));
     }
   } else {
     parts.push(sections.no_tools);

@@ -835,7 +835,7 @@ mod tests {
         let mut cfg = test_config();
         cfg.base_url = "https://api.groq.com/openai/v1".to_string();
         cfg.provider = AiProviderType::OpenAICompatible;
-        cfg.model = "openai/gpt-oss-120b".to_string();
+        cfg.model = "openai/gpt-oss-20b".to_string();
         let mut msgs = vec![AiMessage::simple("system", "s")];
         for i in 0..20 {
             msgs.push(AiMessage::simple(
@@ -852,7 +852,7 @@ mod tests {
         }];
         let (_, body) = build_request_body(&cfg, &msgs, &tools, false).unwrap();
         let max_tokens = body["max_tokens"].as_u64().unwrap();
-        assert_eq!(max_tokens, 768, "lite profile max_tokens is the lower cap");
+        assert_eq!(max_tokens, 1536, "lite profile max_tokens is the lower cap");
         assert!(
             wire_input_tokens(&body) <= GROQ_INPUT_TOKEN_CAP - max_tokens,
             "input trimmed to the gpt-oss TPM budget"
