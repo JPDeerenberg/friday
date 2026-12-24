@@ -1,0 +1,492 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "toets -> find_upcoming_tests 4 weeks",
+      "message": "Wanneer is mijn volgende toets?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments",
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework"
+      ],
+      "expected": [
+        {
+          "id": "tests",
+          "calls": [{ "tool": "find_upcoming_tests", "args": { "weeks": 4 } }]
+        }
+      ]
+    },
+    {
+      "name": "proefwerk -> find_upcoming_tests",
+      "message": "Heb ik een proefwerk voor wiskunde?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "tests",
+          "calls": [{ "tool": "find_upcoming_tests", "args": { "weeks": 4 } }]
+        }
+      ]
+    },
+    {
+      "name": "case-insensitive whole word",
+      "message": "WANNEER IS MIJN TOETS?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "tests",
+          "calls": [{ "tool": "find_upcoming_tests", "args": { "weeks": 4 } }]
+        }
+      ]
+    },
+    {
+      "name": "cijfer -> grade overview",
+      "message": "Wat is mijn cijfer voor wiskunde?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "grades",
+          "calls": [
+            {
+              "tool": "get_full_grade_overview",
+              "args": {
+                "schoolyear_id": "{{schoolyear_id}}",
+                "einde": "2026-10-02"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "gemiddelde -> grade overview",
+      "message": "Laat mijn gemiddelde zien",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "grades",
+          "calls": [
+            {
+              "tool": "get_full_grade_overview",
+              "args": {
+                "schoolyear_id": "{{schoolyear_id}}",
+                "einde": "2026-10-02"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "grade -> grade overview",
+      "message": "What is my grade?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "grades",
+          "calls": [
+            {
+              "tool": "get_full_grade_overview",
+              "args": {
+                "schoolyear_id": "{{schoolyear_id}}",
+                "einde": "2026-10-02"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "huiswerk -> get_unfinished_homework",
+      "message": "Welk huiswerk moet ik inleveren?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "homework",
+          "calls": [{ "tool": "get_unfinished_homework", "args": {} }]
+        }
+      ]
+    },
+    {
+      "name": "homework -> get_unfinished_homework",
+      "message": "Heb ik homework?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "homework",
+          "calls": [{ "tool": "get_unfinished_homework", "args": {} }]
+        }
+      ]
+    },
+    {
+      "name": "morgen + rooster -> agenda today+7",
+      "message": "Wat heb ik morgen in het rooster?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "agenda",
+          "calls": [
+            {
+              "tool": "get_calendar_events",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            },
+            {
+              "tool": "get_ai_schedule",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            },
+            {
+              "tool": "get_assignments",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "weekday les -> agenda",
+      "message": "In welk lokaal is de les van maandag?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "agenda",
+          "calls": [
+            {
+              "tool": "get_calendar_events",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            },
+            {
+              "tool": "get_ai_schedule",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            },
+            {
+              "tool": "get_assignments",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "plan -> get_ai_schedule today+7",
+      "message": "Wat staat er op mijn plan?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "plan",
+          "calls": [
+            {
+              "tool": "get_ai_schedule",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "studieblok -> get_ai_schedule",
+      "message": "Verplaats mijn studieblok",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "plan",
+          "calls": [
+            {
+              "tool": "get_ai_schedule",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "two rules both fetched",
+      "message": "Is er een toets en huiswerk?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "tests",
+          "calls": [{ "tool": "find_upcoming_tests", "args": { "weeks": 4 } }]
+        },
+        {
+          "id": "homework",
+          "calls": [{ "tool": "get_unfinished_homework", "args": {} }]
+        }
+      ]
+    },
+    {
+      "name": "at most two fetches",
+      "message": "toets cijfer huiswerk",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "tests",
+          "calls": [{ "tool": "find_upcoming_tests", "args": { "weeks": 4 } }]
+        },
+        {
+          "id": "grades",
+          "calls": [
+            {
+              "tool": "get_full_grade_overview",
+              "args": {
+                "schoolyear_id": "{{schoolyear_id}}",
+                "einde": "2026-10-02"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "duplicate schedule call is fetched once",
+      "message": "Verplaats mijn studieblok van morgen",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": [
+        {
+          "id": "agenda",
+          "calls": [
+            {
+              "tool": "get_calendar_events",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            },
+            {
+              "tool": "get_ai_schedule",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            },
+            {
+              "tool": "get_assignments",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "settings respected skips disabled tool",
+      "message": "toets en huiswerk",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": ["get_unfinished_homework"],
+      "expected": [
+        {
+          "id": "homework",
+          "calls": [{ "tool": "get_unfinished_homework", "args": {} }]
+        }
+      ]
+    },
+    {
+      "name": "agenda filtered to allowed call",
+      "message": "Wat is mijn rooster?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": ["get_calendar_events"],
+      "expected": [
+        {
+          "id": "agenda",
+          "calls": [
+            {
+              "tool": "get_calendar_events",
+              "args": { "start": "2026-10-02", "end": "2026-10-09" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "full layout never prefetches",
+      "message": "Wanneer is mijn volgende toets?",
+      "layout": "full",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": []
+    },
+    {
+      "name": "no match",
+      "message": "Wat is de hoofdstad van Frankrijk?",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": []
+    },
+    {
+      "name": "whole words only",
+      "message": "Een testament, lesgeven en een cijferlijst",
+      "layout": "compact",
+      "today": "2026-10-02",
+      "allowedTools": [
+        "find_upcoming_tests",
+        "get_full_grade_overview",
+        "get_unfinished_homework",
+        "get_calendar_events",
+        "get_ai_schedule",
+        "get_assignments"
+      ],
+      "expected": []
+    }
+  ],
+  "formatCases": [
+    {
+      "name": "empty",
+      "entries": [],
+      "expected": ""
+    },
+    {
+      "name": "single entry",
+      "entries": [
+        { "tool": "find_upcoming_tests", "text": "items:\nvak: Wiskunde" }
+      ],
+      "expected": "Vooraf opgehaald:\n### find_upcoming_tests\nitems:\nvak: Wiskunde"
+    },
+    {
+      "name": "multiple entries",
+      "entries": [
+        { "tool": "agenda", "text": "rooster" },
+        { "tool": "plan", "text": "planning" }
+      ],
+      "expected": "Vooraf opgehaald:\n### agenda\nrooster\n### plan\nplanning"
+    }
+  ]
+}

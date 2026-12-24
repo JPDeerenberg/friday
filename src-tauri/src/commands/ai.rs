@@ -1198,6 +1198,181 @@ async fn resolve_grade_overview_placeholders(
     Ok(())
 }
 
+async fn execute_prefetch_call(
+    call: &crate::ai::prefetch::PrefetchCall,
+    schedule_state: &crate::commands::ai_schedule::AiScheduleState,
+    client: &SharedClient,
+    person_id: i64,
+    plan_settings: &crate::ai::schedule::ScheduleSettings,
+    pending_actions: &PendingActionStore,
+    opened_grades: &std::collections::HashSet<i64>,
+    today: &str,
+) -> (tools::ToolResult, Value) {
+    let tool_name = call.tool.as_str();
+    let secs = tool_timeout_secs(tool_name);
+    let timeout_args = call.args.clone();
+    let exec = async {
+        let base_args = call.args.clone();
+        if matches!(
+            tool_name,
+            "get_ai_schedule" | "find_upcoming_tests" | "get_unfinished_homework"
+        ) {
+            let result = handle_schedule_tool(
+                tool_name,
+                &base_args,
+                schedule_state,
+                client,
+                person_id,
+                plan_settings,
+                None,
+            )
+            .await;
+            (result, base_args)
+        } else {
+            let mut c = client.lock().await;
+            let mut tool_args = base_args.clone();
+            let mut traced_args = base_args;
+            if tool_name == "get_full_grade_overview" {
+                if let Err(error) = resolve_grade_overview_placeholders(
+                    &mut c,
+                    &mut tool_args,
+                    person_id,
+                    pending_actions,
+                    opened_grades,
+                    today,
+                )
+                .await
+                {
+                    let result = tools::ToolResult {
+                        tool: tool_name.to_string(),
+                        success: false,
+                        data: serde_json::json!({ "error": error }),
+                        error: Some(error),
+                    };
+                    return (result, traced_args);
+                }
+                traced_args = tool_args.clone();
+            }
+            let result = execute_tool_with_opened_grades(
+                &mut c,
+                tool_name,
+                &tool_args,
+                person_id,
+                pending_actions,
+                opened_grades,
+            )
+            .await;
+            (result, traced_args)
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(secs), exec).await {
+        Err(_) => (
+            tools::ToolResult {
+                tool: tool_name.to_string(),
+                success: false,
+                data: serde_json::json!({
+                    "error": format!("Time-out bij tool {} (>{}s)", tool_name, secs),
+                    "retryable": true,
+                }),
+                error: Some(format!("Time-out bij tool {} (>{}s)", tool_name, secs)),
+            },
+            timeout_args,
+        ),
+        Ok(pair) => pair,
+    }
+}
+
+/// WP9: run compact-layout prefetches for the newest user message. Read tools
+/// only, settings respected, errors ignored; never changes offered tools.
+#[allow(clippy::too_many_arguments)]
+async fn run_prefetch(
+    layout: &str,
+    newest_user: &str,
+    today: &str,
+    allowed_names: &[String],
+    schedule_state: &crate::commands::ai_schedule::AiScheduleState,
+    client: &SharedClient,
+    person_id: i64,
+    plan_settings: &crate::ai::schedule::ScheduleSettings,
+    pending_actions: &PendingActionStore,
+    opened_grades: &std::collections::HashSet<i64>,
+) -> (String, Vec<ToolCallTrace>) {
+    if layout != "compact" || newest_user.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let fetches = crate::ai::prefetch::plan_prefetch(newest_user, layout, today, allowed_names);
+    if fetches.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let max_chars = crate::ai::prefetch::max_chars();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut trace_calls: Vec<ToolCallTrace> = Vec::new();
+    for fetch in fetches {
+        let mut parts: Vec<String> = Vec::new();
+        for call in &fetch.calls {
+            let (result, resolved_args) = execute_prefetch_call(
+                call,
+                schedule_state,
+                client,
+                person_id,
+                plan_settings,
+                pending_actions,
+                opened_grades,
+                today,
+            )
+            .await;
+            let (ok, data) = if result.success {
+                (true, result.data)
+            } else {
+                let message = result
+                    .error
+                    .clone()
+                    .or_else(|| {
+                        result
+                            .data
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "Onbekende fout".to_string());
+                let error_data = if result.data.get("error").is_some() {
+                    result.data.clone()
+                } else {
+                    serde_json::json!({ "error": message })
+                };
+                (false, error_data)
+            };
+            let text = format_result(&data, max_chars);
+            trace_calls.push(ToolCallTrace {
+                name: call.tool.clone(),
+                args: resolved_args,
+                ok,
+                text: text.clone(),
+                data: Some(data),
+            });
+            if ok {
+                parts.push(if fetch.calls.len() > 1 {
+                    format!("## {}\n{}", call.tool, text)
+                } else {
+                    text
+                });
+            }
+        }
+        if !parts.is_empty() {
+            let label = if fetch.calls.len() == 1 {
+                fetch.calls[0].tool.clone()
+            } else {
+                fetch.id.clone()
+            };
+            entries.push((label, parts.join("\n\n")));
+        }
+    }
+    (
+        crate::ai::prefetch::format_prefetch_block(&entries),
+        trace_calls,
+    )
+}
+
 fn is_tool_use_failed(message: &str) -> bool {
     message.to_lowercase().contains("tool_use_failed")
 }
@@ -1323,8 +1498,35 @@ async fn run_tool_loop(
     let turn_utc = chrono::Utc::now();
     let turn_now = crate::ai::time::now_amsterdam_at(turn_utc);
     let now_block = crate::ai::time::format_now_block_at(turn_utc);
+    let newest_user = incoming_messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
     let static_prompt = crate::ai_client::static_system_prompt(layout);
-    let dynamic_block = crate::ai_client::dynamic_system_block(page_context, notes, &now_block);
+    let mut dynamic_block = crate::ai_client::dynamic_system_block(page_context, notes, &now_block);
+    let mut prefetch_trace_calls: Vec<ToolCallTrace> = Vec::new();
+    if layout == "compact" {
+        let (block, calls) = run_prefetch(
+            layout,
+            &newest_user,
+            &turn_now.date,
+            &allowed_names,
+            schedule_state,
+            client,
+            person_id,
+            plan_settings,
+            pending_actions,
+            opened_grade_set,
+        )
+        .await;
+        if !block.is_empty() {
+            dynamic_block.push_str("\n\n");
+            dynamic_block.push_str(&block);
+        }
+        prefetch_trace_calls = calls;
+    }
     let mut current_messages =
         build_turn_messages(incoming_messages, &static_prompt, &dynamic_block, &profile);
 
@@ -1353,7 +1555,10 @@ async fn run_tool_loop(
     let mut dedupe: HashMap<String, (bool, Value, Value)> = HashMap::new();
     let mut trace: Vec<TurnTrace> = Vec::new();
     let diag_start = std::time::Instant::now();
-    let mut diag_tools: Vec<String> = Vec::new();
+    let mut diag_tools: Vec<String> = prefetch_trace_calls
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
     let mut plan_writes: usize = 0;
     let mut plan_changed = false;
     let mut tool_calls_seen = false;
@@ -1929,6 +2134,13 @@ async fn run_tool_loop(
             break;
         }
         round += 1;
+    }
+
+    if !prefetch_trace_calls.is_empty() {
+        trace.push(TurnTrace {
+            text: String::new(),
+            calls: prefetch_trace_calls,
+        });
     }
 
     if stopped {
@@ -5001,19 +5213,123 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out.trace.len(), 1);
-        let call = &out.trace[0].calls[0];
+        let calls: Vec<&ToolCallTrace> = out
+            .trace
+            .iter()
+            .flat_map(|turn| turn.calls.iter())
+            .collect();
+        let call = calls
+            .iter()
+            .find(|c| {
+                c.name == "get_full_grade_overview"
+                    && c.args.get("vak").and_then(|v| v.as_str()) == Some("wis")
+            })
+            .expect("model grade call in trace");
         assert_eq!(call.name, "get_full_grade_overview");
         assert_eq!(call.args["schoolyear_id"], 2);
         assert_eq!(call.args["einde"], crate::ai::time::today_amsterdam());
-        let args_json = serde_json::to_string(&call.args).unwrap();
+        for traced in &calls {
+            let args_json = serde_json::to_string(&traced.args).unwrap();
+            assert!(
+                !args_json.contains("{{"),
+                "unresolved placeholders: {args_json}"
+            );
+        }
         assert!(
-            !args_json.contains("{{"),
-            "unresolved placeholders: {args_json}"
+            calls
+                .iter()
+                .any(|c| c.name == "get_full_grade_overview" && c.args.get("vak").is_none()),
+            "prefetch call recorded in trace"
         );
         let data = call.data.as_ref().expect("structured trace data");
         assert_eq!(data["count"], 1);
         assert_eq!(data["vakken"][0]["vak"], "Wiskunde");
+    }
+
+    #[tokio::test]
+    async fn compact_prefetch_answers_next_test_in_one_model_call() {
+        let _guard = diag_guard();
+        use crate::client::TokenSet;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let test_day = crate::ai::time::add_days(&crate::ai::time::today_amsterdam(), 2);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/personen/1/afspraken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "Items": [{
+                    "Id": 501,
+                    "Start": format!("{}T09:00:00", test_day),
+                    "Einde": format!("{}T10:00:00", test_day),
+                    "Omschrijving": "Wiskunde proefwerk",
+                    "Type": 0,
+                    "InfoType": 2,
+                    "Opmerking": "Proefwerk hoofdstuk 4",
+                    "Aantekening": "",
+                    "Inhoud": "",
+                    "Status": 1,
+                    "Afgerond": false,
+                    "DuurtHeleDag": false,
+                    "HeeftBijlagen": false,
+                    "Vakken": [{ "Naam": "Wiskunde" }]
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut env = test_env("prefetch-test");
+        let mut client = crate::client::MagisterClient::new();
+        client.token_set = Some(TokenSet {
+            access_token: "mock_access_token".to_string(),
+            id_token: "mock_id_token".to_string(),
+            refresh_token: "mock_refresh_token".to_string(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(3600),
+            api_endpoint: server.uri(),
+            person_id: Some(1),
+            account_uuid: None,
+        });
+        env.client = Arc::new(tokio::sync::Mutex::new(client));
+
+        let mut config = groq_config();
+        let provider = FakeProvider::new(vec![text_result(
+            "Je volgende toets is het wiskunde proefwerk.",
+        )]);
+        let out = run_loop(
+            &env,
+            &provider,
+            &mut config,
+            vec![AiMessage::simple("user", "Wanneer is mijn volgende toets?")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.content, "Je volgende toets is het wiskunde proefwerk.");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "answered in one model call");
+        let names: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "agenda",
+                "zoek",
+                "cijfers",
+                "plan_toevoegen",
+                "plan_wijzig",
+                "run"
+            ]
+        );
+        let dynamic = requests[0]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "system")
+            .expect("dynamic system block");
+        assert!(dynamic.content.contains("Vooraf opgehaald"));
+        assert!(dynamic.content.contains("Wiskunde proefwerk"));
+        assert_eq!(out.trace[0].calls[0].name, "find_upcoming_tests");
+        assert!(out.trace[0].calls[0].ok);
+        assert_eq!(out.trace[0].calls[0].args["weeks"], 4);
     }
 
     fn batch_items_json(count: usize) -> Value {

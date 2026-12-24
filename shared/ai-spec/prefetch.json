@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "maxFetches": 2,
+  "maxChars": 1500,
+  "rules": [
+    {
+      "id": "tests",
+      "patterns": [
+        "\\btoets\\b",
+        "\\btoetsen\\b",
+        "\\bproefwerk\\b",
+        "\\btest\\b"
+      ],
+      "calls": [
+        {
+          "tool": "find_upcoming_tests",
+          "args": { "weeks": 4 }
+        }
+      ]
+    },
+    {
+      "id": "grades",
+      "patterns": [
+        "\\bcijfer\\b",
+        "\\bcijfers\\b",
+        "\\bgemiddelde\\b",
+        "\\bgrade\\b"
+      ],
+      "calls": [
+        {
+          "tool": "get_full_grade_overview",
+          "args": {
+            "schoolyear_id": "{{schoolyear_id}}",
+            "einde": "{{today}}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "homework",
+      "patterns": ["\\bhuiswerk\\b", "\\bhomework\\b"],
+      "calls": [
+        {
+          "tool": "get_unfinished_homework",
+          "args": {}
+        }
+      ]
+    },
+    {
+      "id": "agenda",
+      "patterns": [
+        "\\bvandaag\\b",
+        "\\bmorgen\\b",
+        "\\brooster\\b",
+        "\\bles\\b",
+        "\\bmaandag\\b",
+        "\\bdinsdag\\b",
+        "\\bwoensdag\\b",
+        "\\bdonderdag\\b",
+        "\\bvrijdag\\b",
+        "\\bzaterdag\\b",
+        "\\bzondag\\b"
+      ],
+      "calls": [
+        {
+          "tool": "get_calendar_events",
+          "args": { "start": "{{today}}", "end": "{{today+7}}" }
+        },
+        {
+          "tool": "get_ai_schedule",
+          "args": { "start": "{{today}}", "end": "{{today+7}}" }
+        },
+        {
+          "tool": "get_assignments",
+          "args": { "start": "{{today}}", "end": "{{today+7}}" }
+        }
+      ]
+    },
+    {
+      "id": "plan",
+      "patterns": ["\\bplan\\b", "\\bstudieblok\\b"],
+      "calls": [
+        {
+          "tool": "get_ai_schedule",
+          "args": { "start": "{{today}}", "end": "{{today+7}}" }
+        }
+      ]
+    }
+  ]
+}

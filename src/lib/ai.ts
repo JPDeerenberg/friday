@@ -39,6 +39,11 @@ import {
 } from "./ai-compact.ts";
 import { formatResult } from "./ai-format.ts";
 import {
+  PREFETCH_MAX_CHARS,
+  formatPrefetchBlock,
+  planPrefetch,
+} from "./ai-prefetch.ts";
+import {
   downgrade,
   pickProfile,
   profileForLayout,
@@ -48,7 +53,10 @@ import {
 } from "./ai-profile.ts";
 import {
   runToolLoop,
+  toolTimeoutMs,
+  withToolTimeout,
   type LoopActivity,
+  type LoopCallTrace,
   type LoopToolCall,
   type LoopTurnTrace,
 } from "./ai-loop.ts";
@@ -991,11 +999,6 @@ async function webChatWithToolsLoop(
   // Compute NOW once per turn, not per round.
   const turnAt = new Date();
   const turnToday = todayAmsterdam(turnAt);
-  const dynamicBlock = buildWebDynamicBlock(pageContext, notes.prompt, turnAt);
-  const initialMessages = withDynamicBlock(
-    messages.map((m) => ({ role: m.role, content: m.content })),
-    dynamicBlock,
-  );
   // Phase 3 budget: all successful tool payloads of this turn counted together.
   let budget = new TurnBudget(profile.turnMaxChars, profile.toolResultMaxChars);
   // Bulk cap + undo chip (plan item 5).
@@ -1182,6 +1185,79 @@ async function webChatWithToolsLoop(
     }
     return out;
   };
+
+  // WP9: compact layout prefetches likely data for the newest user message
+  // before the first model call. Read tools only, settings respected, errors
+  // ignored; it never changes which tools are offered.
+  const prefetchTrace: LoopTurnTrace[] = [];
+  let prefetchBlock = "";
+  const newestUser =
+    [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+  if (layout === "compact" && newestUser) {
+    const fetches = planPrefetch(
+      newestUser,
+      layout,
+      turnToday,
+      policy.allowedDefs.map((t) => t.name),
+    );
+    const entries: Array<{ tool: string; text: string }> = [];
+    const traceCalls: LoopCallTrace[] = [];
+    for (const fetch of fetches) {
+      const parts: string[] = [];
+      for (const call of fetch.calls) {
+        let ok = false;
+        let data: unknown = null;
+        let resolvedArgs = call.args;
+        try {
+          resolvedArgs = await resolveToolArgs(call.args);
+          const r = await withToolTimeout(
+            executeWebTool(toolCtx, call.tool, resolvedArgs),
+            toolTimeoutMs(call.tool),
+            call.tool,
+            signal,
+          );
+          ok = r.success;
+          data = r.data;
+        } catch {
+          // Prefetch errors are ignored; the model can still call the tool.
+        }
+        if (!diagTools.includes(call.tool)) diagTools.push(call.tool);
+        const text = formatResult(data, PREFETCH_MAX_CHARS);
+        traceCalls.push({
+          name: call.tool,
+          args: resolvedArgs,
+          ok,
+          text,
+          data,
+        });
+        if (ok) {
+          parts.push(
+            fetch.calls.length > 1 ? `## ${call.tool}\n${text}` : text,
+          );
+        }
+      }
+      if (parts.length > 0) {
+        const label = fetch.calls.length === 1 ? fetch.calls[0].tool : fetch.id;
+        entries.push({ tool: label, text: parts.join("\n\n") });
+      }
+    }
+    prefetchBlock = formatPrefetchBlock(entries);
+    if (traceCalls.length > 0) {
+      prefetchTrace.push({ text: "", calls: traceCalls });
+    }
+  }
+  const baseDynamicBlock = buildWebDynamicBlock(
+    pageContext,
+    notes.prompt,
+    turnAt,
+  );
+  const dynamicBlock = prefetchBlock
+    ? `${baseDynamicBlock}\n\n${prefetchBlock}`
+    : baseDynamicBlock;
+  const initialMessages = withDynamicBlock(
+    messages.map((m) => ({ role: m.role, content: m.content })),
+    dynamicBlock,
+  );
 
   const diagMeta = () => ({
     profile: profile.name,
@@ -1413,6 +1489,6 @@ async function webChatWithToolsLoop(
     pending_actions: out.staged as PendingActionInfo[],
     stopped: out.stopped,
     plan_changed: planChanged,
-    trace: out.trace,
+    trace: [...out.trace, ...prefetchTrace],
   };
 }
