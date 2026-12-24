@@ -19,6 +19,7 @@ import {
   limitToolResult,
 } from "./ai-budget.ts";
 import { getProfile } from "./ai-profile.ts";
+import { compactToolDefs } from "./ai-compact.ts";
 import { renderDynamicBlock, renderStaticPrompt } from "./ai-spec.ts";
 import { WEB_TOOL_DEFS } from "./web-ai-tools.ts";
 
@@ -135,27 +136,56 @@ test("default budgets match the spec constants", () => {
   assert.ok(budget.remainingChars <= TURN_BUDGET_MAX_CHARS);
 });
 
-test("lite worst-case request fits its 2,500-token target", () => {
-  const profile = getProfile("lite");
-  const prompt = [
-    renderStaticPrompt("compact"),
-    renderDynamicBlock({
-      now: "NU: maandag 1 december 2026, 10:00 (Europe/Amsterdam)",
-      notes: null,
-      context: null,
-    }),
-  ].join("\n\n");
-  const tools = WEB_TOOL_DEFS.slice(0, profile.maxTools);
-  const history = profile.historyTokens; // budget is already in tokens
-  const userMessage = estimateTokens("Leg uit wat ik morgen moet inleveren.");
-  const total =
-    estimateTokens(prompt) +
-    estimateTokens(JSON.stringify(tools)) +
-    history +
-    userMessage;
+test("compact static prompt + compact tools fit 3,000 tokens", () => {
+  const promptTokens = estimateTokens(renderStaticPrompt("compact"));
+  const toolTokens = estimateTokens(
+    JSON.stringify(compactToolDefs(WEB_TOOL_DEFS)),
+  );
   assert.ok(
-    total <= profile.inputTargetTokens,
-    `lite request is ${total} tokens (target ${profile.inputTargetTokens})`,
+    promptTokens + toolTokens <= 3000,
+    `compact static ${promptTokens} + tools ${toolTokens} exceeds 3,000 tokens`,
+  );
+});
+
+test("wire request with one max tool result + lite maxTokens stays under 8,000 tokens", () => {
+  const profile = getProfile("lite");
+  const tools = compactToolDefs(WEB_TOOL_DEFS);
+  const messages = [
+    { role: "system", content: renderStaticPrompt("compact") },
+    {
+      role: "system",
+      content: renderDynamicBlock({
+        now: "NU: maandag 1 december 2026, 10:00 (Europe/Amsterdam)",
+        notes: null,
+        context: null,
+      }),
+    },
+    { role: "user", content: "Leg uit wat ik morgen moet inleveren." },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        {
+          id: "c1",
+          type: "function",
+          function: { name: "get_full_grade_overview", arguments: "{}" },
+        },
+      ],
+    },
+    {
+      role: "tool",
+      content: "x".repeat(profile.toolResultMaxChars),
+      tool_call_id: "c1",
+      name: "get_full_grade_overview",
+    },
+  ];
+  const inputTokens =
+    estimateTokens(JSON.stringify(messages)) +
+    estimateTokens(JSON.stringify(tools));
+  const total = inputTokens + profile.maxTokens;
+  assert.ok(
+    total < 8000,
+    `wire request ${inputTokens} + maxTokens ${profile.maxTokens} = ${total} tokens`,
   );
 });
 

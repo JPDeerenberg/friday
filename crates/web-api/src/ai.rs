@@ -2769,6 +2769,101 @@ mod tests {
     }
 
     #[test]
+    fn groq_compact_request_with_max_tool_result_fits_under_8000_tokens() {
+        let profiles: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/ai-spec/profiles.json"))
+                .expect("profiles.json must parse");
+        let lite = &profiles["profiles"]["lite"];
+        let max_tokens = lite["maxTokens"].as_u64().expect("lite maxTokens") as u32;
+        let tool_result_chars = lite["toolResultMaxChars"]
+            .as_u64()
+            .expect("lite toolResultMaxChars") as usize;
+        let input_target = lite["inputTargetTokens"]
+            .as_u64()
+            .expect("lite inputTargetTokens") as u32;
+
+        let prompt_md = include_str!("../../../shared/ai-spec/prompt.nl.md");
+        let mut sections: std::collections::HashMap<&str, String> =
+            std::collections::HashMap::new();
+        let mut current: Option<&str> = None;
+        for raw in prompt_md.lines() {
+            let line = raw.trim();
+            if let Some(name) = line
+                .strip_prefix("<!-- SECTION:")
+                .and_then(|s| s.strip_suffix(" -->"))
+            {
+                current = Some(name);
+                sections.entry(name).or_default();
+            } else if let Some(key) = current {
+                let section = sections.entry(key).or_default();
+                if !section.is_empty() {
+                    section.push('\n');
+                }
+                section.push_str(raw);
+            }
+        }
+        let compact_prompt = ["HEAD", "COMPACT", "TAIL_SHARED"]
+            .iter()
+            .filter_map(|k| sections.get(k))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let compact: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/ai-spec/compact.json"))
+                .expect("compact.json must parse");
+
+        let req: ChatRequest = serde_json::from_value(serde_json::json!({
+            "provider": "openai_compatible",
+            "baseUrl": "https://api.groq.com/openai/v1",
+            "model": "openai/gpt-oss-20b",
+            "apiKey": "k",
+            "messages": [
+                {"role": "system", "content": compact_prompt},
+                {"role": "user", "content": "Leg uit wat ik morgen moet inleveren."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "toolCalls": [{
+                        "id": "c1",
+                        "name": "get_full_grade_overview",
+                        "arguments": {}
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "content": "x".repeat(tool_result_chars),
+                    "toolCallId": "c1",
+                    "name": "get_full_grade_overview"
+                }
+            ],
+            "tools": compact["tools"].clone(),
+            "maxTokens": max_tokens,
+            "inputTargetTokens": input_target
+        }))
+        .expect("compact groq request must deserialize");
+
+        let body = openai_body(&req, "https://api.groq.com/openai/v1", false).unwrap();
+        let wire_max = body["max_tokens"].as_u64().unwrap();
+        assert_eq!(wire_max, max_tokens as u64);
+        let input_tokens = wire_input_tokens(&body);
+        assert!(
+            input_tokens + wire_max < GROQ_INPUT_TOKEN_CAP,
+            "compact tool-result request is {input_tokens} + {wire_max} tokens"
+        );
+        let wire = body["messages"].as_array().unwrap();
+        let tool = wire
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool result survives the budget fit");
+        assert_eq!(
+            tool["content"].as_str().unwrap().chars().count(),
+            tool_result_chars
+        );
+    }
+
+    #[test]
     fn groq_input_budget_uses_the_profile_target_with_an_8000_ceiling() {
         assert_eq!(groq_input_budget(None, 2048), 5_952);
         assert_eq!(groq_input_budget(Some(0), 2048), 5_952);

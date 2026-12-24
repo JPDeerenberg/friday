@@ -629,6 +629,32 @@ mod tests {
     }
 
     #[test]
+    fn compact_static_prompt_and_tools_fit_3000_tokens() {
+        let prompt = crate::ai::spec::render_static_prompt("compact");
+        let defs = compact_tool_defs(tool_specs());
+        let tools = serde_json::to_string(
+            &defs
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "name": d.name,
+                        "description": d.description,
+                        "parameters": d.parameters,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .expect("compact tools must serialize");
+        let prompt_tokens = crate::ai::providers::estimate_tokens_chars(&prompt);
+        let tool_tokens = crate::ai::providers::estimate_tokens_chars(&tools);
+        let total = prompt_tokens + tool_tokens;
+        assert!(
+            total <= 3000,
+            "compact static {prompt_tokens} + tools {tool_tokens} = {total} tokens exceeds 3,000"
+        );
+    }
+
+    #[test]
     fn cijfers_placeholders_are_shared_constants() {
         assert_eq!(SCHOOLYEAR_PLACEHOLDER, "{{schoolyear_id}}");
         assert_eq!(TODAY_PLACEHOLDER, "{{today}}");

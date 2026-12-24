@@ -252,117 +252,50 @@ pub fn detect_test_ext(
 mod tests {
     use super::*;
 
-    struct Case {
-        event_type: i64,
-        info_type: i64,
-        opmerking: Option<&'static str>,
-        aantekening: Option<&'static str>,
-        is_test: bool,
-        source: Option<&'static str>,
-        hint: Option<&'static str>,
-    }
-
-    /// Same case table as `shared/ai-spec/test-signals.cases.json`
-    /// (covered on the TS side by `src/lib/test-detection.test.ts`).
-    fn cases() -> Vec<Case> {
-        vec![
-            Case {
-                event_type: 13,
-                info_type: 0,
-                opmerking: Some("Toets: BV4 schk extra tijd"),
-                aantekening: None,
-                is_test: true,
-                source: Some("opmerking"),
-                hint: Some("Toets: BV4 schk extra tijd"),
-            },
-            Case {
-                event_type: 13,
-                info_type: 2,
-                opmerking: None,
-                aantekening: None,
-                is_test: true,
-                source: Some("infotype"),
-                hint: None,
-            },
-            Case {
-                event_type: 13,
-                info_type: 0,
-                opmerking: Some("geen toets deze week"),
-                aantekening: None,
-                is_test: false,
-                source: None,
-                hint: None,
-            },
-            Case {
-                event_type: 13,
-                info_type: 0,
-                opmerking: None,
-                aantekening: None,
-                is_test: false,
-                source: None,
-                hint: None,
-            },
-            Case {
-                event_type: 1,
-                info_type: 0,
-                opmerking: Some("Toets wiskunde leren"),
-                aantekening: None,
-                is_test: false,
-                source: None,
-                hint: None,
-            },
-            Case {
-                event_type: 13,
-                info_type: 0,
-                opmerking: None,
-                aantekening: Some("morgen proefwerk hoofdstuk 4"),
-                is_test: true,
-                source: Some("aantekening"),
-                hint: Some("morgen proefwerk hoofdstuk 4"),
-            },
-            Case {
-                event_type: 13,
-                info_type: 0,
-                opmerking: Some("SO hoofdstuk 3"),
-                aantekening: None,
-                is_test: true,
-                source: Some("opmerking"),
-                hint: Some("SO hoofdstuk 3"),
-            },
-            Case {
-                event_type: 13,
-                info_type: 0,
-                opmerking: Some("neem je so mee"),
-                aantekening: None,
-                is_test: false,
-                source: None,
-                hint: None,
-            },
-        ]
-    }
-
     #[test]
-    fn shared_case_table_parity() {
-        for c in cases() {
-            let got = detect_test(c.event_type, c.info_type, c.opmerking, c.aantekening);
-            assert_eq!(
-                got.is_test,
-                c.is_test,
-                "is_test for {:?}",
-                c.opmerking.or(c.aantekening)
+    fn legacy_shared_case_table_parity() {
+        #[derive(serde::Deserialize)]
+        struct LegacyInput {
+            #[serde(rename = "Type")]
+            event_type: i64,
+            #[serde(rename = "InfoType")]
+            info_type: i64,
+            #[serde(rename = "Opmerking")]
+            opmerking: Option<String>,
+            #[serde(rename = "Aantekening")]
+            aantekening: Option<String>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct LegacyExpected {
+            #[serde(rename = "isTest")]
+            is_test: bool,
+            source: Option<String>,
+            hint: Option<String>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct LegacyCase {
+            name: String,
+            input: LegacyInput,
+            expected: LegacyExpected,
+        }
+
+        let cases: Vec<LegacyCase> = serde_json::from_str(include_str!(
+            "../../../shared/ai-spec/test-signals.cases.json"
+        ))
+        .expect("test-signals.cases.json must parse");
+        assert!(!cases.is_empty());
+        for c in cases {
+            let got = detect_test(
+                c.input.event_type,
+                c.input.info_type,
+                c.input.opmerking.as_deref(),
+                c.input.aantekening.as_deref(),
             );
-            assert_eq!(
-                got.source.as_deref(),
-                c.source,
-                "source for {:?}",
-                c.opmerking.or(c.aantekening)
-            );
-            assert_eq!(
-                got.hint.as_deref(),
-                c.hint,
-                "hint for {:?}",
-                c.opmerking.or(c.aantekening)
-            );
+            assert_eq!(got.is_test, c.expected.is_test, "{}: isTest", c.name);
+            assert_eq!(got.source, c.expected.source, "{}: source", c.name);
+            assert_eq!(got.hint, c.expected.hint, "{}: hint", c.name);
         }
     }
 
