@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
-  <title>Friday — je Magister, als een spel dat je wint</title>
+  <title>Friday — Je Magister, zonder bullshit.</title>
   <desc>Onofficiële open-source Magister-client voor Android, Windows, Linux en web.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
@@ -15,9 +15,8 @@
       <stop offset="1" stop-color="#ffd479" stop-opacity="0" />
     </radialGradient>
     <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#f0d9ff" />
-      <stop offset="0.55" stop-color="#c084fc" />
-      <stop offset="1" stop-color="#a855f7" />
+      <stop offset="0" stop-color="#a855f7" />
+      <stop offset="1" stop-color="#6d28d9" />
     </linearGradient>
     <linearGradient id="cardMain" x1="0" y1="0" x2="0.8" y2="1">
       <stop offset="0" stop-color="#4b2479" />
@@ -39,15 +38,25 @@
 
   <g transform="translate(80 62) scale(1.6)">
     <rect width="40" height="40" rx="12" fill="url(#tile)" />
-    <path d="M13 10h15v5h-9v4h8v5h-8v6h-6z" fill="#171025" />
+    <g transform="translate(5.625 5.625) scale(0.8975)" fill="#ffffff">
+      <g transform="translate(0 1.95)">
+        <path
+          fill-rule="evenodd"
+          d="M2 13.6C7 11.9 12.2 11.9 15.2 13.4V26.6C12.2 24.9 7 24.9 2 25.6ZM16.8 13.4C19.8 11.9 25 11.9 30 13.6V25.6C25 24.9 19.8 24.9 16.8 26.6ZM19.6 16.6H22V19H19.6ZM23.2 16.6H25.6V19H23.2ZM26.8 16.6H29.2V19H26.8ZM19.6 20.2H22V22.6H19.6ZM23.2 20.2H25.6V22.6H23.2ZM26.8 20.2H29.2V22.6H26.8Z"
+        />
+        <path
+          d="M10 1.5L17 7.5L22.5 4.5L28 4.8L23.2 7.2L24 9.8L19 12L12.5 13.5L15.5 10.2L12.5 8Z"
+        />
+      </g>
+    </g>
   </g>
   <text x="164" y="114" fill="#f6f3ff" font-family="Helvetica, Arial, sans-serif" font-size="46" font-weight="bold">Friday</text>
 
   <text x="80" y="180" fill="#ffd479" font-family="Helvetica, Arial, sans-serif" font-size="19" font-weight="bold" letter-spacing="3">ONOFFICIËLE MAGISTER-CLIENT</text>
 
   <text x="80" y="278" fill="#f6f3ff" font-family="Helvetica, Arial, sans-serif" font-size="68" font-weight="bold" letter-spacing="-2">Je Magister,</text>
-  <text x="80" y="354" fill="#f6f3ff" font-family="Helvetica, Arial, sans-serif" font-size="68" font-weight="bold" letter-spacing="-2">als een spel</text>
-  <text x="80" y="430" fill="#d8b4fe" font-family="Helvetica, Arial, sans-serif" font-size="68" font-weight="bold" letter-spacing="-2">dat je wint.</text>
+  <text x="80" y="354" fill="#f6f3ff" font-family="Helvetica, Arial, sans-serif" font-size="68" font-weight="bold" letter-spacing="-2">zonder</text>
+  <text x="80" y="430" fill="#d8b4fe" font-family="Helvetica, Arial, sans-serif" font-size="68" font-weight="bold" letter-spacing="-2">bullshit.</text>
 
   <text x="80" y="490" fill="#c7c0d8" font-family="Helvetica, Arial, sans-serif" font-size="25">Rooster · cijfers · berichten · huiswerk</text>
   <text x="80" y="566" fill="#a79fbb" font-family="Helvetica, Arial, sans-serif" font-size="19">Open source · MIT · Android, Windows, Linux en web</text>

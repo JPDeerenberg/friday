@@ -7,7 +7,7 @@
       content="default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Friday — je Magister, als een spel dat je wint</title>
+    <title>Friday — Je Magister, zonder bullshit.</title>
     <meta
       name="description"
       content="Friday is een onofficiële, open-source Magister-app voor rooster, cijfers, berichten en huiswerk. Cijferkaarten, Wrapped, XP en missies. Voor Android, Windows, Linux en web."
@@ -23,7 +23,7 @@
     <meta property="og:site_name" content="Friday" />
     <meta
       property="og:title"
-      content="Friday — je Magister, als een spel dat je wint"
+      content="Friday — Je Magister, zonder bullshit."
     />
     <meta
       property="og:description"
@@ -35,12 +35,12 @@
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="Friday — je Magister, als een spel dat je wint"
+      content="Friday — Je Magister, zonder bullshit."
     />
     <meta name="twitter:card" content="summary_large_image" />
     <meta
       name="twitter:title"
-      content="Friday — je Magister, als een spel dat je wint"
+      content="Friday — Je Magister, zonder bullshit."
     />
     <meta
       name="twitter:description"
@@ -49,7 +49,7 @@
     <meta name="twitter:image" content="https://fridayapp.nl/og.png" />
     <meta
       name="twitter:image:alt"
-      content="Friday — je Magister, als een spel dat je wint"
+      content="Friday — Je Magister, zonder bullshit."
     />
 
     <link rel="stylesheet" href="welkom.css" />
@@ -136,22 +136,13 @@
     <header class="site-header">
       <div class="wrap header-inner">
         <a class="brand" href="/welkom/" aria-label="Friday — naar boven">
-          <svg
+          <img
             class="brand-mark"
-            viewBox="0 0 40 40"
-            aria-hidden="true"
-            focusable="false"
-          >
-            <defs>
-              <linearGradient id="brand-grad" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0" stop-color="#f0d9ff" />
-                <stop offset="0.55" stop-color="#c084fc" />
-                <stop offset="1" stop-color="#a855f7" />
-              </linearGradient>
-            </defs>
-            <rect width="40" height="40" rx="12" fill="url(#brand-grad)" />
-            <path d="M13 10h15v5h-9v4h8v5h-8v6h-6z" fill="#171025" />
-          </svg>
+            src="favicon.svg"
+            alt=""
+            width="40"
+            height="40"
+          />
           <span>Friday</span>
         </a>
         <nav class="site-nav" aria-label="Hoofdnavigatie">
@@ -178,7 +169,7 @@
             </p>
             <h1 id="hero-title">
               Je Magister,<br />
-              <span class="grad">als een spel dat je wint.</span>
+              <span class="grad">zonder bullshit.</span>
             </h1>
             <p class="lede">
               Rooster, cijfers, berichten en huiswerk in één Nederlandse app.
@@ -533,7 +524,7 @@
               <svg class="icon" aria-hidden="true" focusable="false">
                 <use href="#i-lock" />
               </svg>
-              <h3>Web en PWA</h3>
+              <h3>Website</h3>
               <p>
                 Je wachtwoord gaat één keer via de stateless Friday-API naar
                 Magister en wordt daar niet opgeslagen. Je tokens en gegevens
@@ -576,9 +567,9 @@
             <p class="kicker">Installeren</p>
             <h2 id="install-title">Kies je manier van installeren.</h2>
             <p>
-              Eén app voor Android, Windows, Linux en de browser. Updates komen
-              van GitHub of uit de F-Droid-repo; er is geen appstore-account
-              nodig.
+              Eén app voor Android, iPhone en iPad, Windows, Linux en de browser.
+              Updates komen van GitHub of uit de F-Droid-repo; er is geen
+              appstore-account nodig.
             </p>
           </header>
 
@@ -662,7 +653,7 @@
                 <svg class="icon" aria-hidden="true" focusable="false">
                   <use href="#i-calendar" />
                 </svg>
-                <h3>Web en PWA</h3>
+                <h3>Website</h3>
               </div>
               <p>
                 Open Friday in een moderne browser. Op Android en desktop kun je
@@ -693,10 +684,18 @@
                 <h3>iPhone en iPad</h3>
               </div>
               <p>
-                Er is geen native iOS-app. Gebruik de webversie in Safari en zet
-                hem op je beginscherm:
+                Gebruik de webversie in Safari en zet hem op je beginscherm, of
+                installeer de native app via Sideloadly.
               </p>
+
+              <h4 class="install-subhead">
+                <span class="install-step-num">1</span> Web-app via Safari
+              </h4>
               <ol class="steps">
+                <li>
+                  Ga naar de Friday-site:
+                  <a href="https://fridayapp.nl/">fridayapp.nl</a>.
+                </li>
                 <li>Tik op <strong>Deel</strong>.</li>
                 <li>Kies <strong>Zet op beginscherm</strong>.</li>
                 <li>Bevestig met <strong>Voeg toe</strong>.</li>
@@ -712,13 +711,87 @@
                   </svg>
                 </a>
               </div>
-              <p class="install-small">
-                Meer over de PWA staat in
-                <a
-                  href="https://github.com/JPDeerenberg/friday/blob/main/docs/INSTALL.md"
-                  >docs/INSTALL.md</a
-                >.
-              </p>
+
+              <details class="install-details">
+                <summary class="install-subhead">
+                  <span class="install-step-num">2</span>
+                  <span class="install-details-title"
+                    >Native app sideloaden via Sideloadly</span
+                  >
+                  <span class="install-details-icon" aria-hidden="true"></span>
+                </summary>
+                <div class="install-details-body">
+                  <p class="install-note">
+                    De iOS-app is niet ondertekend. Je installeert hem zelf met
+                    een gratis Apple ID en Sideloadly op je Mac.
+                  </p>
+                  <ol class="steps">
+                    <li>
+                      Download de unsigned <code>Friday-&lt;versie&gt;.ipa</code>
+                      van
+                      <a
+                        href="https://github.com/JPDeerenberg/friday/releases/latest"
+                        >GitHub Releases</a
+                      >
+                      en zet hem op je Mac.
+                    </li>
+                    <li>
+                      Download en installeer Sideloadly (knop hieronder) en sluit
+                      je iPhone met een kabel aan.
+                    </li>
+                    <li>
+                      Zet op je iPhone <strong>Developer Mode</strong> aan:
+                      <strong
+                        >Instellingen → Privacy en beveiliging → Developer
+                        Mode</strong
+                      >.
+                    </li>
+                    <li>
+                      Sleep de IPA in Sideloadly, log in met je gratis Apple ID
+                      en klik op <strong>Start</strong>.
+                    </li>
+                    <li>
+                      Vertrouw op je iPhone het profiel:
+                      <strong
+                        >Instellingen → Algemeen → VPN en
+                        apparaatbeheer</strong
+                      >
+                      → jouw Apple ID → <strong>Vertrouw</strong>.
+                    </li>
+                    <li>
+                      Een gratis Apple ID verloopt na ongeveer 7 dagen; herhaal
+                      stap 4 om de app opnieuw te signeren.
+                    </li>
+                  </ol>
+                  <div class="install-actions">
+                    <a
+                      class="btn btn-small btn-primary"
+                      href="https://sideloadly.io/"
+                    >
+                      <svg class="icon" aria-hidden="true" focusable="false">
+                        <use href="#i-download" />
+                      </svg>
+                      Download Sideloadly
+                    </a>
+                    <a
+                      class="btn btn-small btn-secondary"
+                      href="https://github.com/JPDeerenberg/friday/releases/latest"
+                    >
+                      <svg class="icon" aria-hidden="true" focusable="false">
+                        <use href="#i-download" />
+                      </svg>
+                      Download IPA
+                    </a>
+                  </div>
+                  <p class="install-small">
+                    Meer uitleg staat in
+                    <a
+                      href="https://github.com/JPDeerenberg/friday/blob/main/docs/INSTALL.md"
+                      >docs/INSTALL.md</a
+                    >.
+                  </p>
+                </div>
+              </details>
             </article>
           </div>
 
@@ -802,9 +875,11 @@
             <details class="faq-item">
               <summary>Werkt Friday op de iPhone?</summary>
               <p>
-                Ja, als web-app. Open fridayapp.nl in Safari en kies
-                <strong>Deel → Zet op beginscherm</strong>. Er is geen native
-                iOS-app.
+                Ja. Gebruik de web-app in Safari via
+                <strong>Deel → Zet op beginscherm</strong>, of installeer de
+                native iOS-app met Sideloadly en een gratis Apple ID. De stappen
+                staan bij
+                <a href="#installeren">Installeren</a>.
               </p>
             </details>
             <details class="faq-item">
@@ -845,20 +920,18 @@
       <div class="wrap footer-grid">
         <div class="footer-brand">
           <a class="brand" href="/welkom/" aria-label="Friday — naar boven">
-            <svg
+            <img
               class="brand-mark"
-              viewBox="0 0 40 40"
-              aria-hidden="true"
-              focusable="false"
-            >
-              <rect width="40" height="40" rx="12" fill="#c084fc" />
-              <path d="M13 10h15v5h-9v4h8v5h-8v6h-6z" fill="#171025" />
-            </svg>
+              src="favicon.svg"
+              alt=""
+              width="40"
+              height="40"
+            />
             <span>Friday</span>
           </a>
           <p>
-            Een onofficiële Magister-client voor Android, Windows, Linux en web.
-            Open source, zonder advertenties of trackers.
+            Een onofficiële Magister-client voor Android, iPhone/iPad, Windows,
+            Linux en web. Open source, zonder advertenties of trackers.
           </p>
           <p class="footer-disclaimer">
             Niet verbonden met, goedgekeurd door of ondersteund door Magister of
