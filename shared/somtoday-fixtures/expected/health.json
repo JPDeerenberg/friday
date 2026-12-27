@@ -1,0 +1,160 @@
+{
+  "absences": {
+    "dropped": 0,
+    "empty_fields": {
+      "AfspraakId": 5,
+      "Code": 6,
+      "Eind": 4,
+      "Geoorloofd": 1,
+      "Lesuur": 3,
+      "Omschrijving": 1,
+      "Verantwoordingtype": 1
+    },
+    "mapped": 9,
+    "mapper": "absences",
+    "received": 9
+  },
+  "account": {
+    "dropped": 0,
+    "empty_fields": {},
+    "mapped": 1,
+    "mapper": "account",
+    "received": 1
+  },
+  "assignments": {
+    "dropped": 0,
+    "empty_fields": {
+      "IngeleverdOp": 5,
+      "InleverenVoor": 1,
+      "Omschrijving": 1
+    },
+    "mapped": 6,
+    "mapper": "assignments",
+    "received": 6
+  },
+  "averages": {
+    "dropped": 0,
+    "empty_fields": {
+      "CijferStr": 1,
+      "IsVoldoende": 1
+    },
+    "mapped": 3,
+    "mapper": "averages",
+    "received": 3
+  },
+  "calendar_events": {
+    "dropped": 0,
+    "empty_fields": {
+      "Bijlagen": 6,
+      "Docenten": 2,
+      "Einde": 1,
+      "InfoType": 1,
+      "Inhoud": 3,
+      "LesuurTotMet": 2,
+      "LesuurVan": 2,
+      "Links": 7,
+      "Lokatie": 2,
+      "Omschrijving": 1,
+      "Start": 1,
+      "Vakken": 1
+    },
+    "mapped": 7,
+    "mapper": "calendar_events",
+    "received": 7
+  },
+  "calendar_with_homework": {
+    "dropped": 0,
+    "empty_fields": {
+      "Bijlagen": 6,
+      "Docenten": 2,
+      "Einde": 2,
+      "InfoType": 2,
+      "Inhoud": 3,
+      "LesuurTotMet": 2,
+      "LesuurVan": 2,
+      "Links": 7,
+      "Lokatie": 2,
+      "Omschrijving": 1,
+      "Start": 2,
+      "Vakken": 1
+    },
+    "mapped": 13,
+    "mapper": "calendar_with_homework",
+    "received": 13
+  },
+  "grades": {
+    "dropped": 0,
+    "empty_fields": {
+      "CijferKolom.KolomNaam": 1,
+      "CijferKolom.KolomOmschrijving": 1,
+      "CijferPeriode": 4,
+      "CijferPeriode.Naam": 2,
+      "DatumIngevoerd": 1,
+      "IsVoldoende": 1,
+      "Vak": 1,
+      "Vak.Afkorting": 5,
+      "Weging": 2,
+      "bijzonderheid": 1,
+      "description": 1
+    },
+    "mapped": 7,
+    "mapper": "grades",
+    "received": 7
+  },
+  "grades_exam": {
+    "dropped": 0,
+    "empty_fields": {
+      "CijferPeriode.Naam": 2,
+      "Vak.Afkorting": 2
+    },
+    "mapped": 2,
+    "mapper": "grades_exam",
+    "received": 2
+  },
+  "message_detail": {
+    "dropped": 0,
+    "empty_fields": {},
+    "mapped": 1,
+    "mapper": "message_detail",
+    "received": 1
+  },
+  "message_folders": {
+    "dropped": 0,
+    "empty_fields": {},
+    "mapped": 2,
+    "mapper": "message_folders",
+    "received": 1
+  },
+  "messages": {
+    "dropped": 1,
+    "empty_fields": {
+      "inhoud": 1,
+      "onderwerp": 1,
+      "verzondenOp": 1
+    },
+    "mapped": 3,
+    "mapper": "messages",
+    "received": 4
+  },
+  "placements": {
+    "dropped": 0,
+    "empty_fields": {},
+    "mapped": 2,
+    "mapper": "placements",
+    "received": 2
+  },
+  "schoolyears": {
+    "dropped": 0,
+    "empty_fields": {},
+    "mapped": 2,
+    "mapper": "schoolyears",
+    "received": 2
+  },
+  "student": {
+    "dropped": 0,
+    "empty_fields": {},
+    "mapped": 1,
+    "mapper": "student",
+    "received": 1
+  }
+}

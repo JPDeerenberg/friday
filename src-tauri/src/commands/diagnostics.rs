@@ -247,9 +247,9 @@ pub async fn export_debug_log(
     // to the user unless the native share sheet hands it over.
     #[cfg(target_os = "ios")]
     {
-        let window = app.get_webview_window("main").ok_or_else(|| {
-            "Kan logbestand niet delen: geen hoofdvenster gevonden.".to_string()
-        })?;
+        let window = app
+            .get_webview_window("main")
+            .ok_or_else(|| "Kan logbestand niet delen: geen hoofdvenster gevonden.".to_string())?;
         crate::share_file::share_file(&window, &zip_path)
             .map_err(|e| format!("Kan logbestand niet delen: {}", e))?;
     }

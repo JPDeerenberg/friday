@@ -275,7 +275,12 @@ interface DesktopNotificationEvent {
 export interface DesktopPluginApi {
   isPermissionGranted(): Promise<boolean>;
   requestPermission(): Promise<string>;
-  sendNotification(options: Record<string, unknown>): void;
+  /**
+   * May return a promise (the real implementation awaits the Rust `notify`
+   * command); `show()` awaits it so a failed delivery (e.g. no notification
+   * daemon on Linux) is reported instead of silently counted as shown.
+   */
+  sendNotification(options: Record<string, unknown>): Promise<void> | void;
   onAction?(
     cb: (event: DesktopNotificationEvent) => void,
   ): Promise<DesktopCleanup>;
@@ -339,12 +344,49 @@ export function createDesktopAdapter(
   function plugin(): Promise<DesktopPluginApi | null> {
     if (opts.plugin) return Promise.resolve(opts.plugin);
     if (!pluginPromise) {
-      pluginPromise = import("@tauri-apps/plugin-notification")
-        .then((mod) => mod as unknown as DesktopPluginApi)
-        .catch((e) => {
+      pluginPromise = (async (): Promise<DesktopPluginApi | null> => {
+        try {
+          // Call the Rust commands directly instead of the plugin's JS
+          // wrappers. Those wrappers go through `window.Notification`
+          // (injected by the plugin): `sendNotification` is fire-and-forget
+          // (`new window.Notification(...)` whose async invoke rejection is
+          // unhandled, so a failed delivery — Linux without a notification
+          // daemon, ACL denial — looked like success), and
+          // `isPermissionGranted` short-circuits on the injected
+          // `window.Notification.permission`, which stays "default" forever
+          // when its own startup invoke fails. Direct invoke surfaces both.
+          const { invoke } = await import("@tauri-apps/api/core");
+          let onActionFn: DesktopPluginApi["onAction"];
+          try {
+            const mod =
+              (await import("@tauri-apps/plugin-notification")) as unknown as Partial<DesktopPluginApi>;
+            onActionFn = mod.onAction;
+          } catch {
+            // Click handling is optional; the focus fallback still works.
+          }
+          return {
+            async isPermissionGranted() {
+              // Rust returns Option<bool> (null = prompt on mobile); the
+              // desktop implementation always resolves Some(true).
+              return (
+                (await invoke<boolean | null>(
+                  "plugin:notification|is_permission_granted",
+                )) === true
+              );
+            },
+            async requestPermission() {
+              return invoke<string>("plugin:notification|request_permission");
+            },
+            async sendNotification(options) {
+              await invoke("plugin:notification|notify", { options });
+            },
+            ...(onActionFn ? { onAction: onActionFn } : {}),
+          } satisfies DesktopPluginApi;
+        } catch (e) {
           console.warn("[Notify] desktop notification plugin unavailable", e);
           return null;
-        });
+        }
+      })();
     }
     return pluginPromise;
   }
@@ -387,13 +429,18 @@ export function createDesktopAdapter(
     if (!api) return "unsupported";
     try {
       if (await api.isPermissionGranted()) return "granted";
-    } catch {
+    } catch (e) {
+      // A failed invoke here (ACL denial, plugin not registered) is an
+      // environment problem, not a user refusal — log it so it is
+      // diagnosable instead of silently reading as "unsupported" forever.
+      console.warn("[Notify] desktop permission check failed", e);
       return "unsupported";
     }
-    const webPermission = (
-      globalThis as { Notification?: { permission?: string } }
-    ).Notification?.permission;
-    return webPermission === "denied" ? "denied" : "default";
+    // The desktop Rust plugin always grants permission, so a resolved
+    // `false` means "not (yet) granted" — never a user denial we could
+    // recover from by prompting. Report "default" (Settings offers the
+    // request button); `show()` below calls this a permission refusal.
+    return "default";
   }
 
   return {
@@ -402,20 +449,24 @@ export function createDesktopAdapter(
     async request() {
       const api = await plugin();
       if (!api) return "unsupported";
-      try {
-        const p = await api.requestPermission();
-        if (p === "granted" || p === "denied" || p === "default") return p;
-        return "default";
-      } catch {
-        return "denied";
-      }
+      // Let invoke failures propagate: Settings catches and shows the real
+      // cause instead of a fabricated "denied".
+      const p = await api.requestPermission();
+      if (p === "granted" || p === "denied" || p === "default") return p;
+      return "default";
     },
     async show(event) {
-      if ((await permission()) !== "granted") {
-        return { shown: false, reason: "permission" };
-      }
       const api = await plugin();
       if (!api) return { shown: false, reason: "unsupported" };
+      let granted: boolean;
+      try {
+        granted = await api.isPermissionGranted();
+      } catch (e) {
+        return { shown: false, reason: "error", error: String(e) };
+      }
+      if (!granted) {
+        return { shown: false, reason: "permission" };
+      }
       const target: NotifyTarget = {
         page: event.page,
         type: event.type,
@@ -424,7 +475,7 @@ export function createDesktopAdapter(
       lastTarget = target;
       lastShownAt = now();
       try {
-        api.sendNotification({
+        await api.sendNotification({
           title: event.title,
           body: event.body,
           autoCancel: true,

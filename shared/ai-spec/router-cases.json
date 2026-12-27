@@ -29,6 +29,10 @@
       "expectedIncludes": ["calendar"]
     },
     {
+      "message": "Wijzig mijn afspraak bij de tandarts",
+      "expectedIncludes": ["calendar"]
+    },
+    {
       "message": "Welk huiswerk moet ik inleveren?",
       "expectedIncludes": ["homework"]
     },
@@ -122,6 +126,26 @@
       "message": "En dan?",
       "page": "Cijfers - beoordelingen en gemiddelden",
       "expectedIncludes": ["grades"]
+    },
+    {
+      "message": "Zoek alle opdrachten en toetsen over wiskunde",
+      "expectedIncludes": ["core", "search"]
+    },
+    {
+      "message": "Geef een dagoverzicht voor morgen",
+      "expectedIncludes": ["search"]
+    },
+    {
+      "message": "Welke vakken en docenten heb ik?",
+      "expectedIncludes": ["search"]
+    },
+    {
+      "message": "Laat mijn openstaand huiswerk zien",
+      "expectedIncludes": ["search"]
+    },
+    {
+      "message": "Wat zijn mijn komende toetsen?",
+      "expectedIncludes": ["search"]
     }
   ]
 }

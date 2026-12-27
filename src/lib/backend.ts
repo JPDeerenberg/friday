@@ -20,8 +20,19 @@ import {
   noteWebServerSuccess,
   probeServerHealth,
 } from "./web-circuit.ts";
+import { recordSomtodayRequest } from "./error-log.ts";
 import { demoSessionTokens, isDemoMode } from "./demo-mode.ts";
 import { noteServerDateHeader } from "./web-session.ts";
+import { sessionProvider, type Provider } from "./provider.ts";
+import {
+  normalizeSomtodaySchools,
+  parseSomtodaySessionTokens,
+  type SomtodaySchool,
+} from "./somtoday-web.ts";
+import {
+  normalizeMagisterSchools,
+  type MagisterSchool,
+} from "./magister-web.ts";
 
 // Tokens live in the browser (IndexedDB via cache.ts patterns). The backend
 // never sees them except as a per-request Authorization header.
@@ -31,6 +42,14 @@ export interface SessionTokens {
   expiresAt: string; // ISO-8601
   apiEndpoint: string;
   personId: number | null;
+  /** Missing on legacy Magister sessions (defaults to `"magister"`). */
+  provider?: Provider;
+  /** Somtoday fields (optional; Magister sessions leave them unset). */
+  apiBaseUrl?: string;
+  clientId?: string;
+  tenantUuid?: string | null;
+  schoolName?: string | null;
+  studentId?: string | null;
 }
 
 export interface PasswordLoginResult {
@@ -47,17 +66,34 @@ export class WebApiError extends Error {
   ref?: string;
   /** Honoured `Retry-After` (ms), when the server sent one. */
   retryAfterMs?: number;
+  /**
+   * When true, cold-start retry wrappers must not replay the request. Used
+   * after a Somtoday refresh POST (the single-use token may have been spent).
+   */
+  readonly nonRetryable?: boolean;
+  /** Redacted Somtoday test-mode failure report returned by the server. */
+  readonly probeReport?: unknown;
+  /** Redacted Somtoday login trace returned by the server on probe failure. */
+  readonly loginTrace?: unknown;
   constructor(
     status: number,
     message: string,
     ref?: string,
     retryAfterMs?: number,
+    opts?: {
+      nonRetryable?: boolean;
+      probeReport?: unknown;
+      loginTrace?: unknown;
+    },
   ) {
     super(message);
     this.name = "WebApiError";
     this.status = status;
     this.ref = ref;
     this.retryAfterMs = retryAfterMs;
+    this.nonRetryable = opts?.nonRetryable;
+    this.probeReport = opts?.probeReport;
+    this.loginTrace = opts?.loginTrace;
   }
   /** Display string with the ref appended when present. */
   withRef(): string {
@@ -82,6 +118,24 @@ async function throwApiError(res: Response, fallback: string): Promise<never> {
   const message =
     typeof data["error"] === "string" ? (data["error"] as string) : fallback;
   throw new WebApiError(res.status, message, errorRef(data), retryAfterMs(res));
+}
+
+/**
+ * Parse a successful response body as JSON, without ever leaking the raw
+ * `SyntaxError: JSON.parse: unexpected end of data` to the UI. 204 (and
+ * other empty successes, e.g. Magister DELETEs during sync cleanup) parse
+ * as `undefined`; an empty or malformed 200 body means the waking edge
+ * answered garbage, so it becomes a retryable 503 "server starting".
+ */
+export async function parseJsonResponse(res: Response): Promise<unknown> {
+  if (res.status === 204) return undefined;
+  const text = await res.text();
+  if (!text.trim()) throw new WebApiError(503, SERVER_STARTING_MESSAGE);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new WebApiError(503, SERVER_STARTING_MESSAGE);
+  }
 }
 
 /** Parse `Retry-After` (seconds or HTTP-date) into ms, if present. */
@@ -143,6 +197,131 @@ function timeoutSignal(ms: number): AbortSignal | undefined {
   }
 }
 
+function requestUrlString(input: Parameters<typeof fetch>[0]): string {
+  if (typeof input === "string") return input;
+  if (typeof URL !== "undefined" && input instanceof URL) return input.href;
+  if (input && typeof input === "object" && "url" in input) {
+    const url = (input as { url?: unknown }).url;
+    if (typeof url === "string") return url;
+  }
+  return String(input);
+}
+
+function requestMethodString(
+  input: Parameters<typeof fetch>[0],
+  init: RequestInit,
+): string {
+  if (typeof init.method === "string" && init.method)
+    return init.method.toUpperCase();
+  if (input && typeof input === "object" && "method" in input) {
+    const method = (input as { method?: unknown }).method;
+    if (typeof method === "string" && method) return method.toUpperCase();
+  }
+  return "GET";
+}
+
+/** Read a capped snippet from a cloned response; never touches the original. */
+async function readResponseSnippet(res: Response, max = 4096): Promise<string> {
+  try {
+    const stream = res.body;
+    if (stream && typeof stream.getReader === "function") {
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      let out = "";
+      try {
+        while (out.length < max) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) out += decoder.decode(value, { stream: true });
+        }
+      } finally {
+        try {
+          await reader.cancel();
+        } catch {}
+      }
+      return out.slice(0, max);
+    }
+    const text = await res.text();
+    return text.slice(0, max);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Record one `/somtoday/` request outcome: method + path (no query/body/tokens),
+ * status, duration and safe error/ref extracted from a response clone.
+ */
+async function recordSomtodayFetchOutcome(
+  method: string,
+  url: string,
+  res: Response,
+  startedAt: number,
+): Promise<void> {
+  try {
+    const durationMs = Date.now() - startedAt;
+    if (res.ok) {
+      recordSomtodayRequest({
+        method,
+        path: url,
+        status: res.status,
+        ok: true,
+        durationMs,
+        source: "apiFetch",
+      });
+      return;
+    }
+    let errorText = `HTTP ${res.status}`;
+    let ref: string | undefined;
+    let detail: string | undefined;
+    try {
+      if (typeof res.clone === "function") {
+        const snippet = await readResponseSnippet(res.clone(), 4096);
+        if (snippet.trim()) {
+          try {
+            const data = JSON.parse(snippet) as unknown;
+            if (data && typeof data === "object" && !Array.isArray(data)) {
+              const record = data as Record<string, unknown>;
+              if (
+                typeof record["error"] === "string" &&
+                record["error"].trim()
+              ) {
+                errorText = record["error"].trim();
+              }
+              if (typeof record["ref"] === "string" && record["ref"].trim()) {
+                ref = record["ref"].trim();
+              }
+              if (
+                typeof record["detail"] === "string" &&
+                record["detail"].trim()
+              ) {
+                detail = record["detail"].trim();
+              }
+            }
+          } catch {
+            // Non-JSON/HTML bodies are intentionally not logged.
+          }
+        }
+      }
+    } catch {
+      // Cloning/parsing must never affect the caller's response.
+    }
+    if (detail) errorText = `${errorText} [${detail}]`;
+    recordSomtodayRequest({
+      method,
+      path: url,
+      status: res.status,
+      ok: false,
+      durationMs,
+      error: errorText,
+      ref,
+      source: "apiFetch",
+    });
+  } catch {
+    // Logging must never break a request.
+  }
+}
+
 /**
  * Every web-api fetch goes through here so the circuit breaker sees one
  * failure per attempt. A 401/429 (or any non-5xx response) proves the server
@@ -153,7 +332,11 @@ function timeoutSignal(ms: number): AbortSignal | undefined {
 async function apiFetch(
   input: Parameters<typeof fetch>[0],
   init: RequestInit = {},
-  opts: { timeoutMs?: number | null; bypassBreaker?: boolean } = {},
+  opts: {
+    timeoutMs?: number | null;
+    bypassBreaker?: boolean;
+    logSomtoday?: boolean;
+  } = {},
 ): Promise<Response> {
   // Login is an explicit user action and keeps its own cold-start retries;
   // every other call fails fast while the breaker is open.
@@ -163,6 +346,16 @@ async function apiFetch(
   // stream keep their old no-total-timeout behavior.
   const timeout =
     external || !opts.timeoutMs ? undefined : timeoutSignal(opts.timeoutMs);
+  const startedAt = Date.now();
+  let somtodayTarget: { method: string; url: string } | null = null;
+  try {
+    const url = requestUrlString(input);
+    if (opts.logSomtoday !== false && url.includes("/somtoday/")) {
+      somtodayTarget = { method: requestMethodString(input, init), url };
+    }
+  } catch {
+    somtodayTarget = null;
+  }
   try {
     const res = await fetch(input, { ...init, signal: external ?? timeout });
     // Trusted-time anchor: remember this response's server Date (see
@@ -172,24 +365,46 @@ async function apiFetch(
     try {
       noteServerDateHeader(res.headers?.get("date"));
     } catch {}
-    if (isServerStartingStatus(res.status)) {
+    const upstreamSomtodayError =
+      res.headers?.get?.("x-friday-upstream") === "somtoday";
+    if (!upstreamSomtodayError && isServerStartingStatus(res.status)) {
       noteWebServerFailure(
         new WebApiError(res.status, SERVER_UNREACHABLE_MESSAGE),
       );
     } else {
       noteWebServerSuccess();
     }
+    if (somtodayTarget) {
+      await recordSomtodayFetchOutcome(
+        somtodayTarget.method,
+        somtodayTarget.url,
+        res,
+        startedAt,
+      );
+    }
     return res;
   } catch (e) {
     // A user/provider abort says nothing about server reachability.
     if (!external?.aborted) noteWebServerFailure(e);
+    if (somtodayTarget) {
+      try {
+        recordSomtodayRequest({
+          method: somtodayTarget.method,
+          path: somtodayTarget.url,
+          ok: false,
+          durationMs: Date.now() - startedAt,
+          error: e instanceof Error ? e.message : String(e),
+          source: "apiFetch",
+        });
+      } catch {}
+    }
     throw e;
   }
 }
 
 /** `GET <base>/health`, without auth and without the cold-start retry loop. */
-export function apiHealthUrl(): string {
-  return `${apiBase().replace(/\/$/, "")}/health`;
+export function apiHealthUrl(base = apiBase()): string {
+  return `${base.replace(/\/$/, "")}/health`;
 }
 
 /** Probeer de API-origin; sluit de breaker bij een bereikbare server. */
@@ -220,7 +435,11 @@ export async function withServerStartingRetry<T>(
     try {
       return await fn();
     } catch (e) {
-      if (!isServerStartingError(e)) throw e;
+      if (
+        !isServerStartingError(e) ||
+        (e instanceof WebApiError && e.nonRetryable)
+      )
+        throw e;
       // Two consecutive connectivity failures trip the breaker inside
       // `apiFetch`; stop the cold-start loop immediately.
       if (isWebServerDown()) {
@@ -294,6 +513,7 @@ export interface Backend {
     school: string,
     username: string,
     password: string,
+    tenantId?: string,
   ): Promise<PasswordLoginResult>;
   /** Tier-A passthrough: one authenticated Magister call. */
   magister<T>(
@@ -315,6 +535,7 @@ export class TauriBackend implements Backend {
     _school: string,
     _username: string,
     _password: string,
+    _tenantId?: string,
   ): Promise<PasswordLoginResult> {
     // Desktop keeps the OAuth system-browser flow (startLoginFlow +
     // deep-link callback in +layout.svelte). Password login is web-only.
@@ -368,6 +589,7 @@ export class WebBackend implements Backend {
     school: string,
     username: string,
     password: string,
+    tenantId?: string,
   ): Promise<PasswordLoginResult> {
     // Cold start: the free-tier instance may be asleep, so this POST can meet
     // a 502/503/504 from Render's edge or a refused connection while the
@@ -386,7 +608,12 @@ export class WebBackend implements Backend {
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ school, username, password }),
+            body: JSON.stringify({
+              school,
+              username,
+              password,
+              ...(tenantId ? { tenantId } : {}),
+            }),
           },
           { timeoutMs: 30_000, bypassBreaker: true },
         );
@@ -421,7 +648,7 @@ export class WebBackend implements Backend {
         }
         await throwApiError(res, `Inloggen mislukt (HTTP ${res.status})`);
       }
-      return (await res.json()) as PasswordLoginResult;
+      return (await parseJsonResponse(res)) as PasswordLoginResult;
     }
   }
 
@@ -628,7 +855,387 @@ export class WebBackend implements Backend {
     }
     if (!res.ok)
       await throwApiError(res, `Magister-verzoek mislukt (HTTP ${res.status})`);
-    return (await res.json()) as T;
+    return (await parseJsonResponse(res)) as T;
+  }
+
+  /**
+   * Somtoday read-only op (`POST /somtoday/call`). Stateless: the browser's
+   * access token, API base and student id travel in the body for this request
+   * only; the server never logs or stores them. One attempt only — callers
+   * (api.ts) own the single refresh-and-retry on 401. `nonRetryable` is not
+   * set: a server-starting failure (502/503/504/network) is a safe read retry
+   * for the caller's cold-start wrapper.
+   */
+  async somtodayCall<T>(
+    tokens: SessionTokens,
+    op: string,
+    args: Record<string, unknown> = {},
+  ): Promise<T> {
+    const apiBaseUrl = tokens.apiBaseUrl?.trim() || tokens.apiEndpoint;
+    let res: Response;
+    try {
+      res = await apiFetch(
+        `${this.base}/somtoday/call`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify({
+            op,
+            args,
+            accessToken: tokens.accessToken,
+            apiBaseUrl,
+            studentId: tokens.studentId ?? null,
+          }),
+        },
+        { timeoutMs: 120_000 },
+      );
+    } catch (e) {
+      if (e instanceof WebApiError) throw e;
+      throw new WebApiError(0, SERVER_STARTING_MESSAGE);
+    }
+    const upstreamError =
+      res.headers?.get?.("x-friday-upstream") === "somtoday";
+    if (isServerStartingStatus(res.status)) {
+      if (!upstreamError)
+        throw new WebApiError(res.status, SERVER_STARTING_MESSAGE);
+      let data: Record<string, unknown> = {};
+      try {
+        const parsed: unknown = await res.json();
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+          data = parsed as Record<string, unknown>;
+      } catch {
+        // Fall through to the safe fallback message.
+      }
+      const message =
+        typeof data["error"] === "string" && data["error"].trim()
+          ? data["error"].trim()
+          : `Somtoday-verzoek mislukt (HTTP ${res.status})`;
+      throw new WebApiError(res.status, message, errorRef(data), undefined, {
+        nonRetryable: true,
+      });
+    }
+    if (!res.ok)
+      await throwApiError(res, `Somtoday-verzoek mislukt (HTTP ${res.status})`);
+    return (await parseJsonResponse(res)) as T;
+  }
+
+  /**
+   * Live Magister school search for the web login picker. The web-api proxies
+   * the same public tenant search Magister's own login page uses; safe GET, so
+   * cold-start retries go through `withServerStartingRetry`.
+   */
+  async magisterSchools(query: string): Promise<MagisterSchool[]> {
+    const trimmed = query.trim();
+    if (trimmed.length < 3) return [];
+    return withServerStartingRetry(async () => {
+      const res = await apiFetch(
+        `${this.base}/auth/schools?q=${encodeURIComponent(trimmed)}`,
+        {},
+        { timeoutMs: 15_000 },
+      );
+      if (isServerStartingStatus(res.status))
+        throw new WebApiError(res.status, SERVER_STARTING_MESSAGE);
+      if (!res.ok)
+        await throwApiError(
+          res,
+          `Scholen ophalen mislukt (HTTP ${res.status})`,
+        );
+      return normalizeMagisterSchools(await parseJsonResponse(res));
+    });
+  }
+
+  /**
+   * Runtime school list for the Somtoday web login. Safe GET, so cold-start
+   * retries go through `withServerStartingRetry` (breaker state stays honest).
+   */
+  async somtodaySchools(): Promise<SomtodaySchool[]> {
+    return withServerStartingRetry(async () => {
+      const res = await apiFetch(
+        `${this.base}/somtoday/schools`,
+        {},
+        { timeoutMs: 30_000 },
+      );
+      if (isServerStartingStatus(res.status))
+        throw new WebApiError(res.status, SERVER_STARTING_MESSAGE);
+      if (!res.ok)
+        await throwApiError(
+          res,
+          `Scholen ophalen mislukt (HTTP ${res.status})`,
+        );
+      return normalizeSomtodaySchools(await parseJsonResponse(res));
+    });
+  }
+
+  /**
+   * Somtoday web password login. Exactly ONE POST: one password submission per
+   * attempt, never automatically retried or backed off on network failure,
+   * 429 or 502/503/504. Server Dutch message + ref are mapped into WebApiError
+   * (the SSO message is shown verbatim by the login screen).
+   */
+  async somtodayLogin(
+    schoolUuid: string,
+    username: string,
+    password: string,
+  ): Promise<PasswordLoginResult> {
+    let res: Response;
+    try {
+      res = await apiFetch(
+        `${this.base}/somtoday/login`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ schoolUuid, username, password }),
+        },
+        { timeoutMs: 65_000, bypassBreaker: true },
+      );
+    } catch (e) {
+      // Never retry: the password POST may already have reached the server.
+      if (e instanceof WebApiError) throw e;
+      throw new WebApiError(
+        0,
+        "De server is niet bereikbaar. Probeer het opnieuw.",
+      );
+    }
+    if (!res.ok) {
+      const fallback = isServerStartingStatus(res.status)
+        ? SERVER_STARTING_MESSAGE
+        : res.status === 429
+          ? "Te veel inlogpogingen, probeer het later opnieuw."
+          : `Somtoday-login mislukt (HTTP ${res.status})`;
+      await throwApiError(res, fallback);
+    }
+    const tokens = parseSomtodaySessionTokens(await parseJsonResponse(res));
+    if (!tokens)
+      throw new WebApiError(
+        502,
+        "Onverwacht antwoord van de server. Probeer het opnieuw.",
+      );
+    return {
+      tokens,
+      accountId: tokens.studentId ?? "",
+    };
+  }
+
+  /**
+   * Complete a browser SSO attempt: exchange the authorization code from the
+   * public web learner client for tokens via `POST /somtoday/sso/exchange`.
+   * Health-check first so a sleeping free-tier server never receives a
+   * single-use code; then exactly one exchange POST (no automatic retry).
+   */
+  async somtodaySsoExchange(
+    code: string,
+    codeVerifier: string,
+  ): Promise<PasswordLoginResult> {
+    const healthy = await probeServerHealth(apiHealthUrl(this.base), {
+      force: true,
+    });
+    if (!healthy) throw new WebApiError(503, SERVER_STARTING_MESSAGE);
+    let res: Response;
+    try {
+      res = await apiFetch(
+        `${this.base}/somtoday/sso/exchange`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code, codeVerifier }),
+        },
+        { timeoutMs: 65_000, bypassBreaker: true },
+      );
+    } catch (e) {
+      if (e instanceof WebApiError) throw e;
+      throw new WebApiError(
+        0,
+        "De server is niet bereikbaar. Probeer het opnieuw.",
+      );
+    }
+    if (!res.ok) {
+      const fallback = isServerStartingStatus(res.status)
+        ? SERVER_STARTING_MESSAGE
+        : res.status === 429
+          ? "Te veel inlogpogingen, probeer het later opnieuw."
+          : `Somtoday-login voltooien mislukt (HTTP ${res.status})`;
+      await throwApiError(res, fallback);
+    }
+    const tokens = parseSomtodaySessionTokens(await parseJsonResponse(res));
+    if (!tokens) {
+      throw new WebApiError(
+        502,
+        "Onverwacht antwoord van de server. Probeer het opnieuw.",
+      );
+    }
+    return {
+      tokens,
+      accountId: tokens.studentId ?? "",
+    };
+  }
+
+  /**
+   * Somtoday test mode: check whether the server has probe routes enabled
+   * (`SOMTODAY_PROBE=1` + feature `somtoday-probe`). Single GET, never
+   * retried; any failure/404 hides the test-mode UI.
+   */
+  async somtodayProbeAvailable(): Promise<boolean> {
+    try {
+      const res = await apiFetch(
+        `${this.base}/somtoday/probe/available`,
+        { method: "GET" },
+        { timeoutMs: 10_000, bypassBreaker: true, logSomtoday: false },
+      );
+      if (!res.ok) return false;
+      const data = (await res.json().catch(() => null)) as Record<
+        string,
+        unknown
+      > | null;
+      return !!data && data["enabled"] === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Somtoday probe login: same single password POST as `somtodayLogin` with
+   * `probe: true`, so the server can return the redacted login trace and a
+   * failure report. Never retried; response secrets stay in tokens only.
+   */
+  async somtodayLoginProbe(
+    schoolUuid: string,
+    username: string,
+    password: string,
+  ): Promise<PasswordLoginResult & { loginTrace?: unknown }> {
+    let res: Response;
+    try {
+      res = await apiFetch(
+        `${this.base}/somtoday/login`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            schoolUuid,
+            username,
+            password,
+            probe: true,
+          }),
+        },
+        { timeoutMs: 65_000, bypassBreaker: true },
+      );
+    } catch (e) {
+      if (e instanceof WebApiError) throw e;
+      throw new WebApiError(
+        0,
+        "De server is niet bereikbaar. Probeer het opnieuw.",
+      );
+    }
+    if (!res.ok) {
+      let data: Record<string, unknown> = {};
+      try {
+        const parsed = await res.json();
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+          data = parsed as Record<string, unknown>;
+      } catch {
+        // Non-JSON edge errors get the safe Dutch fallback below.
+      }
+      const fallback = isServerStartingStatus(res.status)
+        ? SERVER_STARTING_MESSAGE
+        : res.status === 429
+          ? "Te veel inlogpogingen, probeer het later opnieuw."
+          : `Somtoday-login mislukt (HTTP ${res.status})`;
+      const message =
+        typeof data["error"] === "string" && data["error"].trim()
+          ? data["error"].trim()
+          : fallback;
+      throw new WebApiError(
+        res.status,
+        message,
+        errorRef(data),
+        retryAfterMs(res),
+        {
+          probeReport: data["report"],
+          loginTrace: data["loginTrace"],
+        },
+      );
+    }
+    const payload = await parseJsonResponse(res);
+    const tokens = parseSomtodaySessionTokens(payload);
+    if (!tokens)
+      throw new WebApiError(
+        502,
+        "Onverwacht antwoord van de server. Probeer het opnieuw.",
+      );
+    const top = payload as Record<string, unknown>;
+    return {
+      tokens,
+      accountId: tokens.studentId ?? "",
+      ...(top["loginTrace"] !== undefined
+        ? { loginTrace: top["loginTrace"] }
+        : {}),
+    };
+  }
+
+  /**
+   * Somtoday test mode: run the redacted probe server-side. One POST, never
+   * retried; the access token travels in the body for this request only.
+   */
+  async somtodayProbeRun(
+    tokens: SessionTokens,
+    loginTrace?: unknown,
+  ): Promise<Record<string, unknown>> {
+    const apiBaseUrl = tokens.apiBaseUrl?.trim() || tokens.apiEndpoint;
+    let res: Response;
+    try {
+      res = await apiFetch(
+        `${this.base}/somtoday/probe/run`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            accessToken: tokens.accessToken,
+            apiBaseUrl,
+            studentId: tokens.studentId ?? null,
+            ...(loginTrace !== undefined ? { loginTrace } : {}),
+          }),
+        },
+        { timeoutMs: 300_000, bypassBreaker: true },
+      );
+    } catch (e) {
+      if (e instanceof WebApiError) throw e;
+      throw new WebApiError(
+        0,
+        "Somtoday is niet bereikbaar, probeer het later opnieuw.",
+      );
+    }
+    if (!res.ok) {
+      let data: Record<string, unknown> = {};
+      try {
+        const parsed = await res.json();
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+          data = parsed as Record<string, unknown>;
+      } catch {
+        // keep the safe fallback
+      }
+      const fallback =
+        res.status === 408 || res.status === 504
+          ? "De test duurde te lang. Probeer het opnieuw."
+          : res.status === 429
+            ? "Te veel verzoeken, probeer het later opnieuw."
+            : `Testmodus mislukt (HTTP ${res.status})`;
+      const message =
+        typeof data["error"] === "string" && data["error"].trim()
+          ? data["error"].trim()
+          : fallback;
+      throw new WebApiError(res.status, message, errorRef(data), undefined, {
+        nonRetryable: true,
+      });
+    }
+    const payload = await parseJsonResponse(res);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload))
+      throw new WebApiError(
+        502,
+        "Onverwacht antwoord van de server. Probeer het opnieuw.",
+      );
+    return payload as Record<string, unknown>;
   }
 
   /**
@@ -673,10 +1280,12 @@ export class WebBackend implements Backend {
     }
     if (!res.ok)
       await throwApiError(res, `Upload mislukt (HTTP ${res.status})`);
-    return (await res.json()) as T;
+    return (await parseJsonResponse(res)) as T;
   }
 
   async refresh(tokens: SessionTokens): Promise<SessionTokens> {
+    if (sessionProvider(tokens) === "somtoday")
+      return this.somtodayRefresh(tokens);
     let res: Response;
     try {
       res = await apiFetch(
@@ -702,9 +1311,96 @@ export class WebBackend implements Backend {
       throw new WebApiError(res.status, SERVER_STARTING_MESSAGE);
     if (!res.ok)
       await throwApiError(res, `Verversen mislukt (HTTP ${res.status})`);
-    const fresh = (await res.json()) as SessionTokens;
+    const fresh = (await parseJsonResponse(res)) as SessionTokens;
     // The server never learns personId on refresh; keep the browser's own.
     if (fresh.personId == null) fresh.personId = tokens.personId;
+    return fresh;
+  }
+
+  /**
+   * Somtoday refresh with single-use refresh tokens:
+   * 1. confirm the server answers (`probeServerHealth`) BEFORE the POST, so a
+   *    sleeping free-tier instance can never swallow the token;
+   * 2. one POST `/somtoday/refresh`; a network/502/503/504/429 failure marks
+   *    the WebApiError non-retryable because the token may have been spent;
+   * 3. refresh metadata that came back null/omitted is inherited from the
+   *    previous browser-held session.
+   */
+  private async somtodayRefresh(tokens: SessionTokens): Promise<SessionTokens> {
+    const healthy = await probeServerHealth(apiHealthUrl(this.base), {
+      force: true,
+    });
+    if (!healthy) {
+      // Safe to retry: the refresh POST was never sent (no token spent).
+      throw new WebApiError(503, SERVER_STARTING_MESSAGE);
+    }
+    const clientId = tokens.clientId?.trim();
+    let res: Response;
+    try {
+      res = await apiFetch(
+        `${this.base}/somtoday/refresh`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            refreshToken: tokens.refreshToken,
+            ...(clientId ? { clientId } : {}),
+          }),
+        },
+        { timeoutMs: 30_000 },
+      );
+    } catch {
+      // No retry: the single-use refresh token may already be spent.
+      throw new WebApiError(
+        0,
+        "Verversen mislukt, controleer je verbinding.",
+        undefined,
+        undefined,
+        { nonRetryable: true },
+      );
+    }
+    if (!res.ok) {
+      let data: Record<string, unknown> = {};
+      try {
+        const parsed = await res.json();
+        if (parsed && typeof parsed === "object")
+          data = parsed as Record<string, unknown>;
+      } catch {
+        // Non-JSON edge/proxy errors fall back to the Dutch message below.
+      }
+      const fallback =
+        res.status === 401
+          ? "Sessie verlopen, log opnieuw in."
+          : isServerStartingStatus(res.status)
+            ? "Verversen mislukt, controleer je verbinding."
+            : res.status === 429
+              ? "Te veel verzoeken, probeer het later opnieuw."
+              : "Verversen mislukt, controleer je verbinding.";
+      const message =
+        typeof data["error"] === "string" && data["error"].trim()
+          ? data["error"].trim()
+          : fallback;
+      throw new WebApiError(
+        res.status,
+        message,
+        errorRef(data),
+        retryAfterMs(res),
+        { nonRetryable: true },
+      );
+    }
+    const fresh = parseSomtodaySessionTokens(
+      await parseJsonResponse(res),
+      tokens,
+    );
+    if (!fresh) {
+      throw new WebApiError(
+        502,
+        "Onverwacht antwoord van de server. Probeer het opnieuw.",
+        undefined,
+        undefined,
+        { nonRetryable: true },
+      );
+    }
     return fresh;
   }
 

@@ -3,9 +3,9 @@
  *
  * Phase 1 of fixes/friday-ai-upgrade-plan.md ("Time awareness").
  *
- * Every user-facing "today" in AI code must come from here — never from
- * `new Date().toISOString().slice(0, 10)`, which is UTC and therefore wrong
- * between 00:00 and 02:00 Dutch time. All functions resolve in
+ * Every user-facing "today" in AI code must come from here — never from a
+ * UTC date slice of `toISOString()`, which is wrong between 00:00 and 02:00
+ * Dutch time. All functions resolve in
  * `Europe/Amsterdam` via `Intl.DateTimeFormat` and mirror
  * `src-tauri/src/ai/time.rs` (same names, same shapes, same Dutch strings).
  */
@@ -294,4 +294,212 @@ export function currentTimeJson(at?: Date): Record<string, unknown> {
     context_venster: { start: win.start, end: win.end },
     tekst: formatNowBlock(at),
   };
+}
+
+// ─── Local Amsterdam time + tool output convention ──────────────────────────
+// Mirrors Rust `ai::time`: naive = Amsterdam wall-clock, `Z`/`±hh:mm` = real
+// instant converted to Amsterdam, DST gap/overlap gives a Dutch error with a
+// suggested valid time. Never uses the device timezone.
+
+export type LocalTimeErrorKind = "gap" | "ambiguous" | "invalid";
+
+export class AmsterdamTimeError extends Error {
+  kind: LocalTimeErrorKind;
+  constructor(kind: LocalTimeErrorKind, message: string) {
+    super(message);
+    this.name = "AmsterdamTimeError";
+    this.kind = kind;
+  }
+}
+
+interface NaiveParts {
+  y: number;
+  mo: number;
+  d: number;
+  h: number;
+  mi: number;
+  s: number;
+}
+
+const NAIVE_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?$/;
+
+function stripFraction(s: string): string {
+  return s.replace(/(\.\d+)(?=$|[Zz]|[+-]\d{2}:\d{2}$)/, "");
+}
+
+function parseNaiveParts(s: string): NaiveParts | null {
+  const m = NAIVE_RE.exec(stripFraction(s.trim()));
+  if (!m) return null;
+  const p: NaiveParts = {
+    y: Number(m[1]),
+    mo: Number(m[2]),
+    d: Number(m[3]),
+    h: Number(m[4] ?? 0),
+    mi: Number(m[5] ?? 0),
+    s: Number(m[6] ?? 0),
+  };
+  if (
+    p.mo < 1 ||
+    p.mo > 12 ||
+    p.d < 1 ||
+    p.d > 31 ||
+    p.h > 23 ||
+    p.mi > 59 ||
+    p.s > 59
+  )
+    return null;
+  const t = new Date(Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s));
+  if (
+    t.getUTCFullYear() !== p.y ||
+    t.getUTCMonth() !== p.mo - 1 ||
+    t.getUTCDate() !== p.d ||
+    t.getUTCHours() !== p.h ||
+    t.getUTCMinutes() !== p.mi ||
+    t.getUTCSeconds() !== p.s
+  )
+    return null;
+  return p;
+}
+
+function formatNaiveParts(p: NaiveParts): string {
+  return `${String(p.y).padStart(4, "0")}-${pad2(p.mo)}-${pad2(p.d)}T${pad2(p.h)}:${pad2(p.mi)}:${pad2(p.s)}`;
+}
+
+function formatNaiveWithOffset(p: NaiveParts, offsetMinutes: number): string {
+  return `${formatNaiveParts(p)}${formatOffset(offsetMinutes)}`;
+}
+
+function partsFromUtcMs(ms: number): NaiveParts {
+  const d = new Date(ms);
+  return {
+    y: d.getUTCFullYear(),
+    mo: d.getUTCMonth() + 1,
+    d: d.getUTCDate(),
+    h: d.getUTCHours(),
+    mi: d.getUTCMinutes(),
+    s: d.getUTCSeconds(),
+  };
+}
+
+function invalidTimeError(input: string): AmsterdamTimeError {
+  return new AmsterdamTimeError(
+    "invalid",
+    `Ongeldige datum/tijd '${input}' (verwacht ISO 8601, bv. 2026-12-15T08:30:00, 2026-12-15T08:30:00+01:00 of 2026-12-15T08:30:00Z).`,
+  );
+}
+
+/**
+ * Europe/Amsterdam offset in minutes for a naive wall-clock string,
+ * DST-aware. Throws `AmsterdamTimeError` (`gap`/`ambiguous`/`invalid`) with a
+ * Dutch message and concrete suggestion.
+ */
+export function amsterdamOffsetAtLocal(localIso: string): number {
+  const p = parseNaiveParts(localIso);
+  if (!p) throw invalidTimeError(localIso);
+  const localAsUtc = Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s);
+  const candidates = [60, 120].filter(
+    (off) => offsetMinutes(new Date(localAsUtc - off * 60000)) === off,
+  );
+  if (candidates.length === 1) return candidates[0];
+  if (candidates.length === 0) {
+    const suggested = formatNaiveWithOffset(
+      partsFromUtcMs(localAsUtc + 3_600_000),
+      120,
+    );
+    throw new AmsterdamTimeError(
+      "gap",
+      `Tijd ${formatNaiveParts(p)} bestaat niet in Europe/Amsterdam (de klok springt vooruit). Gebruik bijvoorbeeld ${suggested}.`,
+    );
+  }
+  throw new AmsterdamTimeError(
+    "ambiguous",
+    `Tijd ${formatNaiveParts(p)} komt twee keer voor in Europe/Amsterdam (de klok gaat achteruit). Gebruik bijvoorbeeld ${formatNaiveWithOffset(p, 120)} (vroeg) of ${formatNaiveWithOffset(p, 60)} (laat).`,
+  );
+}
+
+const EXPLICIT_ZONE_RE = /(?:[Zz]|[+-]\d{2}:\d{2})$/;
+
+function instantMsFromExplicit(base: string): number | null {
+  const normalized = base.replace(/z$/, "Z");
+  const ms = Date.parse(normalized);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Normalize a user/model timestamp to ISO-8601 in Europe/Amsterdam.
+ * Naive input is Amsterdam wall-clock; `Z`/`±hh:mm` is a real instant.
+ */
+export function toAmsterdamIso(input: string): string {
+  const trimmed = input.trim();
+  if (!trimmed) throw invalidTimeError(input);
+  const base = stripFraction(trimmed);
+  if (EXPLICIT_ZONE_RE.test(base)) {
+    const ms = instantMsFromExplicit(base);
+    if (ms === null) throw invalidTimeError(input);
+    return nowAmsterdam(new Date(ms)).iso;
+  }
+  const p = parseNaiveParts(trimmed);
+  if (!p) throw invalidTimeError(input);
+  const off = amsterdamOffsetAtLocal(trimmed);
+  return formatNaiveWithOffset(p, off);
+}
+
+/** Normalize input to Amsterdam wall-clock without offset (persisted plan fields). */
+export function toAmsterdamWall(input: string): string {
+  return toAmsterdamIso(input).slice(0, 19);
+}
+
+/** Current Amsterdam wall-clock time without offset. */
+export function nowAmsterdamWallIso(at?: Date): string {
+  return nowAmsterdam(at).iso.slice(0, 19);
+}
+
+/**
+ * Interpret a Magister Start/Einde string using the app convention:
+ * naive = Amsterdam wall-clock, `Z`/`±hh:mm` = real UTC instant converted.
+ * Returns null on an unparseable string. DST edge cases resolve
+ * deterministically (gap → +1h, overlap → earlier occurrence).
+ */
+export function magisterTimeToAmsterdamIso(raw: string): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return null;
+  const base = stripFraction(trimmed);
+  if (EXPLICIT_ZONE_RE.test(base)) {
+    const ms = instantMsFromExplicit(base);
+    return ms === null ? null : nowAmsterdam(new Date(ms)).iso;
+  }
+  const p = parseNaiveParts(trimmed);
+  if (!p) return null;
+  const localAsUtc = Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s);
+  const candidates = [60, 120].filter(
+    (off) => offsetMinutes(new Date(localAsUtc - off * 60000)) === off,
+  );
+  if (candidates.length === 1) return formatNaiveWithOffset(p, candidates[0]);
+  if (candidates.length === 0) {
+    return formatNaiveWithOffset(partsFromUtcMs(localAsUtc + 3_600_000), 120);
+  }
+  return formatNaiveWithOffset(p, 120);
+}
+
+/** `{ tz, now }` meta shared by every AI/MCP tool response. */
+export function metaNow(at?: Date): { tz: string; now: string } {
+  const now = nowAmsterdam(at);
+  return { tz: now.tz, now: now.iso };
+}
+
+/** Attach `meta.tz` + `meta.now` to a tool payload (mirrors Rust attach_meta). */
+export function attachMeta(data: unknown, at?: Date): unknown {
+  const meta = metaNow(at);
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    const obj = { ...(data as Record<string, unknown>) };
+    const existing = obj["meta"];
+    obj["meta"] =
+      existing && typeof existing === "object" && !Array.isArray(existing)
+        ? { ...(existing as Record<string, unknown>), ...meta }
+        : meta;
+    return obj;
+  }
+  if (Array.isArray(data)) return { items: data, count: data.length, meta };
+  return { result: data, meta };
 }

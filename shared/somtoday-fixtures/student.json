@@ -1,0 +1,19 @@
+{
+  "links": [
+    {
+      "id": 1000001,
+      "rel": "self",
+      "type": "leerling.RLeerlingPrimer",
+      "href": "https://api.example.invalid/rest/v1/leerlingen/1000001"
+    }
+  ],
+  "UUID": "student-uuid-0001",
+  "roepnaam": "Fien",
+  "tussenvoegsel": "van",
+  "achternaam": "Voorbeeld",
+  "leerlingnummer": 600001,
+  "geboortedatum": "2010-04-12",
+  "email": "fien.voorbeeld@school.example",
+  "mobielNummer": null,
+  "additionalObjects": { "stamgroep": "h4b" }
+}

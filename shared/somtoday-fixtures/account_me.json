@@ -1,0 +1,20 @@
+{
+  "$type": "account.RAccount",
+  "UUID": "account-uuid-0001",
+  "gebruikersnaam": "fictief.account",
+  "additionalObjects": {
+    "restricties": {
+      "items": [
+        {
+          "leerlingId": 1000001,
+          "vestigingsId": 500,
+          "huiswerkBekijkenAan": true,
+          "roosterBekijkenAan": true,
+          "cijfersBekijkenAan": false,
+          "berichtenBekijkenAan": true,
+          "mobieleAppAan": true
+        }
+      ]
+    }
+  }
+}

@@ -13,7 +13,9 @@
 //!   `app_data_dir` (where `tokens.json` lives).
 //! So on Android we write `app_data_dir()/files/snapshot.json` — the very
 //! file `WidgetUpdater.kt` opens. Everywhere else there is no Kotlin
-//! reader, so the snapshot lands at `app_data_dir()/snapshot.json`.
+//! reader, so the snapshot lands at `app_data_dir()/snapshot.json`; on iOS
+//! and macOS it is additionally written into the shared App Group container
+//! (`group.com.joris.friday`) for the WidgetKit extensions, best-effort.
 //!
 //! The write is atomic (unique temp file in the same directory + rename,
 //! mirroring `SyncStateManager.writeJsonAtomically` in Kotlin) so the
@@ -108,6 +110,116 @@ fn write_widget_snapshot_file(path: &Path, payload: &str) -> Result<(), String> 
     write_result
 }
 
+/// Shared App Group identifier for the iOS and macOS widget extensions
+/// (`group.com.joris.friday` — see `gen/apple/project.yml`,
+/// `gen/macos-widget/project.yml`, and the entitlements files). The
+/// extensions read `snapshot.json` from this group's container; the app
+/// writes it there in addition to its own `app_data_dir` copy.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+const WIDGET_APP_GROUP: &str = "group.com.joris.friday";
+
+/// Resolve the App Group container directory via Foundation FFI
+/// (`NSFileManager.containerURL(forSecurityApplicationGroupIdentifier:)`).
+/// Returns `None` when the group is unavailable (entitlement missing under
+/// free-team signing, API failure) — callers treat that as best-effort.
+/// No objc2 dependency: raw runtime calls, null-checked at every step.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn group_container_dir() -> Option<PathBuf> {
+    use std::ffi::{c_char, c_void, CStr, CString};
+    // No #[link(name = "CoreFoundation")]: CoreFoundation is a framework,
+    // not a -l library (ld fails with "library 'CoreFoundation' not found"
+    // on macOS). The symbols resolve through the CoreFoundation framework
+    // that std + Foundation already link on Apple platforms.
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *mut c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *mut c_void;
+        fn CFRelease(cf: *mut c_void);
+    }
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend(receiver: *mut c_void, sel: *mut c_void, ...) -> *mut c_void;
+    }
+    // Darwin variadic ABI pitfall: on ARM64 macOS/iOS, variadic arguments
+    // are passed on the stack, but `objc_msgSend` is a fixed-arity stub
+    // using the register ABI. Calling it through a variadic signature
+    // therefore delivers garbage receiver/SEL/argument pointers and
+    // crashes (SIGSEGV/PAC) inside the callee. Transmute the function
+    // pointer to per-arity fixed signatures instead (the objc2 approach)
+    // so the compiler emits plain register-ABI calls. Never call the
+    // variadic declaration directly on Apple ARM64.
+    type Send0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type Send1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    unsafe {
+        let send0: Send0 = std::mem::transmute(objc_msgSend as usize);
+        let send1: Send1 = std::mem::transmute(objc_msgSend as usize);
+        // Bind every CString up front so no `?` below can leak `cf_string`.
+        let group = CString::new(WIDGET_APP_GROUP).ok()?;
+        let class_name = CString::new("NSFileManager").ok()?;
+        let default_manager_name = CString::new("defaultManager").ok()?;
+        let container_name =
+            CString::new("containerURLForSecurityApplicationGroupIdentifier:").ok()?;
+        let path_name = CString::new("path").ok()?;
+        let utf8_name = CString::new("UTF8String").ok()?;
+        let cf_string = CFStringCreateWithCString(
+            std::ptr::null_mut(),
+            group.as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if cf_string.is_null() {
+            return None;
+        }
+        let fm_class = objc_getClass(class_name.as_ptr());
+        if fm_class.is_null() {
+            CFRelease(cf_string);
+            return None;
+        }
+        let default_manager_sel = sel_registerName(default_manager_name.as_ptr());
+        if default_manager_sel.is_null() {
+            CFRelease(cf_string);
+            return None;
+        }
+        let file_manager = send0(fm_class, default_manager_sel);
+        if file_manager.is_null() {
+            CFRelease(cf_string);
+            return None;
+        }
+        let container_sel = sel_registerName(container_name.as_ptr());
+        if container_sel.is_null() {
+            CFRelease(cf_string);
+            return None;
+        }
+        let container = send1(file_manager, container_sel, cf_string);
+        CFRelease(cf_string);
+        if container.is_null() {
+            return None;
+        }
+        let path_sel = sel_registerName(path_name.as_ptr());
+        if path_sel.is_null() {
+            return None;
+        }
+        let path_obj = send0(container, path_sel);
+        if path_obj.is_null() {
+            return None;
+        }
+        let utf8_sel = sel_registerName(utf8_name.as_ptr());
+        if utf8_sel.is_null() {
+            return None;
+        }
+        let utf8 = send0(path_obj, utf8_sel) as *const c_char;
+        if utf8.is_null() {
+            return None;
+        }
+        Some(PathBuf::from(
+            CStr::from_ptr(utf8).to_string_lossy().into_owned(),
+        ))
+    }
+}
+
 /// Persist the serialized widget snapshot so the Android widget
 /// (`WidgetUpdater.kt`) can read it from `filesDir/snapshot.json`.
 /// `app` is injected by Tauri and never sent from JS.
@@ -116,7 +228,21 @@ pub fn write_widget_snapshot(app: AppHandle, payload: String) -> Result<(), Stri
     validate_widget_snapshot_payload(&payload)?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let path = widget_snapshot_path(&data_dir, cfg!(target_os = "android"));
-    write_widget_snapshot_file(&path, &payload)
+    write_widget_snapshot_file(&path, &payload)?;
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        // Best-effort second write into the shared App Group container for
+        // the WidgetKit extension (iOS home screen, macOS Notification
+        // Center). Missing group (free-team signing without the
+        // entitlement, or an ad-hoc-signed macOS build whose group is not
+        // provisioned) leaves the widget on its placeholder; the app copy
+        // above already succeeded. Timeline refresh is the extension's own
+        // ~15-minute policy — no WidgetKit reload call from here.
+        if let Some(dir) = group_container_dir() {
+            let _ = write_widget_snapshot_file(&dir.join(SNAPSHOT_FILENAME), &payload);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

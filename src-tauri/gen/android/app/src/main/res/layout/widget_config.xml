@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Per-widget configure screen (Friday home-screen widget). Reached via
+     android:configure in widget_friday_info.xml: right after placement and
+     later via long-press → widget settings / edit. Choices are stored per
+     widget id in SharedPreferences ("friday_widget_prefs") and read by
+     WidgetUpdater on every refresh. -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/widget_config_title"
+            android:textSize="20sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:layout_marginBottom="12dp"
+            android:text="@string/widget_config_hint"
+            android:textSize="14sp" />
+
+        <CheckBox
+            android:id="@+id/cfg_lessons"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/widget_cfg_lessons" />
+
+        <CheckBox
+            android:id="@+id/cfg_homework"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/widget_cfg_homework" />
+
+        <CheckBox
+            android:id="@+id/cfg_todos"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/widget_cfg_todos" />
+
+        <CheckBox
+            android:id="@+id/cfg_plan"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/widget_cfg_plan" />
+
+        <CheckBox
+            android:id="@+id/cfg_xp"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/widget_cfg_xp" />
+
+        <CheckBox
+            android:id="@+id/cfg_grades"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/widget_cfg_grades" />
+
+        <CheckBox
+            android:id="@+id/cfg_light"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/widget_cfg_light" />
+
+        <Button
+            android:id="@+id/cfg_done"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="@string/widget_cfg_done" />
+    </LinearLayout>
+</ScrollView>

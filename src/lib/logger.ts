@@ -10,6 +10,8 @@
  * Nooit gooien: loggen mag een taak nooit laten mislukken.
  */
 
+import { recordErrorLog, withConsoleCaptureSilenced } from "./error-log.ts";
+
 type Level = "info" | "warn" | "error";
 type Plugin = typeof import("@tauri-apps/plugin-log");
 
@@ -94,7 +96,7 @@ function write(level: Level, text: string): void {
         : level === "warn"
           ? console.warn
           : console.error;
-    log.call(console, text);
+    withConsoleCaptureSilenced(() => log.call(console, text));
   } catch {
     // Console kan ontbreken in een minimale runtime.
   }
@@ -119,6 +121,7 @@ export function logInfo(scope: string, message: string, meta?: unknown): void {
 
 export function logWarn(scope: string, message: string, meta?: unknown): void {
   try {
+    recordErrorLog("warn", scope, message, meta);
     write("warn", format(scope, message, meta));
   } catch {
     // Nooit gooien.
@@ -127,6 +130,7 @@ export function logWarn(scope: string, message: string, meta?: unknown): void {
 
 export function logError(scope: string, message: string, meta?: unknown): void {
   try {
+    recordErrorLog("error", scope, message, meta);
     write("error", format(scope, message, meta));
   } catch {
     // Nooit gooien.

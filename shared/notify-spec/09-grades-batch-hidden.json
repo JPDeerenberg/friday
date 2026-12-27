@@ -1,0 +1,94 @@
+{
+  "name": "09-grades-batch-hidden",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 1,
+    "grades": [
+      {
+        "CijferId": 1,
+        "CijferStr": "7,5",
+        "CijferKolom": {
+          "KolomOmschrijving": "toets 1"
+        },
+        "Vak": {
+          "Omschrijving": "Wiskunde",
+          "Afkorting": "WI"
+        }
+      }
+    ],
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "grades": [
+      {
+        "CijferId": 1,
+        "CijferStr": "7,5",
+        "CijferKolom": {
+          "KolomOmschrijving": "toets 1"
+        },
+        "Vak": {
+          "Omschrijving": "Wiskunde",
+          "Afkorting": "WI"
+        }
+      },
+      {
+        "CijferId": 2,
+        "CijferStr": "9,1",
+        "CijferKolom": {
+          "KolomOmschrijving": "toets 2"
+        },
+        "Vak": {
+          "Omschrijving": "Wiskunde",
+          "Afkorting": "WI"
+        }
+      },
+      {
+        "CijferId": 3,
+        "CijferStr": "4,0",
+        "CijferKolom": {
+          "KolomOmschrijving": "toets 3"
+        },
+        "Vak": {
+          "Omschrijving": "Wiskunde",
+          "Afkorting": "WI"
+        }
+      }
+    ]
+  },
+  "options": {
+    "gradeReveal": true,
+    "openedGradeIds": [
+      99
+    ]
+  },
+  "expected": {
+    "events": [
+      {
+        "type": "grade",
+        "page": "grades",
+        "id": "2",
+        "title": "2 nieuwe cijfers",
+        "body": "Open Friday om je nieuwe cijfers te bekijken",
+        "relevance": 30
+      }
+    ],
+    "state": {
+      "version": 1,
+      "grades": [
+        {
+          "CijferId": 1
+        },
+        {
+          "CijferId": 2
+        },
+        {
+          "CijferId": 3
+        }
+      ],
+      "calendarSyncedAt": 1796554800000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

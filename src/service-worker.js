@@ -47,6 +47,12 @@ const PRECACHE = [...ASSETS].filter((path) => !HEAVY_LAZY.test(path));
 const scopeRoot = new URL(self.registration.scope).pathname;
 
 self.addEventListener("install", (event) => {
+  // Activate the new version immediately instead of waiting for every old
+  // tab to close. Without this, the old worker keeps serving its version's
+  // shell/chunks after a deploy prunes those hashed files on Pages —
+  // mixed-version loads fail with "kit.init is not a function" (white page).
+  // `activate` below deletes the old caches and claims clients.
+  void self.skipWaiting();
   async function addFilesToCache() {
     const cache = await caches.open(CACHE);
     await cache.addAll(PRECACHE);
@@ -62,6 +68,15 @@ self.addEventListener("activate", (event) => {
     await self.clients.claim();
   }
   event.waitUntil(deleteOldCaches());
+});
+
+// UpdateDialog asks a waiting worker to activate immediately. The install
+// handler already calls skipWaiting(), so this mainly covers browsers that
+// hold a waiting worker while the dialog is open.
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    void self.skipWaiting();
+  }
 });
 
 // Web notifications are foreground-only (the app polls Magister while open),
@@ -139,7 +154,13 @@ self.addEventListener("fetch", (event) => {
 
     try {
       const response = await fetch(req);
+      // Never pin navigation HTML in the runtime cache: index.html is the
+      // version-sensitive document (it names the hashed chunks for this
+      // build). Caching it here lets a stale shell survive into a later
+      // deploy whose chunks no longer exist. Offline navigation falls back
+      // to the precached shell via cache.match(scopeRoot) below instead.
       if (
+        req.mode !== "navigate" &&
         response instanceof Response &&
         response.status === 200 &&
         response.type === "basic" &&

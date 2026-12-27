@@ -6,11 +6,12 @@ mod auth;
 mod client;
 mod commands;
 mod desktop_notify;
-#[cfg(feature = "mcp")]
 pub mod mcp;
+mod mcp_server;
 mod models;
 mod secure_store;
 mod share_file;
+mod somtoday;
 mod tls;
 
 #[cfg(target_os = "android")]
@@ -168,6 +169,7 @@ pub fn run() {
             Ok(())
         })
         .manage(PendingFriendLink::default())
+        .manage(somtoday::SomtodayState::new())
         .manage(desktop_notify::DesktopNotifyState::new(
             std::env::args().any(|arg| arg == "--hidden"),
         ))
@@ -184,6 +186,23 @@ pub fn run() {
             commands::auth::get_profile_picture,
             commands::auth::logout,
             commands::auth::restore_session,
+            // Somtoday desktop login/session commands (feature `somtoday`,
+            // off by default; commands return a clear error when disabled)
+            somtoday::start_somtoday_login,
+            somtoday::start_somtoday_paste_login,
+            somtoday::complete_somtoday_paste_login,
+            somtoday::restore_somtoday_session,
+            somtoday::get_somtoday_session_status,
+            somtoday::somtoday_session_summary,
+            somtoday::logout_somtoday,
+            somtoday::somtoday_call,
+            // Somtoday test mode (feature `somtoday-probe`, off by default;
+            // stubs return clear Dutch errors/false when disabled)
+            somtoday::somtoday_probe_available,
+            somtoday::somtoday_probe_run,
+            somtoday::somtoday_probe_failure_report,
+            somtoday::somtoday_probe_refresh,
+            somtoday::somtoday_probe_save,
             commands::auth::get_profile_info,
             commands::auth::get_profile_addresses,
             commands::auth::get_profile_authorization,
@@ -255,6 +274,11 @@ pub fn run() {
             commands::notifications::get_sync_health,
             commands::notifications::open_exact_alarm_settings,
             commands::notifications::open_battery_optimization_settings,
+            // Desktop background notification service (N-4/N-8)
+            commands::notifications::write_desktop_notify_prefs,
+            commands::notifications::get_desktop_notifier_status,
+            commands::notifications::install_desktop_notifier,
+            commands::notifications::uninstall_desktop_notifier,
             // Desktop lifecycle (tray/close-to-tray/started-hidden)
             desktop_notify::set_close_to_tray,
             desktop_notify::get_started_hidden,
@@ -296,6 +320,10 @@ pub fn run() {
             commands::diagnostics::clear_debug_logs,
             // Widget snapshot (Android widget reads filesDir/snapshot.json)
             commands::widget_snapshot::write_widget_snapshot,
+            // Built-in MCP server (loopback HTTP; inert until enabled in-app)
+            mcp_server::set_mcp_server,
+            mcp_server::get_mcp_server_status,
+            mcp_server::update_mcp_config,
         ])
         .plugin(tauri_plugin_dialog::init())
         .run(tauri::generate_context!())

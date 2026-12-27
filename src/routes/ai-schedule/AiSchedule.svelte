@@ -1,13 +1,14 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { Moon, X } from "@lucide/svelte";
+  import { X } from "@lucide/svelte";
   import { personId, userSettings, resumedAt } from "#lib/stores.ts";
   import { isDemoMode } from "#lib/demo-mode.ts";
   import { get } from "svelte/store";
   import { formatTime } from "#lib/format.ts";
+  import { localDateKey, localIsoNoTz } from "#lib/local-date.ts";
   import { displayTeacherName } from "#lib/teachers.ts";
   import * as schedApi from "#lib/ai-schedule.ts";
-  import type { AiScheduleItem } from "#lib/ai-schedule-types.ts";
+  import type { AiScheduleItem, PlanDayEntry } from "#lib/ai-schedule-types.ts";
   import type {
     Absence,
     CalendarAttachment,
@@ -27,10 +28,13 @@
   import TranslateButton from "#lib/components/TranslateButton.svelte";
   import Button from "#lib/components/Button.svelte";
   import IconButton from "#lib/components/IconButton.svelte";
-  import DropdownMenu from "#lib/components/DropdownMenu.svelte";
-  import AddAiScheduleItemModal from "#lib/components/ai-schedule/AddAiScheduleItemModal.svelte";
+  import PlanHeader from "#lib/components/ai-schedule/PlanHeader.svelte";
+  import PlanSuggestionTray from "#lib/components/ai-schedule/PlanSuggestionTray.svelte";
+  import PlanQuickAddSheet from "#lib/components/ai-schedule/PlanQuickAddSheet.svelte";
+  import PlanItemSheet from "#lib/components/ai-schedule/PlanItemSheet.svelte";
+  import DayTimeline from "#lib/components/ai-schedule/DayTimeline.svelte";
   import { on } from "svelte/events";
-  import { fly, slide } from "svelte/transition";
+  import { slide } from "svelte/transition";
   import {
     applyAutomation,
     normalizeAutomationLevel,
@@ -38,7 +42,33 @@
     type PlanAddDeepLink,
     type PlanAutomationSettings,
   } from "#lib/plan-automation.ts";
-  import type { PlanItem, PlanLesson } from "#lib/web-planner.ts";
+  import {
+    dt,
+    isoToWall,
+    wallNow,
+    type PlanItem,
+    type PlanLesson,
+    type ScheduleSettings,
+  } from "#lib/web-planner.ts";
+  import {
+    buildPlanSuggestions,
+    filterSuggestions,
+    parseSuggestionDismissState,
+    serializeSuggestionDismissState,
+    SUGGESTION_DISMISS_STORAGE_KEY,
+    type PlanSuggestion,
+  } from "#lib/plan-suggestions.ts";
+  import {
+    collectCalendarSubjects,
+    computeDayFreeGaps,
+  } from "#lib/plan-quickadd.ts";
+  import {
+    describeConflicts,
+    detectPlanConflicts,
+    findNextFreeMoment,
+    labelHm,
+    type PlanConflict,
+  } from "#lib/ai-schedule-edit.ts";
   import { itemsToIcs } from "#lib/plan-ics.ts";
   import { clearAiPageContext, setAiPageContext } from "#lib/ai-context.ts";
 
@@ -49,9 +79,30 @@
   let updating = $state(false);
   let error = $state<string | null>(null);
   let updateNote = $state<string | null>(null);
-  let showAddModal = $state(false);
   let now = $state(new Date());
   let viewMenuOpen = $state(false);
+
+  // Quick-add sheet, item edit sheet, undo toast and drag conflict state.
+  let quickAddOpen = $state(false);
+  let quickAddDay = $state(localDateKey(new Date()));
+  let quickAddPreferredStart = $state<string | null>(null);
+  let quickAddPreferredDuration = $state<number | null>(null);
+  let itemSheetOpen = $state(false);
+  let editingItem = $state<AiScheduleItem | null>(null);
+  let suggestionBusy = $state(false);
+  let dismissedSuggestionsDay = $state(localDateKey(new Date()));
+  let dismissedSuggestionIds = $state<string[]>([]);
+  let undoToast = $state<{
+    message: string;
+    undo: () => Promise<void>;
+  } | null>(null);
+  let undoToastTimer: ReturnType<typeof setTimeout> | null = null;
+  let dragConflict = $state<{
+    item: AiScheduleItem;
+    startIso: string;
+    endIso: string;
+    conflicts: PlanConflict[];
+  } | null>(null);
 
   // ---- lesson detail (agenda parity) ----
   let showDetail = $state(false);
@@ -136,7 +187,7 @@
   $effect(() => {
     setAiPageContext({
       page: "ai-schedule",
-      selectedDate: selectedDate.toISOString().slice(0, 10),
+      selectedDate: localDateKey(selectedDate),
       selectedLessonId: showDetail ? (selectedAppointment?.Id ?? null) : null,
       selectedSubject:
         (showDetail
@@ -215,6 +266,16 @@
     } catch {
       localOverrides = {};
     }
+    try {
+      const todayKey = localDateKey(new Date());
+      dismissedSuggestionsDay = todayKey;
+      dismissedSuggestionIds = parseSuggestionDismissState(
+        localStorage.getItem(SUGGESTION_DISMISS_STORAGE_KEY),
+        todayKey,
+      );
+    } catch {
+      dismissedSuggestionIds = [];
+    }
     if (!$userSettings.showWeekend) {
       const skipped = skipWeekendForward(selectedDate);
       if (skipped.getTime() !== selectedDate.getTime()) selectedDate = skipped;
@@ -283,8 +344,8 @@
       loadedStart = start;
       loadedEnd = end;
       const merged = await schedApi.getMergedSchedule(
-        start.toISOString().slice(0, 19),
-        end.toISOString().slice(0, 19),
+        localIsoNoTz(start),
+        localIsoNoTz(end),
         pid,
       );
       appointments = merged.magister_events;
@@ -583,7 +644,7 @@
       date.setDate(date.getDate() + i);
       const dayStr = date.toDateString();
       const dayLessons = lessonsOn(dayStr);
-      const dayAi = aiOn(date.toISOString().slice(0, 10));
+      const dayAi = aiOn(localDateKey(date));
       return {
         date,
         isToday: dayStr === new Date().toDateString(),
@@ -615,12 +676,6 @@
     return `${f} – ${l}`;
   });
 
-  type MergedItem =
-    | { kind: "lesson"; event: CalendarEvent; sortKey: string }
-    | { kind: "ai"; item: AiScheduleItem; sortKey: string }
-    | { kind: "break"; minutes: number; sortKey: string }
-    | { kind: "now" };
-
   /** Gaps between consecutive lessons — same rule as the agenda. */
   function dayBreaks(
     lessons: CalendarEvent[],
@@ -646,8 +701,8 @@
     lessons: CalendarEvent[],
     ai: AiScheduleItem[],
     breaks: { minutes: number; start: string }[],
-  ): Exclude<MergedItem, { kind: "now" }>[] {
-    const merged: Exclude<MergedItem, { kind: "now" }>[] = [
+  ): PlanDayEntry[] {
+    const merged: PlanDayEntry[] = [
       ...lessons.map((e) => ({
         kind: "lesson" as const,
         event: e,
@@ -656,34 +711,26 @@
       ...breaks.map((b) => ({
         kind: "break" as const,
         minutes: b.minutes,
-        sortKey: b.start,
+        start: b.start,
       })),
       ...ai.map((i) => ({ kind: "ai" as const, item: i, sortKey: i.start })),
     ];
-    merged.sort((a, b) => (a.sortKey ?? "").localeCompare(b.sortKey ?? ""));
+    const sortKeyOf = (m: PlanDayEntry): string =>
+      m.kind === "lesson"
+        ? (m.event.Start ?? "")
+        : m.kind === "ai"
+          ? m.item.start
+          : m.start;
+    merged.sort((a, b) => sortKeyOf(a).localeCompare(sortKeyOf(b)));
     return merged;
   }
 
-  const dayMerged = $derived.by((): MergedItem[] => {
+  const dayMerged = $derived.by((): PlanDayEntry[] => {
     const dayStr = selectedDate.toDateString();
     const lessons = lessonsOn(dayStr);
-    const isoDay = selectedDate.toISOString().slice(0, 10);
+    const isoDay = localDateKey(selectedDate);
     const ai = aiOn(isoDay);
-    const merged = mergeItems(lessons, ai, dayBreaks(lessons));
-
-    // Now-marker for today
-    const out: MergedItem[] = [];
-    const isToday = selectedDate.toDateString() === now.toDateString();
-    let inserted = false;
-    for (const m of merged) {
-      if (isToday && !inserted && m.sortKey > now.toISOString().slice(0, 19)) {
-        out.push({ kind: "now" });
-        inserted = true;
-      }
-      out.push(m);
-    }
-    if (isToday && !inserted) out.push({ kind: "now" });
-    return out;
+    return mergeItems(lessons, ai, dayBreaks(lessons));
   });
 
   const hiddenCancelledCount = $derived.by(() => {
@@ -784,7 +831,7 @@
       const date = new Date(monday);
       date.setDate(date.getDate() + i);
       const dayStr = date.toDateString();
-      const isoDay = date.toISOString().slice(0, 10);
+      const isoDay = localDateKey(date);
       const lessons = lessonsOn(dayStr);
       const ai = aiOn(isoDay, true);
       const breaks = dayBreaks(lessons);
@@ -961,6 +1008,281 @@
     return schedApi.toPlanLessons(appointments as unknown as unknown[]);
   }
 
+  function plannerSettings(): ScheduleSettings {
+    const s = $userSettings.aiSchedule;
+    return {
+      bedtime: s.bedtime,
+      wakeTime: s.wakeTime,
+      blockedTimes: s.blockedTimes,
+      afterSchoolBufferMin: s.afterSchoolBufferMin,
+      planInSchoolGaps: s.planInSchoolGaps,
+    };
+  }
+
+  function wallMsOf(d: Date): number {
+    return dt(
+      d.getFullYear(),
+      d.getMonth() + 1,
+      d.getDate(),
+      d.getHours(),
+      d.getMinutes(),
+      d.getSeconds(),
+    );
+  }
+
+  const dayFreeGaps = $derived.by(() =>
+    computeDayFreeGaps({
+      day: localDateKey(selectedDate),
+      lessons: planLessons(),
+      existingItems: aiItems,
+      settings: plannerSettings(),
+      cutoffTime: $userSettings.aiSchedule.cutoffTime ?? "21:00",
+      nowMs: wallMsOf(now),
+    }),
+  );
+
+  const calendarSubjects = $derived(
+    collectCalendarSubjects(
+      appointments as unknown as Array<{
+        Vakken?: Array<{ Naam?: string | null } | null> | null;
+      }>,
+    ),
+  );
+
+  const suggestions = $derived.by((): PlanSuggestion[] => {
+    if (loading) return [];
+    const todayKey = localDateKey(now);
+    const list = buildPlanSuggestions({
+      lessons: planLessons(),
+      existingItems: aiItems,
+      settings: plannerSettings(),
+      cutoffTime: $userSettings.aiSchedule.cutoffTime ?? "21:00",
+      nowMs: wallMsOf(now),
+      nowIso: localIsoNoTz(now),
+    });
+    const dismissed =
+      dismissedSuggestionsDay === todayKey ? dismissedSuggestionIds : [];
+    return filterSuggestions(list, dismissed);
+  });
+
+  const dragConflictFix = $derived.by(() => {
+    if (!dragConflict) return null;
+    const dur = Math.max(
+      1,
+      Math.round(
+        ((isoToWall(dragConflict.endIso) ?? 0) -
+          (isoToWall(dragConflict.startIso) ?? 0)) /
+          60_000,
+      ),
+    );
+    return findNextFreeMoment({
+      item: {
+        ...dragConflict.item,
+        start: dragConflict.startIso,
+        end: dragConflict.endIso,
+        estimated_minutes: dur,
+      },
+      earliestStart: dragConflict.startIso,
+      lessons: planLessons(),
+      items: aiItems,
+      settings: plannerSettings(),
+      cutoffTime: $userSettings.aiSchedule.cutoffTime ?? "21:00",
+      nowMs: wallNow(),
+      searchDays: 14,
+    });
+  });
+
+  function showUndoToast(message: string, undo: () => Promise<void>) {
+    if (undoToastTimer) clearTimeout(undoToastTimer);
+    undoToast = { message, undo };
+    undoToastTimer = setTimeout(() => {
+      undoToast = null;
+      undoToastTimer = null;
+    }, 8000);
+  }
+
+  function clearUndoToast() {
+    if (undoToastTimer) clearTimeout(undoToastTimer);
+    undoToastTimer = null;
+    undoToast = null;
+  }
+
+  async function runUndo() {
+    const action = undoToast;
+    clearUndoToast();
+    if (!action) return;
+    try {
+      await action.undo();
+    } catch (e) {
+      error = `Ongedaan maken mislukt: ${e}`;
+    }
+  }
+
+  function openQuickAdd(
+    day = localDateKey(selectedDate),
+    preferredStart: string | null = null,
+    preferredDuration: number | null = null,
+  ) {
+    quickAddDay = day;
+    quickAddPreferredStart = preferredStart;
+    quickAddPreferredDuration = preferredDuration;
+    quickAddOpen = true;
+  }
+
+  function openQuickAddFromDay(
+    dayKey: string,
+    preferredStart?: string,
+    preferredDuration?: number,
+  ) {
+    openQuickAdd(dayKey, preferredStart ?? null, preferredDuration ?? null);
+  }
+
+  function openItemSheet(item: AiScheduleItem) {
+    editingItem = { ...item };
+    itemSheetOpen = true;
+  }
+
+  async function createFromQuickAdd(item: AiScheduleItem) {
+    const created = await schedApi.createAiScheduleItem(item);
+    aiItems = [...aiItems, created];
+    showUndoToast(`${created.title} ingepland`, async () => {
+      await schedApi.deleteAiScheduleItem(created.id);
+      aiItems = aiItems.filter((i) => i.id !== created.id);
+    });
+  }
+
+  async function acceptSuggestion(suggestion: PlanSuggestion) {
+    if (suggestionBusy) return;
+    suggestionBusy = true;
+    const createdIds: string[] = [];
+    try {
+      for (const draft of suggestion.items) {
+        const created = await schedApi.createAiScheduleItem(draft);
+        createdIds.push(created.id);
+        aiItems = [...aiItems, created];
+      }
+      showUndoToast("Suggestie ingepland", async () => {
+        for (const id of createdIds) {
+          await schedApi.deleteAiScheduleItem(id);
+        }
+        aiItems = aiItems.filter((i) => !createdIds.includes(i.id));
+      });
+    } catch (e) {
+      for (const id of createdIds) {
+        try {
+          await schedApi.deleteAiScheduleItem(id);
+        } catch {
+          /* best-effort rollback */
+        }
+      }
+      if (createdIds.length > 0) {
+        aiItems = aiItems.filter((i) => !createdIds.includes(i.id));
+      }
+      error = `Suggestie inplannen mislukt: ${e}`;
+    } finally {
+      suggestionBusy = false;
+    }
+  }
+
+  function dismissSuggestion(suggestion: PlanSuggestion) {
+    const todayKey = localDateKey(now);
+    const base =
+      dismissedSuggestionsDay === todayKey ? dismissedSuggestionIds : [];
+    const next = [...new Set([...base, suggestion.id])];
+    dismissedSuggestionsDay = todayKey;
+    dismissedSuggestionIds = next;
+    try {
+      localStorage.setItem(
+        SUGGESTION_DISMISS_STORAGE_KEY,
+        serializeSuggestionDismissState(todayKey, next),
+      );
+    } catch {
+      /* storage unavailable — keep in-memory dismissal */
+    }
+  }
+
+  async function handleApplyTimes(
+    item: AiScheduleItem,
+    startIso: string,
+    endIso: string,
+  ) {
+    const prev = aiItems.find((i) => i.id === item.id) ?? item;
+    const prevStart = isoToWall(prev.start);
+    const prevEnd = isoToWall(prev.end);
+    const newStart = isoToWall(startIso);
+    const newEnd = isoToWall(endIso);
+    const prevDuration =
+      prevStart != null && prevEnd != null && prevEnd > prevStart
+        ? Math.round((prevEnd - prevStart) / 60_000)
+        : null;
+    const newDuration =
+      newStart != null && newEnd != null && newEnd > newStart
+        ? Math.round((newEnd - newStart) / 60_000)
+        : null;
+    const durationChanged =
+      newDuration != null &&
+      prevDuration != null &&
+      newDuration !== prevDuration;
+    const updated: AiScheduleItem = {
+      ...prev,
+      start: startIso,
+      end: endIso,
+      estimated_minutes: newDuration ?? prev.estimated_minutes,
+      duration_source: durationChanged ? "user_entered" : prev.duration_source,
+      updated_at: localIsoNoTz(new Date()),
+    };
+    aiItems = aiItems.map((i) => (i.id === item.id ? updated : i));
+    try {
+      const saved = await schedApi.updateAiScheduleItem(updated);
+      aiItems = aiItems.map((i) => (i.id === item.id ? saved : i));
+      showUndoToast("Blok verplaatst", async () => {
+        const restored = await schedApi.updateAiScheduleItem(prev);
+        aiItems = aiItems.map((i) => (i.id === restored.id ? restored : i));
+      });
+    } catch (e) {
+      aiItems = aiItems.map((i) => (i.id === item.id ? prev : i));
+      error = String(e);
+    }
+  }
+
+  function handleConflict(payload: {
+    item: AiScheduleItem;
+    startIso: string;
+    endIso: string;
+    conflicts: PlanConflict[];
+  }) {
+    dragConflict = payload;
+  }
+
+  async function applyConflictFix() {
+    const conflict = dragConflict;
+    const fix = dragConflictFix;
+    if (!conflict || !fix) return;
+    dragConflict = null;
+    await handleApplyTimes(conflict.item, fix.start, fix.end);
+  }
+
+  async function updatePlanItem(updated: AiScheduleItem) {
+    const prev = aiItems.find((i) => i.id === updated.id);
+    const saved = await schedApi.updateAiScheduleItem(updated);
+    aiItems = aiItems.map((i) => (i.id === saved.id ? saved : i));
+    if (prev) {
+      showUndoToast("Blok bijgewerkt", async () => {
+        const restored = await schedApi.updateAiScheduleItem(prev);
+        aiItems = aiItems.map((i) => (i.id === restored.id ? restored : i));
+      });
+    }
+  }
+
+  async function copyPlanItem(copy: AiScheduleItem) {
+    const created = await schedApi.createAiScheduleItem(copy);
+    aiItems = [...aiItems, created];
+    showUndoToast("Gekopieerd naar andere dag", async () => {
+      await schedApi.deleteAiScheduleItem(created.id);
+      aiItems = aiItems.filter((i) => i.id !== created.id);
+    });
+  }
+
   function planItemToAiItem(p: PlanItem): AiScheduleItem {
     return {
       id: p.id,
@@ -1043,11 +1365,8 @@
       }
       proposals = proposals.filter((x) => failed.includes(x.title));
       automationNote =
-        added > 0
-          ? `${added} voorstel(len) toegevoegd.`
-          : "Toevoegen mislukt.";
-      if (failed.length)
-        error = `Niet toegevoegd: ${failed.join(", ")}`;
+        added > 0 ? `${added} voorstel(len) toegevoegd.` : "Toevoegen mislukt.";
+      if (failed.length) error = `Niet toegevoegd: ${failed.join(", ")}`;
       await loadMerged(true);
     } finally {
       proposalsBusy = false;
@@ -1171,13 +1490,26 @@
 
   async function doComplete(id: string) {
     const prev = aiItems.find((i) => i.id === id);
+    if (!prev || prev.status === "completed") return;
+    const nowIso = localIsoNoTz(new Date());
     aiItems = aiItems.map((i) =>
-      i.id === id ? { ...i, status: "completed" as const } : i,
+      i.id === id
+        ? {
+            ...i,
+            status: "completed" as const,
+            completed_at: nowIso,
+            updated_at: nowIso,
+          }
+        : i,
     );
     try {
       await schedApi.completeAiScheduleItem(id);
+      showUndoToast("Blok afgerond", async () => {
+        const restored = await schedApi.updateAiScheduleItem(prev);
+        aiItems = aiItems.map((i) => (i.id === restored.id ? restored : i));
+      });
     } catch (e) {
-      if (prev) aiItems = aiItems.map((i) => (i.id === id ? prev : i));
+      aiItems = aiItems.map((i) => (i.id === id ? prev : i));
       error = String(e);
     }
   }
@@ -1195,20 +1527,18 @@
     }
   }
   async function doDelete(id: string) {
+    const removed = aiItems.find((i) => i.id === id);
+    if (!removed) return;
     const prev = [...aiItems];
     aiItems = aiItems.filter((i) => i.id !== id);
     try {
       await schedApi.deleteAiScheduleItem(id);
+      showUndoToast("Blok verwijderd", async () => {
+        const restored = await schedApi.createAiScheduleItem(removed);
+        aiItems = [...aiItems.filter((i) => i.id !== restored.id), restored];
+      });
     } catch (e) {
       aiItems = prev;
-      error = String(e);
-    }
-  }
-  async function doCreate(item: AiScheduleItem) {
-    try {
-      const created = await schedApi.createAiScheduleItem(item);
-      aiItems = [...aiItems, created];
-    } catch (e) {
       error = String(e);
     }
   }
@@ -1305,713 +1635,32 @@
   class="flex flex-col h-full bg-surface-950"
   role="application"
 >
-  <!-- Header — same pattern as Agenda -->
-  <header
-    class="sticky top-0 z-20 bg-surface-950/90 backdrop-blur-xl border-b border-surface-800/30 px-3 py-2 md:px-4 md:py-2.5"
-  >
-    <div
-      class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 md:flex-nowrap"
-    >
-      <div
-        class="flex items-center gap-1.5 min-w-0 flex-1 max-sm:flex-[1_1_100%]"
-      >
-        <label
-          class="flex flex-col relative cursor-pointer group min-w-0 shrink max-sm:flex-1"
-        >
-          <input
-            type="date"
-            class="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-            value={selectedDate.toISOString().split("T")[0]}
-            onchange={(e) => {
-              if (e.currentTarget.value)
-                navigateToDay(new Date(e.currentTarget.value));
-            }}
-          />
-          {#if showWeekView}
-            <p
-              class="text-label-small text-primary-400 group-hover:text-primary-300 transition-colors leading-none truncate"
-            >
-              Weekoverzicht
-            </p>
-            <h2
-              class="text-title-medium md:text-headline-small text-white leading-tight group-hover:text-gray-200 transition-colors truncate"
-            >
-              {weekLabel}
-            </h2>
-          {:else}
-            <p
-              class="text-label-small text-primary-400 group-hover:text-primary-300 transition-colors leading-none truncate"
-            >
-              {selectedDate.toLocaleDateString("nl-NL", { month: "long" })}
-            </p>
-            <h2
-              class="text-title-medium md:text-headline-small text-white leading-tight group-hover:text-gray-200 transition-colors truncate"
-            >
-              {selectedDate.toLocaleDateString("nl-NL", {
-                weekday: "long",
-                day: "numeric",
-              })}
-            </h2>
-          {/if}
-        </label>
-        <!-- Mobile: single overflow menu (same items as Agenda + Update/toevoegen) -->
-        <div class="md:hidden shrink-0">
-          <DropdownMenu bind:open={viewMenuOpen} align="right">
-            {#snippet trigger(toggle, open)}
-              <IconButton
-                onclick={toggle}
-                aria-label="Weergaveopties"
-                title="Weergaveopties"
-                aria-haspopup="menu"
-                aria-expanded={open}
-                class="{open
-                  ? 'text-primary-400 bg-white/10'
-                  : 'text-gray-400'} hover:text-primary-300 shrink-0"
-              >
-                <svg
-                  class="w-4 h-4"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2.5"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  ><line x1="3" y1="6" x2="21" y2="6" /><line
-                    x1="3"
-                    y1="12"
-                    x2="21"
-                    y2="12"
-                  /><line x1="3" y1="18" x2="21" y2="18" /><circle
-                    cx="7"
-                    cy="6"
-                    r="1.2"
-                    fill="currentColor"
-                    stroke="none"
-                  /><circle
-                    cx="15"
-                    cy="12"
-                    r="1.2"
-                    fill="currentColor"
-                    stroke="none"
-                  /><circle
-                    cx="9"
-                    cy="18"
-                    r="1.2"
-                    fill="currentColor"
-                    stroke="none"
-                  /></svg
-                >
-              </IconButton>
-            {/snippet}
-            <button
-              class="w-full flex items-center gap-3 px-3 py-2.5 text-left hover:bg-white/5 transition-colors"
-              onclick={() => {
-                viewMenuOpen = false;
-                handleUpdate();
-              }}
-              role="menuitem"
-            >
-              <svg
-                class="w-4 h-4 text-primary-400 shrink-0"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                ><path
-                  d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"
-                /><path d="M21 3v5h-5" /></svg
-              >
-              <span class="text-label-medium text-gray-200"
-                >Bijwerken (huiswerk &amp; toetsen)</span
-              >
-            </button>
-            <button
-              class="w-full flex items-center gap-3 px-3 py-2.5 text-left hover:bg-white/5 transition-colors"
-              onclick={() => {
-                viewMenuOpen = false;
-                showAddModal = true;
-              }}
-              role="menuitem"
-            >
-              <svg
-                class="w-4 h-4 text-primary-400 shrink-0"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"><path d="M12 5v14M5 12h14" /></svg
-              >
-              <span class="text-label-medium text-gray-200">Item toevoegen</span
-              >
-            </button>
-            <div class="h-px bg-white/5 my-1"></div>
-            <button
-              class="w-full flex items-center gap-3 px-3 py-2.5 text-left hover:bg-white/5 transition-colors"
-              onclick={() => {
-                viewMenuOpen = false;
-                refreshAll();
-              }}
-              role="menuitem"
-            >
-              <svg
-                class="w-4 h-4 text-gray-400 shrink-0"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                ><path
-                  d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"
-                /><path d="M21 3v5h-5" /></svg
-              >
-              <span class="text-label-medium text-gray-200"
-                >Alleen agenda verversen</span
-              >
-            </button>
-            <div class="h-px bg-white/5 my-1"></div>
-            <button
-              class="w-full flex items-center justify-between gap-3 px-3 py-2.5 text-left hover:bg-white/5 transition-colors"
-              onclick={() =>
-                ($userSettings.hideCancelled = !$userSettings.hideCancelled)}
-              role="menuitemcheckbox"
-              aria-checked={$userSettings.hideCancelled ? "true" : "false"}
-            >
-              <span class="flex items-center gap-3">
-                {#if $userSettings.hideCancelled}
-                  <svg
-                    class="w-4 h-4 text-gray-400 shrink-0"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2.5"
-                    ><path
-                      d="M9.88 9.88a3 3 0 1 0 4.24 4.24M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68M6.61 6.61A13.52 13.52 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61M2 2l20 20"
-                    /></svg
-                  >
-                {:else}
-                  <svg
-                    class="w-4 h-4 text-primary-400 shrink-0"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2.5"
-                    ><path
-                      d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"
-                    /><circle cx="12" cy="12" r="3" /></svg
-                  >
-                {/if}
-                <span
-                  class="text-label-medium {$userSettings.hideCancelled
-                    ? 'text-gray-400'
-                    : 'text-gray-200'}">Uitgevallen verbergen</span
-                >
-              </span>
-              <span
-                class="w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 {$userSettings.hideCancelled
-                  ? 'bg-primary-500 border-primary-500 text-on-fill'
-                  : 'border-surface-600'}"
-              >
-                {#if $userSettings.hideCancelled}<svg
-                    class="w-2.5 h-2.5"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="3"><path d="M5 12l5 5l10 -10" /></svg
-                  >{/if}
-              </span>
-            </button>
-            <button
-              class="w-full flex items-center justify-between gap-3 px-3 py-2.5 text-left hover:bg-white/5 transition-colors"
-              onclick={() =>
-                ($userSettings.weekView = showWeekView ? "off" : "on")}
-              role="menuitemcheckbox"
-              aria-checked={showWeekView ? "true" : "false"}
-            >
-              <span class="flex items-center gap-3">
-                <svg
-                  class="w-4 h-4 {showWeekView
-                    ? 'text-primary-400'
-                    : 'text-gray-400'} shrink-0"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2.5"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  ><rect x="3" y="4" width="18" height="16" rx="1" /><line
-                    x1="3"
-                    y1="10"
-                    x2="21"
-                    y2="10"
-                  /><line x1="9" y1="10" x2="9" y2="20" /><line
-                    x1="15"
-                    y1="10"
-                    x2="15"
-                    y2="20"
-                  /></svg
-                >
-                <span
-                  class="text-label-medium {showWeekView
-                    ? 'text-gray-200'
-                    : 'text-gray-400'}">Weekweergave</span
-                >
-              </span>
-              <span
-                class="w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 {showWeekView
-                  ? 'bg-primary-500 border-primary-500 text-on-fill'
-                  : 'border-surface-600'}"
-              >
-                {#if showWeekView}<svg
-                    class="w-2.5 h-2.5"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="3"><path d="M5 12l5 5l10 -10" /></svg
-                  >{/if}
-              </span>
-            </button>
-            <button
-              class="w-full flex items-center justify-between gap-3 px-3 py-2.5 text-left hover:bg-white/5 transition-colors"
-              onclick={() =>
-                ($userSettings.compactView = !$userSettings.compactView)}
-              role="menuitemcheckbox"
-              aria-checked={$userSettings.compactView ? "true" : "false"}
-            >
-              <span class="flex items-center gap-3">
-                <svg
-                  class="w-4 h-4 {$userSettings.compactView
-                    ? 'text-primary-400'
-                    : 'text-gray-400'} shrink-0"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2.5"
-                  stroke-linecap="round"
-                  ><line x1="4" y1="7" x2="20" y2="7" /><line
-                    x1="4"
-                    y1="17"
-                    x2="20"
-                    y2="17"
-                  /></svg
-                >
-                <span
-                  class="text-label-medium {$userSettings.compactView
-                    ? 'text-gray-200'
-                    : 'text-gray-400'}">Compacte weergave</span
-                >
-              </span>
-              <span
-                class="w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 {$userSettings.compactView
-                  ? 'bg-primary-500 border-primary-500 text-on-fill'
-                  : 'border-surface-600'}"
-              >
-                {#if $userSettings.compactView}<svg
-                    class="w-2.5 h-2.5"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="3"><path d="M5 12l5 5l10 -10" /></svg
-                  >{/if}
-              </span>
-            </button>
-          </DropdownMenu>
-        </div>
-        <!-- Desktop: view buttons (same as Agenda) -->
-        <div class="hidden md:flex items-center gap-1.5">
-          <IconButton
-            onclick={handleUpdate}
-            class="hover:rotate-180 duration-500 shrink-0"
-            title="Bijwerken — huiswerk, toetsen en vrije tijd opnieuw plannen"
-            aria-label="Bijwerken"
-          >
-            <svg
-              class="w-3.5 h-3.5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="3"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              ><path
-                d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"
-              /><path d="M21 3v5h-5" /></svg
-            >
-          </IconButton>
-          <IconButton
-            onclick={() =>
-              ($userSettings.hideCancelled = !$userSettings.hideCancelled)}
-            class="{$userSettings.hideCancelled
-              ? 'text-gray-600'
-              : 'text-primary-400'} hover:text-primary-300 shrink-0"
-            title={$userSettings.hideCancelled
-              ? "Uitgevallen lessen tonen"
-              : "Uitgevallen lessen verbergen"}
-          >
-            {#if $userSettings.hideCancelled}
-              <svg
-                class="w-3.5 h-3.5"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                ><path
-                  d="M9.88 9.88a3 3 0 1 0 4.24 4.24M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68M6.61 6.61A13.52 13.52 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61M2 2l20 20"
-                /></svg
-              >
-            {:else}
-              <svg
-                class="w-3.5 h-3.5"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                ><path
-                  d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"
-                /><circle cx="12" cy="12" r="3" /></svg
-              >
-            {/if}
-          </IconButton>
-          <IconButton
-            onclick={() =>
-              ($userSettings.weekView = showWeekView ? "off" : "on")}
-            class="{showWeekView
-              ? 'text-primary-400'
-              : 'text-gray-500'} hover:text-primary-300 shrink-0"
-            title={showWeekView ? "Naar dagweergave" : "Naar weekweergave"}
-            aria-label={showWeekView ? "Naar dagweergave" : "Naar weekweergave"}
-          >
-            {#if showWeekView}
-              <svg
-                class="w-3.5 h-3.5"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                ><rect x="3" y="4" width="18" height="16" rx="1" /><line
-                  x1="3"
-                  y1="10"
-                  x2="21"
-                  y2="10"
-                /><line x1="9" y1="10" x2="9" y2="20" /><line
-                  x1="15"
-                  y1="10"
-                  x2="15"
-                  y2="20"
-                /></svg
-              >
-            {:else}
-              <svg
-                class="w-3.5 h-3.5"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                ><rect x="4" y="4" width="16" height="16" rx="2" /><line
-                  x1="4"
-                  y1="9"
-                  x2="20"
-                  y2="9"
-                /><circle
-                  cx="12"
-                  cy="15"
-                  r="1.6"
-                  fill="currentColor"
-                  stroke="none"
-                /></svg
-              >
-            {/if}
-          </IconButton>
-          <IconButton
-            onclick={() =>
-              ($userSettings.compactView = !$userSettings.compactView)}
-            class="{$userSettings.compactView
-              ? 'text-primary-400'
-              : 'text-gray-500'} hover:text-primary-300 shrink-0"
-            title={$userSettings.compactView
-              ? "Normale weergave"
-              : "Compacte weergave"}
-            aria-label={$userSettings.compactView
-              ? "Normale weergave"
-              : "Compacte weergave"}
-          >
-            {#if $userSettings.compactView}
-              <svg
-                class="w-3.5 h-3.5"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                ><line x1="4" y1="5" x2="20" y2="5" /><line
-                  x1="4"
-                  y1="10"
-                  x2="20"
-                  y2="10"
-                /><line x1="4" y1="15" x2="20" y2="15" /><line
-                  x1="4"
-                  y1="20"
-                  x2="20"
-                  y2="20"
-                /></svg
-              >
-            {:else}
-              <svg
-                class="w-3.5 h-3.5"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                ><line x1="4" y1="7" x2="20" y2="7" /><line
-                  x1="4"
-                  y1="17"
-                  x2="20"
-                  y2="17"
-                /></svg
-              >
-            {/if}
-          </IconButton>
-          <div class="h-4 w-px bg-surface-700 mx-0.5"></div>
-          <!-- Update + add live next to the view buttons -->
-          <IconButton
-            onclick={handleUpdate}
-            class="text-primary-400 hover:text-primary-300 shrink-0 {updating
-              ? 'animate-spin'
-              : ''}"
-            title="Bijwerken — plan deze + volgende week opnieuw"
-            aria-label="Bijwerken"
-          >
-            <svg
-              class="w-3.5 h-3.5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="3"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              ><path
-                d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"
-              /><path d="M21 3v5h-5" /></svg
-            >
-          </IconButton>
-          <IconButton
-            onclick={() => (showAddModal = true)}
-            aria-label="Eigen item toevoegen"
-            title="Eigen item toevoegen"
-            class="bg-primary-500/15! border! border-primary-500/25! text-primary-400 hover:bg-primary-500/25!"
-          >
-            <svg
-              class="w-3.5 h-3.5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.5"><path d="M12 5v14M5 12h14" /></svg
-            >
-          </IconButton>
-          <IconButton
-            onclick={() => (isCreating = true)}
-            aria-label="Nieuwe agenda-afspraak"
-            title="Nieuwe agenda-afspraak"
-          >
-            <svg
-              class="w-3.5 h-3.5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.5"
-              ><rect x="3" y="5" width="18" height="16" rx="2" /><path
-                d="M16 3v4M8 3v4M3 11h18M12 15v4M10 17h4"
-              /></svg
-            >
-          </IconButton>
-        </div>
-      </div>
-
-      <div
-        class="flex flex-wrap items-center justify-end gap-1.5 shrink-0 max-sm:ml-auto"
-      >
-        <!-- Mobile quick actions next to day nav -->
-        <div class="flex md:hidden items-center gap-1.5">
-          <IconButton
-            onclick={handleUpdate}
-            title="Bijwerken"
-            aria-label="Bijwerken"
-            class="bg-primary-500/15! border! border-primary-500/25! text-primary-400 hover:bg-primary-500/25! {updating
-              ? 'animate-spin'
-              : ''}"
-          >
-            <svg
-              class="w-3.5 h-3.5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="3"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              ><path
-                d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"
-              /><path d="M21 3v5h-5" /></svg
-            >
-          </IconButton>
-          <IconButton
-            onclick={() => (showAddModal = true)}
-            aria-label="Eigen item toevoegen"
-            title="Eigen item toevoegen"
-            class="bg-primary-500/15! border! border-primary-500/25! text-primary-400 hover:bg-primary-500/25!"
-          >
-            <svg
-              class="w-3.5 h-3.5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.5"><path d="M12 5v14M5 12h14" /></svg
-            >
-          </IconButton>
-        </div>
-        <IconButton
-          onclick={prevDay}
-          title={showWeekView ? "Vorige week" : "Vorige dag"}
-          aria-label="Vorige"
-        >
-          <svg
-            class="w-4 h-4"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="3"
-            stroke-linecap="round"
-            stroke-linejoin="round"><path d="m15 18-6-6 6-6" /></svg
-          >
-        </IconButton>
-        <Button
-          variant="tonal"
-          onclick={goToToday}
-          disabled={isOnToday}
-          title="Naar vandaag"
-          aria-label="Naar vandaag"
-          class="px-4 h-8!">Vandaag</Button
-        >
-        <IconButton
-          onclick={nextDay}
-          title={showWeekView ? "Volgende week" : "Volgende dag"}
-          aria-label="Volgende"
-        >
-          <svg
-            class="w-4 h-4"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="3"
-            stroke-linecap="round"
-            stroke-linejoin="round"><path d="m9 18 6-6-6-6" /></svg
-          >
-        </IconButton>
-      </div>
-    </div>
-
-    <!-- Day chooser — same as Agenda (hidden in week view) -->
-    <div
-      data-daybar
-      class="{showWeekView
-        ? 'hidden'
-        : ''} mt-2 flex justify-between gap-1 overflow-x-auto no-scrollbar"
-      style="touch-action: pan-y;"
-    >
-      {#each weekData as { date, isToday, isSelected, hasTest, hasHomework, hasPlan }}
-        <button
-          onclick={() => navigateToDay(new Date(date))}
-          class="flex-1 flex flex-col items-center py-1.5 px-0.5 rounded-m3-sm transition-all border min-w-[38px] relative {isSelected
-            ? 'bg-primary-500 border-primary-400 text-on-fill shadow-md shadow-primary-500/25'
-            : 'bg-surface-800/60 border-white/5 text-gray-400 hover:bg-surface-700 hover:text-gray-200'}"
-        >
-          <span class="text-label-small opacity-60"
-            >{date
-              .toLocaleDateString("nl-NL", { weekday: "short" })
-              .slice(0, 2)}</span
-          >
-          <span class="text-title-small leading-none">{date.getDate()}</span>
-          <div class="flex gap-0.5 mt-0.5 h-1">
-            {#if hasTest}
-              <div class="w-1 h-1 rounded-full bg-red-500"></div>
-            {:else if hasHomework}
-              <div class="w-1 h-1 rounded-full bg-primary-400"></div>
-            {/if}
-            {#if hasPlan}
-              <div class="w-1 h-1 rounded-full bg-emerald-400"></div>
-            {:else if isToday && !isSelected && !hasTest && !hasHomework}
-              <div
-                class="w-1 h-1 rounded-full bg-primary-500 animate-pulse"
-              ></div>
-            {/if}
-          </div>
-        </button>
-      {/each}
-    </div>
-
-    <!-- Plan freshness — compact, one line, also on mobile -->
-    <div
-      class="mt-1.5 flex items-center gap-1.5 text-label-small {planIsStale
-        ? 'text-amber-400/80'
-        : 'text-gray-600'}"
-      title={planIsStale
-        ? "De planning is meer dan 24 uur geleden bijgewerkt."
-        : lastPlanLabel}
-    >
-      <svg
-        class="w-3 h-3 shrink-0"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2.5"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        ><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg
-      >
-      <span class="truncate">{lastPlanLabel}</span>
-    </div>
-
-    <!-- Plan automation + export (Phase 4) -->
-    <div class="mt-2 flex flex-wrap items-center gap-1.5">
-      {#if automationLevel !== "handmatig"}
-        <Button
-          variant="tonal"
-          onclick={generateProposals}
-          disabled={proposalsBusy}
-          class="h-8! text-label-medium"
-        >
-          {proposalsBusy ? "Bezig…" : "✦ Slim voorstel"}
-        </Button>
-      {/if}
-      {#if automationLevel === "automatisch"}
-        <Button
-          variant="tonal"
-          onclick={applyAutomationNow}
-          disabled={autoBusy}
-          class="h-8! text-label-medium"
-        >
-          {autoBusy ? "Bezig…" : "Pas automatisering toe"}
-        </Button>
-      {/if}
-      <Button
-        variant="text"
-        onclick={exportIcs}
-        class="h-8! text-label-medium text-gray-300"
-      >
-        Exporteer .ics
-      </Button>
-      {#if automationNote}
-        <span class="text-label-small text-primary-300 truncate"
-          >{automationNote}</span
-        >
-      {/if}
-    </div>
-  </header>
+  <PlanHeader
+    {selectedDate}
+    {showWeekView}
+    {weekData}
+    {weekLabel}
+    {planIsStale}
+    {lastPlanLabel}
+    {updating}
+    {automationLevel}
+    {proposalsBusy}
+    {autoBusy}
+    {automationNote}
+    bind:viewMenuOpen
+    {isOnToday}
+    onNavigateDate={navigateToDay}
+    onPrev={prevDay}
+    onNext={nextDay}
+    onToday={goToToday}
+    onUpdate={handleUpdate}
+    onAdd={() => openQuickAdd()}
+    onRefresh={refreshAll}
+    onNewAppointment={() => (isCreating = true)}
+    onGenerateProposals={generateProposals}
+    onApplyAutomation={applyAutomationNow}
+    onExportIcs={exportIcs}
+  />
 
   <main
     class="flex-1 overflow-y-auto p-2 md:p-3 space-y-2 md:space-y-3 custom-scrollbar"
@@ -2036,8 +1685,10 @@
         <button
           class="text-emerald-400/70 hover:text-emerald-300 shrink-0"
           onclick={() => (updateNote = null)}
-          aria-label="Melding sluiten"><X size={16} /></button
+          aria-label="Melding sluiten"
         >
+          <X size={16} />
+        </button>
       </div>
     {/if}
     {#if proposals.length > 0}
@@ -2089,6 +1740,49 @@
         {/each}
       </div>
     {/if}
+    {#if dragConflict}
+      <div
+        class="bg-red-500/10 border border-red-500/30 rounded-m3-md p-3 space-y-2"
+        role="alert"
+        data-plan-conflict
+      >
+        <p class="text-body-small text-red-200">
+          {describeConflicts(dragConflict.conflicts)}
+        </p>
+        <div class="flex flex-wrap items-center gap-2">
+          {#if dragConflictFix}
+            <Button
+              variant="tonal"
+              size="sm"
+              onclick={applyConflictFix}
+              class="h-9! text-label-medium"
+            >
+              Schuif naar eerstvolgende vrije moment ({labelHm(
+                dragConflictFix.start,
+              )}–{labelHm(dragConflictFix.end)})
+            </Button>
+          {:else}
+            <span class="text-label-small text-gray-400">
+              Geen vrije tijd gevonden binnen 14 dagen.
+            </span>
+          {/if}
+          <Button
+            variant="text"
+            size="sm"
+            onclick={() => (dragConflict = null)}
+            class="h-9! text-label-medium"
+          >
+            Annuleren
+          </Button>
+        </div>
+      </div>
+    {/if}
+    <PlanSuggestionTray
+      {suggestions}
+      busy={suggestionBusy}
+      onAccept={acceptSuggestion}
+      onDismiss={dismissSuggestion}
+    />
     {#if hiddenCancelledCount > 0 && !loading && !showWeekView}
       <div
         class="bg-red-500/10 border border-red-500/20 rounded-m3-md p-2.5 md:p-3 flex items-center justify-between mb-2"
@@ -2103,8 +1797,10 @@
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              stroke-width="3"><path d="M18 6 6 18M6 6l12 12" /></svg
+              stroke-width="3"
             >
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
           </div>
           <div>
             <p class="text-label-medium text-red-400">
@@ -2149,14 +1845,15 @@
               fill="none"
               stroke="currentColor"
               stroke-width="1.5"
-              ><path d="M8 2v4" /><path d="M16 2v4" /><rect
+            >
+              <path d="M8 2v4" /><path d="M16 2v4" /><rect
                 width="18"
                 height="18"
                 x="3"
                 y="4"
                 rx="2"
-              /><path d="M3 10h18" /></svg
-            >
+              /><path d="M3 10h18" />
+            </svg>
           </div>
           <div>
             <h3 class="text-headline-small text-white mb-1">
@@ -2180,9 +1877,9 @@
                 <div
                   class="shrink-0 h-[52px] border-b border-surface-800/40 bg-surface-900/40 flex items-end justify-center pb-1.5"
                 >
-                  <span class="text-label-small text-gray-600 tabular-nums"
-                    >wk {isoWeekNumber(weekViewDays[0].date)}</span
-                  >
+                  <span class="text-label-small text-gray-600 tabular-nums">
+                    wk {isoWeekNumber(weekViewDays[0].date)}
+                  </span>
                 </div>
                 <div class="relative" style="height: {grid.heightPx}px;">
                   {#each grid.hours as h}
@@ -2197,8 +1894,17 @@
               </div>
               {#each weekViewDays as day}
                 <div
-                  class="flex-1 min-w-[140px] border-l border-surface-800/30"
+                  class="flex-1 min-w-[140px] border-l border-surface-800/30 relative"
                 >
+                  <button
+                    type="button"
+                    onclick={() => openQuickAdd(localDateKey(day.date))}
+                    aria-label="Item toevoegen op {localDateKey(day.date)}"
+                    title="Item toevoegen"
+                    class="absolute top-1 right-1 z-10 w-6 h-6 rounded-full bg-primary-500/15 border border-primary-500/25 text-primary-300 hover:bg-primary-500/25 flex items-center justify-center text-label-medium leading-none"
+                  >
+                    +
+                  </button>
                   <button
                     onclick={() => navigateToDay(new Date(day.date))}
                     class="w-full flex flex-col items-center justify-center gap-0.5 h-[52px] border-b border-surface-800/40 transition-colors {day.isSelected
@@ -2219,8 +1925,10 @@
                     <span
                       class="text-title-medium {day.isSelected
                         ? 'text-on-primary-container'
-                        : 'text-white'} leading-none">{day.date.getDate()}</span
+                        : 'text-white'} leading-none"
                     >
+                      {day.date.getDate()}
+                    </span>
                     <span class="flex gap-0.5 h-1">
                       {#if day.slots.some((s) => s.kind === "lesson" && s.event && [2, 3, 4, 5].includes(s.event.InfoType))}
                         <span class="w-1 h-1 rounded-full bg-red-500"></span>
@@ -2353,33 +2061,49 @@
                 ? 'border-primary-500/40 bg-primary-500/5'
                 : 'border-surface-800/40 bg-surface-900/30'}"
             >
-              <button
-                onclick={() => navigateToDay(new Date(day.date))}
-                class="w-full flex items-center justify-between px-3 py-2 {day.isToday
-                  ? 'bg-primary-500/10'
-                  : 'bg-surface-900/50'}"
-              >
-                <span class="flex items-center gap-2">
-                  <span
-                    class="text-label-medium {day.isToday
-                      ? 'text-primary-300'
-                      : 'text-gray-500'}"
-                  >
-                    {day.date.toLocaleDateString("nl-NL", { weekday: "long" })}
+              <div class="flex items-stretch">
+                <button
+                  onclick={() => navigateToDay(new Date(day.date))}
+                  class="flex-1 flex items-center justify-between px-3 py-2 {day.isToday
+                    ? 'bg-primary-500/10'
+                    : 'bg-surface-900/50'}"
+                >
+                  <span class="flex items-center gap-2">
+                    <span
+                      class="text-label-medium {day.isToday
+                        ? 'text-primary-300'
+                        : 'text-gray-500'}"
+                    >
+                      {day.date.toLocaleDateString("nl-NL", {
+                        weekday: "long",
+                      })}
+                    </span>
+                    <span
+                      class="text-title-small {day.isToday
+                        ? 'text-white'
+                        : 'text-gray-300'}"
+                    >
+                      {day.date.getDate()}
+                    </span>
                   </span>
-                  <span
-                    class="text-title-small {day.isToday
-                      ? 'text-white'
-                      : 'text-gray-300'}">{day.date.getDate()}</span
-                  >
-                </span>
-                {#if day.isToday}
-                  <span
-                    class="text-label-small text-primary-400 px-2 py-0.5 rounded-m3-full bg-primary-500/15"
-                    >Vandaag</span
-                  >
-                {/if}
-              </button>
+                  {#if day.isToday}
+                    <span
+                      class="text-label-small text-primary-400 px-2 py-0.5 rounded-m3-full bg-primary-500/15"
+                    >
+                      Vandaag
+                    </span>
+                  {/if}
+                </button>
+                <button
+                  type="button"
+                  onclick={() => openQuickAdd(localDateKey(day.date))}
+                  aria-label="Item toevoegen op {localDateKey(day.date)}"
+                  title="Item toevoegen"
+                  class="w-11 shrink-0 flex items-center justify-center text-title-medium text-primary-300 hover:bg-primary-500/15 border-l border-surface-800/40"
+                >
+                  +
+                </button>
+              </div>
               <div class="divide-y divide-surface-800/40">
                 {#each day.merged as s}
                   {#if s.kind === "lesson" && s.event}
@@ -2395,28 +2119,30 @@
                           4 || app.Status === 5
                           ? 'text-red-400'
                           : 'text-primary-300'} w-10 shrink-0"
-                        >{formatTime(app.Start)}</span
                       >
+                        {formatTime(app.Start)}
+                      </span>
                       <span
                         class="flex-1 min-w-0 text-title-small truncate {app.Status ===
                           4 || app.Status === 5
                           ? 'text-red-400 line-through'
                           : 'text-white'}"
-                        >{app.Vakken?.[0]?.Naam ||
-                          app.Omschrijving ||
-                          "Vrij"}</span
                       >
+                        {app.Vakken?.[0]?.Naam || app.Omschrijving || "Vrij"}
+                      </span>
                       {#if absence}
                         <span
                           class="text-label-small text-amber-300 shrink-0 px-1.5 py-0.5 rounded-m3-full bg-amber-500/15 border border-amber-500/30"
                           title={absenceDetail(absence)}
-                          >{absenceLabel(absence)}</span
                         >
+                          {absenceLabel(absence)}
+                        </span>
                       {/if}
                       {#if app.Lokatie}<span
                           class="text-label-small text-gray-500 shrink-0"
-                          >{app.Lokatie}</span
-                        >{/if}
+                        >
+                          {app.Lokatie}
+                        </span>{/if}
                       {#if app.InfoType === 1 && !app.Afgerond}
                         <span
                           class="w-1.5 h-1.5 rounded-full bg-primary-400 shrink-0"
@@ -2430,8 +2156,9 @@
                       <div class="h-px flex-1 bg-surface-600/50"></div>
                       <span
                         class="text-label-small text-gray-500 tabular-nums shrink-0"
-                        >{s.minutes} min pauze</span
                       >
+                        {s.minutes} min pauze
+                      </span>
                     </div>
                   {:else if s.kind === "ai" && s.item}
                     {@const item = s.item}
@@ -2440,12 +2167,14 @@
                     >
                       <span
                         class="text-label-small tabular-nums text-emerald-300 w-10 shrink-0"
-                        >{formatTime(item.start)}</span
                       >
+                        {formatTime(item.start)}
+                      </span>
                       <span
                         class="flex-1 min-w-0 text-title-small truncate text-emerald-100"
-                        >{item.title}</span
                       >
+                        {item.title}
+                      </span>
                       {#if item.status !== "completed"}
                         <button
                           onclick={() => doComplete(item.id)}
@@ -2457,8 +2186,10 @@
                             viewBox="0 0 24 24"
                             fill="none"
                             stroke="currentColor"
-                            stroke-width="4"><path d="M20 6L9 17L4 12" /></svg
+                            stroke-width="4"
                           >
+                            <path d="M20 6L9 17L4 12" />
+                          </svg>
                         </button>
                       {/if}
                     </div>
@@ -2473,259 +2204,85 @@
           {/each}
         </div>
       {/if}
-    {:else if dayMerged.length === 0}
-      <div
-        class="flex-1 flex flex-col items-center justify-center py-16 text-center space-y-4"
-      >
-        <div
-          class="w-20 h-20 rounded-full bg-surface-800/80 border border-surface-700/50 flex items-center justify-center"
-        >
-          <svg
-            class="w-8 h-8 text-gray-600"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.5"
-            ><path d="M8 2v4" /><path d="M16 2v4" /><rect
-              width="18"
-              height="18"
-              x="3"
-              y="4"
-              rx="2"
-            /><path d="M3 10h18" /></svg
-          >
-        </div>
-        <div>
-          <h3 class="text-headline-small text-white mb-1">
-            Geen lessen of planning
-          </h3>
-          <p
-            class="text-body-medium text-gray-500 max-w-[260px] leading-relaxed"
-          >
-            Druk op de update-knop hierboven om huiswerk, toetsen en
-            studieblokken te laten inplannen.
-          </p>
-        </div>
-      </div>
     {:else}
-      {#each dayMerged as m, i}
-        {#if m.kind === "now"}
-          <div class="flex items-center gap-2 px-1" aria-hidden="true">
-            <span class="w-2 h-2 rounded-full bg-red-500 shrink-0"></span>
-            <div class="h-0.5 flex-1 bg-red-500 rounded-full"></div>
-            <span class="text-label-small text-red-400 tabular-nums shrink-0"
-              >Nu · {formatTime(now.toISOString())}</span
-            >
-          </div>
-        {:else if m.kind === "lesson"}
-          {@const app = m.event}
-          {@const absence = absenceOf(app)}
-          <button
-            type="button"
-            in:fly={{ y: 12, duration: 200, delay: Math.min(i * 20, 200) }}
-            onclick={() => openLesson(app)}
-            aria-label="Open les {app.Vakken?.[0]?.Naam ||
-              app.Omschrijving ||
-              'vrij'}"
-            class="w-full text-left rounded-m3-md {$userSettings.compactView
-              ? 'p-2 flex gap-2'
-              : 'p-3 md:p-4 flex gap-3 md:gap-4'} border transition-colors hover:border-primary-500/50 {app.InfoType ===
-              1 && !app.Afgerond
-              ? 'bg-primary-500/14 border-primary-500/40'
-              : app.Status === 4 || app.Status === 5
-                ? 'bg-red-500/8 border-red-500/30'
-                : 'bg-surface-800/60 border-surface-700/40'}"
-          >
-            <div
-              class="flex flex-col items-center justify-center min-w-[36px] md:min-w-[42px] gap-0.5"
-            >
-              <span
-                class="text-label-small {app.Status === 4 || app.Status === 5
-                  ? 'text-red-400'
-                  : 'text-primary-400'}">Les</span
-              >
-              <span class="text-title-large text-white leading-none"
-                >{lesuurLabel(app)}</span
-              >
-              <div class="h-px w-4 bg-surface-600 my-0.5"></div>
-              <span class="text-label-small text-primary-300/80"
-                >{formatTime(app.Start)}</span
-              >
-            </div>
-            <div class="w-px bg-surface-600/50 my-1"></div>
-            <div class="flex-1 min-w-0 flex flex-col justify-center">
-              <div class="flex items-center justify-between gap-1.5 mb-0.5">
-                <span class="text-title-medium text-white truncate"
-                  >{app.Vakken?.[0]?.Naam || app.Omschrijving || "Vrij"}</span
-                >
-                {#if app.Docenten?.[0] && !$userSettings.compactView}
-                  <span
-                    class="text-label-small text-gray-500 shrink-0 bg-surface-900/60 px-1.5 py-0.5 rounded-m3-sm border border-white/5"
-                    >{displayTeacherName(app.Docenten[0].Naam)}</span
-                  >
-                {/if}
-              </div>
-              <div
-                class="flex items-center gap-2.5 text-label-small text-gray-400"
-              >
-                <span class="truncate">{app.Lokatie || "—"}</span>
-                <span class="shrink-0">Tot {formatTime(app.Einde)}</span>
-                {#if absence && $userSettings.compactView}
-                  <span
-                    class="text-amber-300 truncate"
-                    title={absenceDetail(absence)}>{absenceLabel(absence)}</span
-                  >
-                {/if}
-              </div>
-              {#if absence && !$userSettings.compactView}
-                <div class="mt-1.5 flex">
-                  <span
-                    class="px-2 py-0.5 rounded-m3-sm text-label-small border border-amber-500/40 text-amber-300 bg-amber-500/10"
-                    title={absenceDetail(absence)}
-                    >Afwezig · {absenceLabel(absence)}</span
-                  >
-                </div>
-              {/if}
-              {#if !$userSettings.compactView}
-                {#if app.Status === 4 || app.Status === 5}
-                  <div class="mt-1.5 flex">
-                    <span
-                      class="px-2 py-0.5 rounded-m3-sm text-label-small border border-red-500/40 text-red-400 bg-red-500/10"
-                      >Uitgevallen</span
-                    >
-                  </div>
-                {:else if app.InfoType && app.InfoType !== 0}
-                  <div class="mt-1.5 flex">
-                    <span
-                      class="px-2 py-0.5 rounded-m3-sm text-label-small border {getInfoColor(
-                        app.InfoType,
-                        !!app.Afgerond,
-                      )}">{getInfoLabel(app.InfoType)}</span
-                    >
-                  </div>
-                {/if}
-              {/if}
-            </div>
-          </button>
-        {:else if m.kind === "break"}
-          <div class="flex items-center gap-3 px-4 py-0.5 opacity-60">
-            <div class="w-8 flex justify-center">
-              <div class="h-4 w-px bg-surface-600"></div>
-            </div>
-            <span class="text-label-small text-gray-500"
-              >Pauze · {m.minutes} min</span
-            >
-          </div>
-        {:else}
-          {@const item = m.item}
-          {#if item.item_type === "sleep"}
-            <div class="flex items-center gap-3 px-4 py-1.5 opacity-50">
-              <div class="w-8 flex flex-col items-center">
-                <div class="h-3 w-0.5 bg-indigo-500/40"></div>
-              </div>
-              <div class="flex-1 flex items-center gap-2">
-                <span
-                  class="text-label-small text-indigo-300/80 inline-flex items-center gap-1"
-                  ><Moon size={12} /> Slaap {formatTime(item.start)} – {formatTime(
-                    item.end,
-                  )}</span
-                >
-              </div>
-            </div>
-          {:else if item.item_type === "free_time"}
-            <div
-              class="flex items-center gap-3 px-4 py-1 opacity-40 hover:opacity-80 transition-opacity"
-            >
-              <div class="w-8 flex flex-col items-center">
-                <div class="h-3 w-0.5 bg-surface-700"></div>
-              </div>
-              <div class="flex-1 text-label-small text-gray-500">
-                Vrij {formatTime(item.start)} – {formatTime(item.end)}
-              </div>
-            </div>
-          {:else}
-            <div
-              in:fly={{ y: 12, duration: 200, delay: Math.min(i * 20, 200) }}
-              class="w-full text-left rounded-m3-md {$userSettings.compactView
-                ? 'p-2 flex gap-2'
-                : 'p-3 md:p-4 flex gap-3 md:gap-4'} border relative overflow-hidden {aiCardStyle(
-                item,
-              )}"
-            >
-              <div
-                class="flex flex-col items-center justify-center min-w-[36px] md:min-w-[42px] gap-0.5"
-              >
-                <span class="text-label-small text-emerald-300">AI</span>
-                <span class="text-title-large text-white leading-none"
-                  >U{item.urgency}</span
-                >
-                <div class="h-px w-4 bg-surface-600 my-0.5"></div>
-                <span class="text-label-small text-primary-300/80"
-                  >{formatTime(item.start)}</span
-                >
-              </div>
-              <div class="w-px bg-surface-600/50 my-1"></div>
-              <div class="flex-1 min-w-0 flex flex-col justify-center">
-                <div class="flex items-center gap-1.5 mb-0.5 flex-wrap">
-                  <span class="text-title-medium text-white truncate"
-                    >{item.title}</span
-                  >
-                  <span
-                    class="text-label-small px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/20"
-                    >{aiTypeLabel(item.item_type)}</span
-                  >
-                  {#if item.source === "user"}<span
-                      class="text-label-small px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/20"
-                      >Jij</span
-                    >{:else if item.source === "auto"}<span
-                      class="text-label-small px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/20"
-                      >Auto</span
-                    >{/if}
-                  {#if item.status === "completed"}<span
-                      class="text-label-small px-1.5 py-0.5 rounded bg-surface-700 text-gray-300"
-                      >Klaar</span
-                    >{/if}
-                </div>
-                {#if item.description && !$userSettings.compactView}
-                  <p class="text-body-small text-gray-400 line-clamp-2">
-                    {item.description}
-                  </p>
-                {/if}
-                <p class="text-label-small text-gray-500 mt-0.5">
-                  Tot {formatTime(item.end)}{item.related_subject
-                    ? ` · ${item.related_subject}`
-                    : ""}{item.estimated_minutes
-                    ? ` · ${item.estimated_minutes} min`
-                    : ""}
-                </p>
-                <div class="flex gap-1.5 mt-2 flex-wrap">
-                  {#if item.status !== "completed"}
-                    <button
-                      onclick={() => doComplete(item.id)}
-                      class="px-3 py-1.5 rounded-m3-xs bg-emerald-500/15 border border-emerald-500/20 text-emerald-300 text-label-small hover:bg-emerald-500/25"
-                      >✓ Klaar</button
-                    >
-                    <button
-                      onclick={() => doDismiss(item.id)}
-                      class="px-3 py-1.5 rounded-m3-xs bg-surface-800 border border-white/10 text-gray-400 text-label-small hover:bg-surface-700"
-                      >Negeren</button
-                    >
-                  {/if}
-                  <button
-                    onclick={() => doDelete(item.id)}
-                    class="px-3 py-1.5 rounded-m3-xs bg-red-500/10 border border-red-500/20 text-red-400 text-label-small hover:bg-red-500/20"
-                    >Wis</button
-                  >
-                </div>
-              </div>
-            </div>
-          {/if}
-        {/if}
-      {/each}
+      <DayTimeline
+        date={selectedDate}
+        {now}
+        dateKey={localDateKey(selectedDate)}
+        merged={dayMerged}
+        gaps={dayFreeGaps}
+        planLessons={planLessons()}
+        allItems={aiItems}
+        compactView={$userSettings.compactView}
+        onAdd={openQuickAddFromDay}
+        onOpenLesson={openLesson}
+        onOpenItem={openItemSheet}
+        onComplete={doComplete}
+        onDismiss={doDismiss}
+        onDelete={doDelete}
+        onApplyTimes={handleApplyTimes}
+        onConflict={handleConflict}
+      />
     {/if}
   </main>
 
-  <AddAiScheduleItemModal bind:open={showAddModal} onCreate={doCreate} />
+  <PlanQuickAddSheet
+    bind:open={quickAddOpen}
+    day={quickAddDay}
+    preferredStart={quickAddPreferredStart}
+    preferredDuration={quickAddPreferredDuration}
+    lessons={planLessons()}
+    items={aiItems}
+    settings={plannerSettings()}
+    cutoffTime={$userSettings.aiSchedule.cutoffTime ?? "21:00"}
+    subjects={calendarSubjects}
+    onCreate={createFromQuickAdd}
+  />
+
+  <PlanItemSheet
+    bind:open={itemSheetOpen}
+    item={editingItem}
+    lessons={planLessons()}
+    items={aiItems}
+    settings={plannerSettings()}
+    cutoffTime={$userSettings.aiSchedule.cutoffTime ?? "21:00"}
+    subjects={calendarSubjects}
+    onSave={updatePlanItem}
+    onComplete={async (item) => {
+      await doComplete(item.id);
+    }}
+    onDelete={async (item) => {
+      await doDelete(item.id);
+    }}
+    onCopy={copyPlanItem}
+  />
+
+  {#if undoToast}
+    <div
+      class="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 glass border border-surface-700/60 rounded-m3-lg shadow-2xl px-4 py-2.5 flex items-center gap-3 max-w-[calc(100vw-2rem)]"
+      role="status"
+      data-undo-toast
+    >
+      <span class="text-body-small text-gray-100 truncate">
+        {undoToast.message}
+      </span>
+      <button
+        type="button"
+        onclick={runUndo}
+        class="text-label-medium text-primary-300 hover:text-primary-200 shrink-0"
+      >
+        Ongedaan maken
+      </button>
+      <button
+        type="button"
+        onclick={clearUndoToast}
+        aria-label="Melding sluiten"
+        class="text-gray-500 hover:text-gray-200 shrink-0 flex items-center justify-center"
+      >
+        <X size={14} />
+      </button>
+    </div>
+  {/if}
 
   {#if showDetail && selectedAppointment}
     {@const sel = selectedAppointment}
@@ -2766,8 +2323,10 @@
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              stroke-width="3"><path d="M18 6 6 18M6 6l12 12" /></svg
+              stroke-width="3"
             >
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
           </IconButton>
         </div>
 
@@ -2776,8 +2335,9 @@
             {#each sel.Docenten as docent}
               <span
                 class="text-label-small px-2 py-1 rounded-m3-sm bg-surface-800 border border-white/5 text-gray-300"
-                >{displayTeacherName(docent.Naam)}</span
               >
+                {displayTeacherName(docent.Naam)}
+              </span>
             {/each}
           </div>
         {/if}
@@ -2827,8 +2387,9 @@
                 type="button"
                 class="text-label-small text-primary-400 hover:text-primary-300"
                 onclick={() => (editMode = !editMode)}
-                >{editMode ? "Annuleren" : "Bewerken"}</button
               >
+                {editMode ? "Annuleren" : "Bewerken"}
+              </button>
             {/if}
           </div>
           {#if loadingDetail}
@@ -2838,9 +2399,9 @@
               bind:value={editContent}
               class="w-full h-36 bg-surface-950 border border-primary-500/30 rounded-m3-xs p-3 text-body-medium text-gray-200 focus:outline-none focus:border-primary-500"
               placeholder="Huiswerk bewerken..."></textarea>
-            <Button variant="filled" onclick={saveLocalOverride} class="w-full"
-              >Opslaan (lokaal)</Button
-            >
+            <Button variant="filled" onclick={saveLocalOverride} class="w-full">
+              Opslaan (lokaal)
+            </Button>
           {:else if sel.Inhoud}
             <div
               class="p-3 md:p-4 rounded-m3-md bg-surface-950 border border-white/5 prose prose-sm prose-invert max-w-none"
@@ -2880,16 +2441,16 @@
                 disabled={downloadingFile === bijlage.Naam}
                 class="w-full flex items-center justify-between gap-2 p-2.5 rounded-m3-md bg-surface-950 border border-white/5 hover:border-white/15 text-left disabled:opacity-50"
               >
-                <span class="text-body-small text-gray-200 truncate"
-                  >{bijlage.Naam}</span
-                >
-                <span class="text-label-small text-gray-500 shrink-0"
-                  >{downloadingFile === bijlage.Naam
+                <span class="text-body-small text-gray-200 truncate">
+                  {bijlage.Naam}
+                </span>
+                <span class="text-label-small text-gray-500 shrink-0">
+                  {downloadingFile === bijlage.Naam
                     ? "Bezig…"
                     : bijlage.Grootte
                       ? `${Math.round(bijlage.Grootte / 1024)} KB`
-                      : "Download"}</span
-                >
+                      : "Download"}
+                </span>
               </button>
             {/each}
           </div>
@@ -2933,8 +2494,10 @@
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              stroke-width="3"><path d="M18 6 6 18M6 6l12 12" /></svg
+              stroke-width="3"
             >
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
           </IconButton>
         </div>
         <p class="text-body-small text-gray-400">
@@ -3021,12 +2584,12 @@
             </label>
             {#if calcResult}
               <p class="text-label-small text-gray-400">
-                Weg om <span class="text-primary-400 tabular-nums"
-                  >{formatTime(calcResult.depart.toISOString())}</span
-                >, terug om
-                <span class="text-primary-400 tabular-nums"
-                  >{formatTime(calcResult.back.toISOString())}</span
-                >
+                Weg om <span class="text-primary-400 tabular-nums">
+                  {formatTime(calcResult.depart.toISOString())}
+                </span>, terug om
+                <span class="text-primary-400 tabular-nums">
+                  {formatTime(calcResult.back.toISOString())}
+                </span>
               </p>
             {/if}
             <Button
@@ -3052,22 +2615,15 @@
         {#if createError}
           <p class="text-body-small text-red-400">{createError}</p>
         {/if}
-        <Button variant="filled" onclick={createAppointment} class="w-full"
-          >Afspraak aanmaken</Button
-        >
+        <Button variant="filled" onclick={createAppointment} class="w-full">
+          Afspraak aanmaken
+        </Button>
       </div>
     </div>
   {/if}
 </div>
 
 <style>
-  .no-scrollbar::-webkit-scrollbar {
-    display: none;
-  }
-  .no-scrollbar {
-    -ms-overflow-style: none;
-    scrollbar-width: none;
-  }
   .custom-scrollbar::-webkit-scrollbar {
     width: 3px;
   }

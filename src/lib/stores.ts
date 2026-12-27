@@ -21,10 +21,13 @@ import {
   sanitizeCompensation,
   type CompensationConfig,
 } from "./grades/compensation.ts";
-// cards.ts only has type-only imports, so importing OPEN_MODES here is
-// cycle-free (safe for the plain-Node stores tests too).
-import { OPEN_MODES, type OpenModeSetting } from "./cards.ts";
-
+import { resetLayout, sanitizeLayout } from "./dashboard-layout.ts";
+import { activeProvider } from "./provider.ts";
+import { gradeRevealState } from "./grade-reveal.ts";
+import {
+  isDesktopTauriRuntime,
+  syncDesktopNotifyPrefs,
+} from "./notify-desktop.ts";
 export const isLoggedIn = writable(false);
 export const personId = writable<number | null>(null);
 export const accountInfo = writable<Account | null>(null);
@@ -120,6 +123,7 @@ export function resolveBackgroundMode(
 
 export const DEFAULT_SETTINGS = {
   startPage: "dashboard",
+  dashboardLayout: resetLayout(),
   roundedGraphs: true,
   showSummary: true,
   decimalPoints: 1,
@@ -149,19 +153,28 @@ export const DEFAULT_SETTINGS = {
   cardIntensity: "vol" as "uit" | "normaal" | "vol",
   // Synthesized sounds during card reveals.
   cardSound: false,
-  // How cards are opened: "auto" (decided per card) or one fixed gesture.
-  // Valid values mirror OPEN_MODES in cards.ts plus "auto" (validated on load).
-  revealStyle: "auto" as OpenModeSetting,
-  // Voorspel-minigame bij het openen: gok eerst je cijfer voor bonus-XP.
-  revealPredict: false,
   compactView: false,
   // Automatisch alles offline bewaren (agenda, cijfers, berichten, ...) voor
   // als Magister of je internet er niet is. Geldt voor de hele app.
   offlineStorage: true,
   // Cijfers die de school tijdelijk verbergt blijven 10 dagen zichtbaar.
   restoreHiddenGrades: true,
-  // Spelletjes-pagina (Blackjack, Rekensprint, Memory en speelbeurs).
+  // Spelletjes-pagina (Blackjack en speelbeurs).
   gamesEnabled: true,
+  // Widget sections shown in the snapshot (Android/iOS home-screen widgets).
+  // Grades stay off until explicitly enabled (and then only opened grades).
+  widgetLessons: true,
+  widgetHomework: true,
+  widgetTodos: true,
+  widgetXp: true,
+  widgetGrades: false,
+  // Built-in MCP server (Instellingen → MCP). The token is Friday-local
+  // config and never goes to Magister or the web-api. Off until enabled;
+  // the server only binds 127.0.0.1 and is unavailable in the web build.
+  mcpEnabled: false,
+  mcpToken: "",
+  mcpAllowWrite: false,
+  mcpLanAccess: false,
   insufficientThreshold: 5.5,
   // SE (schoolexamen) herkenning: "auto" | "magister" | "off". Alleen deze
   // twee sleutels horen bij Task E — andere settings blijven onaangeroerd.
@@ -194,6 +207,8 @@ export const DEFAULT_SETTINGS = {
   // Desktop lifecycle. Both off by default; autostart starts hidden in the tray.
   notifyCloseToTray: false,
   notifyStartAtLogin: false,
+  // Update popup (Over de app): show when a new version is available.
+  updateNotifications: true,
   hideCancelled: false,
   combineLessons: false,
   showBreakSeparator: false,
@@ -221,9 +236,7 @@ export const DEFAULT_SETTINGS = {
     // Plan automation (Phase 4): "handmatig" | "voorstel" | "automatisch".
     // See plan-automation.ts; unknown values normalize to "handmatig".
     planAutomationLevel: "handmatig" as
-      | "handmatig"
-      | "voorstel"
-      | "automatisch",
+      "handmatig" | "voorstel" | "automatisch",
     // No auto block may end after this time ("HH:MM").
     cutoffTime: "21:00" as string,
     // Study blocks per upcoming test (auto level).
@@ -247,6 +260,7 @@ export function loadSettings() {
         ...DEFAULT_SETTINGS,
         ...parsed,
       };
+      merged.dashboardLayout = sanitizeLayout((parsed as any).dashboardLayout);
       // Task E: valideer SE-herkenning (alleen deze twee sleutels).
       if (!["auto", "magister", "off"].includes(merged.seDetection)) {
         merged.seDetection = DEFAULT_SETTINGS.seDetection;
@@ -289,8 +303,7 @@ export function loadSettings() {
           typeof merged.aiSchedule.cutoffTime !== "string" ||
           !/^([01]\d|2[0-3]):[0-5]\d$/.test(merged.aiSchedule.cutoffTime)
         ) {
-          merged.aiSchedule.cutoffTime =
-            DEFAULT_SETTINGS.aiSchedule.cutoffTime;
+          merged.aiSchedule.cutoffTime = DEFAULT_SETTINGS.aiSchedule.cutoffTime;
         }
         const autoClamp = (
           value: unknown,
@@ -348,14 +361,24 @@ export function loadSettings() {
       if (!MOTION_STYLES.includes(merged.motionStyle)) {
         merged.motionStyle = DEFAULT_SETTINGS.motionStyle;
       }
-      if (!["auto", ...OPEN_MODES].includes(merged.revealStyle)) {
-        merged.revealStyle = DEFAULT_SETTINGS.revealStyle;
-      }
-      merged.revealPredict = merged.revealPredict === true;
       // Missing stored value means "on"; only an explicit false disables it.
       merged.uiHaptics = (parsed as any).uiHaptics !== false;
       // Spelletjes staan standaard aan; alleen een expliciete false zet ze uit.
       merged.gamesEnabled = (parsed as any).gamesEnabled !== false;
+      // Widgets: sections default on; grades are opt-in only (fail-closed,
+      // matching the snapshot builder's hidden-grade gate).
+      merged.widgetLessons = (parsed as any).widgetLessons !== false;
+      merged.widgetHomework = (parsed as any).widgetHomework !== false;
+      merged.widgetTodos = (parsed as any).widgetTodos !== false;
+      merged.widgetXp = (parsed as any).widgetXp !== false;
+      merged.widgetGrades = (parsed as any).widgetGrades === true;
+      merged.mcpEnabled = (parsed as any).mcpEnabled === true;
+      merged.mcpAllowWrite = (parsed as any).mcpAllowWrite === true;
+      merged.mcpLanAccess = (parsed as any).mcpLanAccess === true;
+      merged.mcpToken =
+        typeof (parsed as any).mcpToken === "string"
+          ? (parsed as any).mcpToken
+          : "";
       // Desktop/web notifications. The interval choices match Settings;
       // anything else (old/corrupt storage) falls back to 15 minutes.
       merged.notifyEnabled = (parsed as any).notifyEnabled !== false;
@@ -378,6 +401,8 @@ export function loadSettings() {
         : 7;
       merged.notifyCloseToTray = (parsed as any).notifyCloseToTray === true;
       merged.notifyStartAtLogin = (parsed as any).notifyStartAtLogin === true;
+      merged.updateNotifications =
+        (parsed as any).updateNotifications !== false;
       if (!START_PAGE_VALUES.includes((merged as any).startPage)) {
         (merged as any).startPage = "dashboard";
       }
@@ -533,6 +558,24 @@ if (typeof window !== "undefined") {
       syncPreferencesToAndroid(val, engineChanged);
     }
   });
+
+  // Desktop notifier service reads notify_prefs.json every tick. Write it
+  // whenever a notification setting or the opened-grade reveal state changes
+  // (fail-closed reveal boolean + opened ids travel with the prefs). Somtoday
+  // has no desktop notifier (capability map), so never write prefs for it.
+  if (isDesktopTauriRuntime()) {
+    const syncDesktopPrefs = () => {
+      if (get(activeProvider) === "somtoday") return;
+      const val = get(userSettings);
+      void syncDesktopNotifyPrefs(
+        val,
+        val.gradeReveal !== false,
+        get(gradeRevealState).opened,
+      );
+    };
+    userSettings.subscribe(syncDesktopPrefs);
+    gradeRevealState.subscribe(syncDesktopPrefs);
+  }
 }
 
 // Sync preferences to Android via Tauri bridge

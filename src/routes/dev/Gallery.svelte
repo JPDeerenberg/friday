@@ -15,17 +15,12 @@
   import BottomNav from "#lib/components/BottomNav.svelte";
   import Card from "#lib/components/Card.svelte";
   import Chip from "#lib/components/Chip.svelte";
+  import Icon from "#lib/components/Icon.svelte";
   import IconButton from "#lib/components/IconButton.svelte";
   import LoadingIndicator from "#lib/components/LoadingIndicator.svelte";
   import NextLessonHero from "#lib/components/NextLessonHero.svelte";
-  import CrackGesture from "#lib/components/reveal/CrackGesture.svelte";
-  import DialGesture from "#lib/components/reveal/DialGesture.svelte";
-  import FlickGesture from "#lib/components/reveal/FlickGesture.svelte";
-  import ShakeGesture from "#lib/components/reveal/ShakeGesture.svelte";
-  import SlotsGesture from "#lib/components/reveal/SlotsGesture.svelte";
-  import { gestureProfile } from "#lib/reveal-choreography.ts";
-  import type { OpenMode } from "#lib/cards.ts";
   import Switch from "#lib/components/Switch.svelte";
+  import { SECTION_ICONS } from "#lib/icons.ts";
   import { prefersReducedMotion, setMotionMode } from "#lib/motion.ts";
   import type { MotionStyle } from "#lib/stores.ts";
   import type { CalendarEvent } from "#lib/types.ts";
@@ -92,29 +87,6 @@
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   });
-
-  // Reveal lab (Phase 2): the five new open gestures × rarity tier.
-  const REVEAL_MODES: { id: OpenMode; label: string }[] = [
-    { id: "shake", label: "Schudden" },
-    { id: "dial", label: "Draaien" },
-    { id: "slots", label: "Slotmachine" },
-    { id: "crack", label: "Kraken" },
-    { id: "flick", label: "Vegen" },
-  ];
-  const REVEAL_TIERS = [0, 1, 2, 3, 4, 5, 6];
-  let revealMode = $state<OpenMode>("shake");
-  let revealTier = $state(3);
-  let revealProgress = $state(0);
-  let revealDone = $state(false);
-  let revealSession = $state(0);
-  const revealPreview = $derived(
-    gestureProfile(revealMode, effectiveMotion === "uit"),
-  );
-  function resetReveal() {
-    revealSession++;
-    revealProgress = 0;
-    revealDone = false;
-  }
 
   let toggleOn = $state(true);
   let toggleOff = $state(false);
@@ -266,15 +238,18 @@
           role="group"
           aria-label="Achtergrondmodus"
         >
-          <span class="w-16 shrink-0 text-label-small text-gray-500">Modus</span
-          >
+          <span class="w-16 shrink-0 text-label-small text-gray-500">
+            Modus
+          </span>
           {#each MODES as option (option.id)}
             <Chip
               variant="filter"
               selected={mode === option.id}
               onclick={() => (mode = option.id)}
-              class="min-h-[48px]">{option.label}</Chip
+              class="min-h-[48px]"
             >
+              {option.label}
+            </Chip>
           {/each}
         </div>
 
@@ -283,15 +258,18 @@
           role="group"
           aria-label="Thema"
         >
-          <span class="w-16 shrink-0 text-label-small text-gray-500">Thema</span
-          >
+          <span class="w-16 shrink-0 text-label-small text-gray-500">
+            Thema
+          </span>
           {#each THEMES as option (option.id)}
             <Chip
               variant="filter"
               selected={theme === option.id}
               onclick={() => (theme = option.id)}
-              class="min-h-[48px]">{option.label}</Chip
+              class="min-h-[48px]"
             >
+              {option.label}
+            </Chip>
           {/each}
           <label class="flex items-center gap-2 text-label-small text-gray-500">
             Eigen kleur
@@ -309,17 +287,19 @@
           role="group"
           aria-label="Animaties"
         >
-          <span class="w-16 shrink-0 text-label-small text-gray-500"
-            >Beweging</span
-          >
+          <span class="w-16 shrink-0 text-label-small text-gray-500">
+            Beweging
+          </span>
           {#each MOTIONS as option (option.id)}
             <Chip
               variant="filter"
               selected={effectiveMotion === option.id}
               disabled={reducedMotion}
               onclick={() => (motion = option.id)}
-              class="min-h-[48px]">{option.label}</Chip
+              class="min-h-[48px]"
             >
+              {option.label}
+            </Chip>
           {/each}
         </div>
         {#if reducedMotion}
@@ -380,9 +360,9 @@
         <div
           class="flex flex-wrap items-center gap-4 rounded-m3-lg border border-surface-800/60 bg-surface-900/40 p-3"
         >
-          <span class="w-20 shrink-0 text-label-large text-gray-300"
-            >{variant}</span
-          >
+          <span class="w-20 shrink-0 text-label-large text-gray-300">
+            {variant}
+          </span>
           {#each ICON_SIZES as size (size)}
             <IconButton {variant} {size} aria-label="{variant} {size}">
               {@render star(size)}
@@ -400,6 +380,24 @@
           </IconButton>
         </div>
       {/each}
+    </section>
+
+    <!-- Section icons -->
+    <section class="space-y-3">
+      {@render sectionTitle(
+        "Sectie-iconen",
+        "Alle iconen uit de Settings-sectieregistry op 16 px. Elke sectie heeft een uniek icoon.",
+      )}
+      <div
+        class="grid grid-cols-2 gap-2 rounded-m3-lg border border-surface-800/60 bg-surface-900/40 p-3 sm:grid-cols-4"
+      >
+        {#each Object.entries(SECTION_ICONS) as [id, name] (id)}
+          <div class="flex items-center gap-2 text-label-medium text-gray-300">
+            <Icon {name} size={16} />
+            <span class="truncate">{id}</span>
+          </div>
+        {/each}
+      </div>
     </section>
 
     <!-- Switches -->
@@ -445,9 +443,9 @@
       >
         {#each CHIP_VARIANTS as variant (variant)}
           <div class="flex flex-wrap items-center gap-2">
-            <span class="w-24 shrink-0 text-label-small text-gray-500"
-              >{variant}</span
-            >
+            <span class="w-24 shrink-0 text-label-small text-gray-500">
+              {variant}
+            </span>
             <Chip {variant}>Niet geselecteerd</Chip>
             {#if variant === "filter"}
               <Chip
@@ -537,104 +535,6 @@
         <div class="space-y-1">
           <p class="text-label-small text-gray-500">Geen lessen</p>
           <NextLessonHero events={heroNone} />
-        </div>
-      </div>
-    </section>
-
-    <!-- Reveal lab -->
-    <section class="space-y-3">
-      {@render sectionTitle(
-        "Openkaarten-lab",
-        "De vijf nieuwe openingsgebaren (fase 2) per zeldzaamheidstier. Elk gebaar heeft dezelfde knop-fallback (tikken, vasthouden of Enter) en respecteert de bewegingsstand hierboven. Tier is alleen kleur/intensiteit — hij verandert nooit zeldzaamheid of XP.",
-      )}
-      <div class="space-y-3 rounded-m3-lg border border-surface-800/60 bg-surface-900/40 p-4">
-        <div
-          class="flex flex-wrap items-center gap-2"
-          role="group"
-          aria-label="Openmodus"
-        >
-          <span class="w-16 shrink-0 text-label-small text-gray-500">Modus</span>
-          {#each REVEAL_MODES as option (option.id)}
-            <Chip
-              variant="filter"
-              selected={revealMode === option.id}
-              onclick={() => {
-                revealMode = option.id;
-                resetReveal();
-              }}
-              class="min-h-[48px]">{option.label}</Chip
-            >
-          {/each}
-        </div>
-        <div
-          class="flex flex-wrap items-center gap-2"
-          role="group"
-          aria-label="Zeldzaamheidstier"
-        >
-          <span class="w-16 shrink-0 text-label-small text-gray-500">Tier</span>
-          {#each REVEAL_TIERS as tier (tier)}
-            <Chip
-              variant="filter"
-              selected={revealTier === tier}
-              onclick={() => (revealTier = tier)}
-              class="min-h-[48px]">{tier}</Chip
-            >
-          {/each}
-        </div>
-
-        <div class="flex flex-col items-center gap-3 py-2">
-          {#key `${revealMode}-${revealSession}`}
-            {#if revealMode === "shake"}
-              <ShakeGesture
-                tier={revealTier}
-                reducedMotion={effectiveMotion === "uit"}
-                onProgress={(p) => (revealProgress = p)}
-                onDone={() => (revealDone = true)}
-              />
-            {:else if revealMode === "dial"}
-              <DialGesture
-                tier={revealTier}
-                reducedMotion={effectiveMotion === "uit"}
-                onProgress={(p) => (revealProgress = p)}
-                onDone={() => (revealDone = true)}
-              />
-            {:else if revealMode === "slots"}
-              <SlotsGesture
-                tier={revealTier}
-                reducedMotion={effectiveMotion === "uit"}
-                onProgress={(p) => (revealProgress = p)}
-                onDone={() => (revealDone = true)}
-              />
-            {:else if revealMode === "crack"}
-              <CrackGesture
-                tier={revealTier}
-                reducedMotion={effectiveMotion === "uit"}
-                onProgress={(p) => (revealProgress = p)}
-                onDone={() => (revealDone = true)}
-              />
-            {:else}
-              <FlickGesture
-                tier={revealTier}
-                reducedMotion={effectiveMotion === "uit"}
-                onProgress={(p) => (revealProgress = p)}
-                onDone={() => (revealDone = true)}
-              />
-            {/if}
-          {/key}
-        </div>
-
-        <p class="text-center text-label-small text-gray-400" role="status">
-          Voortgang: {Math.round(revealProgress * 100)}% — {revealDone
-            ? "klaar!"
-            : "nog niet klaar"}
-          · duur {revealPreview.durationMs} ms · aanloop {revealPreview
-            .anticipationMs} ms · shown na {revealPreview.shownAtMs} ms
-          {#if revealPreview.reducedMotion}
-            · minder beweging: alleen fade → shown
-          {/if}
-        </p>
-        <div class="flex justify-center">
-          <Button variant="tonal" onclick={resetReveal}>Opnieuw</Button>
         </div>
       </div>
     </section>

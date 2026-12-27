@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isDemoMode } from "./demo-mode.ts";
+import { localDateKey } from "./local-date.ts";
 import type { AiScheduleItem, MergedSchedule } from "./ai-schedule-types.ts";
 import {
   createdAtById,
@@ -664,10 +665,9 @@ export function getWeekWindow(): { start: string; end: string } {
   monday.setHours(0, 0, 0, 0);
   const sundayNext = new Date(monday);
   sundayNext.setDate(monday.getDate() + 13); // two weeks from monday
-  const fmt = (d: Date) => d.toISOString().split("T")[0];
   return {
-    start: fmt(new Date()), // today
-    end: fmt(sundayNext),
+    start: localDateKey(new Date()), // today
+    end: localDateKey(sundayNext),
   };
 }
 

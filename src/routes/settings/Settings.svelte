@@ -97,16 +97,25 @@
   import ColorSwatchPicker from "#lib/components/ColorSwatchPicker.svelte";
   import Switch from "#lib/components/Switch.svelte";
   import SyncHealthCard from "#lib/components/SyncHealthCard.svelte";
+  import DashboardLayoutEditor from "#lib/components/settings/DashboardLayoutEditor.svelte";
+  import UpdatePrefs from "#lib/components/settings/UpdatePrefs.svelte";
+  import McpLanAccess from "#lib/components/settings/McpLanAccess.svelte";
+  import DesktopNotifier from "#lib/components/settings/DesktopNotifier.svelte";
   import LetterGradesEditor from "#lib/components/LetterGradesEditor.svelte";
   import CompensationEditor from "#lib/components/CompensationEditor.svelte";
   import TeacherNamesEditor from "#lib/components/TeacherNamesEditor.svelte";
   import Button from "#lib/components/Button.svelte";
+  import ErrorLogButton from "#lib/components/ErrorLogButton.svelte";
   import Icon from "#lib/components/Icon.svelte";
   import Chip from "#lib/components/Chip.svelte";
   import IconButton from "#lib/components/IconButton.svelte";
   import PackReveal from "#lib/components/PackReveal.svelte";
   import { buildCards } from "#lib/cards.ts";
-  import { resetCollection } from "#lib/grade-reveal.ts";
+  import {
+    resetCollection,
+    resetCollectionNotice,
+    dismissResetCollectionNotice,
+  } from "#lib/grade-reveal.ts";
   import { fade, fly, slide } from "svelte/transition";
   import { onMount, onDestroy } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
@@ -122,6 +131,12 @@
     isDemoMode,
     resetDemo,
   } from "#lib/demo-mode.ts";
+  import { capabilities, currentCapabilities } from "#lib/provider.ts";
+  import {
+    filterSettingsSections,
+    filterStartPageOptions,
+    pickDefaultSettingsSection,
+  } from "#lib/capability-ui.ts";
 
   let isMobile = $state(false);
   let testingNotification = $state<string | null>(null);
@@ -129,8 +144,12 @@
   let notifyPermission = $state<
     "granted" | "denied" | "default" | "unsupported"
   >("default");
-  let activeSection = $state(isWebBuild() ? "agenda" : "ai");
-  let activeSectionTitle = $state("AI Assistent");
+  let activeSection = $state(
+    pickDefaultSettingsSection(
+      isWebBuild(),
+      currentCapabilities().settingsSections,
+    ),
+  );
   // Layout: viewport-based (matches the app's `md` breakpoint), used for sidebar vs master–detail.
   let isDesktopLayout = $state(true);
   // Mobile master–detail: 'list' shows the section list, 'detail' shows a section page
@@ -146,6 +165,7 @@
     { id: "notes", label: "AI-geheugen" },
     { id: "quests", label: "XP en missies" },
     { id: "casino", label: "Blackjack-statistieken" },
+    { id: "stocks", label: "Aandelen (speelbeurs)" },
     { id: "cards", label: "Cijferkaarten en collectie" },
     { id: "ai", label: "AI-instellingen (zonder API-sleutel)" },
     { id: "letterScan", label: "Automatisch gevonden lettercijfers" },
@@ -154,6 +174,42 @@
     { id: "chats", label: "AI-gesprekken" },
     { id: "todos", label: "Te doen (staat standaard uit)" },
   ];
+
+  // MCP (built-in loopback server; Rust `set_mcp_server` in mcp_server.rs).
+  let mcpStatus = $state<string | null>(null);
+  let mcpTokenVisible = $state(false);
+  let mcpCopied = $state(false);
+  function generateMcpToken(): string {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  function setMcpEnabled(v: boolean): void {
+    if (!currentCapabilities().features.mcp) return;
+    userSettings.update((s) => ({
+      ...s,
+      mcpEnabled: v,
+      mcpToken: v && !s.mcpToken ? generateMcpToken() : s.mcpToken,
+    }));
+    if (v) mcpTokenVisible = true;
+  }
+  async function refreshMcpStatus(): Promise<void> {
+    if (!currentCapabilities().features.mcp) return;
+    if (isWeb) {
+      mcpStatus =
+        "Alleen beschikbaar in de app (desktop/Android/iOS), niet in de webversie.";
+      return;
+    }
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const s = await invoke<{ running: boolean; address: string }>(
+        "get_mcp_server_status",
+      );
+      mcpStatus = s.running ? `Actief op ${s.address}` : "Uit";
+    } catch (e) {
+      mcpStatus = `Status ophalen mislukt: ${e}`;
+    }
+  }
 
   function patchSync(patch: Partial<SyncSettings>): void {
     syncSettings = { ...syncSettings, ...patch };
@@ -170,6 +226,7 @@
   }
 
   async function doSync(direction: "both" | "push" | "pull"): Promise<void> {
+    if (!currentCapabilities().features.crossDeviceSync) return;
     if ($personId == null) return;
     syncBusy = true;
     try {
@@ -216,6 +273,7 @@
   // persisted settings whenever sync status changes so the password field and
   // date reflect reality without requiring a manual refresh.
   $effect(() => {
+    if (!$capabilities.features.crossDeviceSync) return;
     const state = $syncStatus.state;
     if (state === "error" || state === "ok") {
       syncSettings = loadSyncSettings();
@@ -234,19 +292,43 @@
   // download-folder picker, "gedeeld" export copy).
   const isIOSDevice = !demo && isIOSDeviceRuntime();
   const isDesktopApp = !isWeb && !isAndroidApp && !isIOSApp;
+  const startPageOptions = $derived(
+    filterStartPageOptions(START_PAGE_OPTIONS, $capabilities.pages),
+  );
   const navItems = $derived.by(() => {
-    const items = sections
+    const items = filterSettingsSections(
+      sections,
+      $capabilities.settingsSections,
+    )
       .filter((s) => !s.hideOnWeb || !isWeb)
       .map((s) => ({ id: s.id, title: s.title }));
     items.push({ id: "about", title: "Over de app" });
     items.push({ id: "demo", title: "Demo-modus" });
     return items;
   });
+  const activeSectionTitle = $derived(
+    navItems.find((n) => n.id === activeSection)?.title ?? "Instellingen",
+  );
+
+  // If the active section is gated out for the current provider, fall back to
+  // a visible section. The `about`/`demo` pseudo-sections stay reachable.
+  $effect(() => {
+    const items = navItems;
+    if (items.length === 0) return;
+    if (items.some((n) => n.id === activeSection)) return;
+    const fallback = pickDefaultSettingsSection(
+      isWeb,
+      $capabilities.settingsSections,
+    );
+    activeSection = items.some((n) => n.id === fallback)
+      ? fallback
+      : items[0].id;
+    if (!isDesktopLayout) mobilePanel = "list";
+  });
 
   function selectSection(id: string) {
+    if (!navItems.some((n) => n.id === id)) return;
     activeSection = id;
-    const match = navItems.find((n) => n.id === id);
-    if (match) activeSectionTitle = match.title;
     if (!isDesktopLayout) {
       mobilePanel = "detail";
     } else {
@@ -300,6 +382,7 @@
   }
 
   async function refreshOfflineInfo() {
+    if (!currentCapabilities().features.offlineSave) return;
     try {
       offlineInfo = await getOfflineStorageInfo();
     } catch {
@@ -326,6 +409,7 @@
   }
 
   async function doOfflineSync() {
+    if (!currentCapabilities().features.offlineSave) return;
     const pid = $personId;
     if (!pid || offlineBusy) return;
     offlineBusy = true;
@@ -352,6 +436,7 @@
   }
 
   async function doOfflineCleanup() {
+    if (!currentCapabilities().features.offlineSave) return;
     if (offlineCleanBusy) return;
     offlineCleanBusy = true;
     offlineMsg = null;
@@ -370,6 +455,7 @@
   }
 
   async function doOfflineClear() {
+    if (!currentCapabilities().features.offlineSave) return;
     if (
       !confirm(
         "Opgeslagen offline-gegevens wissen? Je kunt ze daarna pas weer offline bekijken nadat ze opnieuw zijn opgeslagen.",
@@ -465,10 +551,13 @@
   }
 
   onMount(() => {
-    void loadLastRun().then((run) => {
-      lastOfflineRun = run;
-    });
-    void refreshOfflineInfo();
+    const features = currentCapabilities().features;
+    if (features.offlineSave) {
+      void loadLastRun().then((run) => {
+        lastOfflineRun = run;
+      });
+      void refreshOfflineInfo();
+    }
 
     isMobile =
       /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(
@@ -484,96 +573,98 @@
     mq.addEventListener("change", onMqChange);
     window.addEventListener("resize", onMqChange as any);
 
-    // Load sync interval from native
-    getSyncInterval()
-      .then((interval) => {
-        if (interval && interval > 0) {
-          intervalSeconds = interval;
-          if (isAndroidApp) {
-            const minutes = Math.round(interval / 60);
-            if ([5, 10, 15, 30, 60].includes(minutes)) {
+    if (features.notifications) {
+      // Load sync interval from native
+      getSyncInterval()
+        .then((interval) => {
+          if (interval && interval > 0) {
+            intervalSeconds = interval;
+            if (isAndroidApp) {
+              const minutes = Math.round(interval / 60);
+              if ([5, 10, 15, 30, 60].includes(minutes)) {
+                userSettings.update((s) => ({
+                  ...s,
+                  notifyIntervalMinutes: minutes,
+                }));
+              }
+            }
+          }
+        })
+        .catch((e) => {
+          console.error("Failed to load sync interval", e);
+        });
+
+      getNightSleepConfig()
+        .then((config) => {
+          if (config) {
+            disableSyncAtNight = config.enabled;
+            disableSyncAtNightStart = config.startHour;
+            disableSyncAtNightEnd = config.endHour;
+            if (isAndroidApp) {
               userSettings.update((s) => ({
                 ...s,
-                notifyIntervalMinutes: minutes,
+                notifyNightSleep: config.enabled === true,
+                notifyNightSleepStart: config.startHour,
+                notifyNightSleepEnd: config.endHour,
               }));
             }
           }
-        }
-      })
-      .catch((e) => {
-        console.error("Failed to load sync interval", e);
-      });
+        })
+        .catch((e) => {
+          console.error("Failed to load night sleep config", e);
+        });
 
-    getNightSleepConfig()
-      .then((config) => {
-        if (config) {
-          disableSyncAtNight = config.enabled;
-          disableSyncAtNightStart = config.startHour;
-          disableSyncAtNightEnd = config.endHour;
+      getDisableAllNotifications()
+        .then((disabled) => {
+          disableAllNotifications = disabled;
           if (isAndroidApp) {
             userSettings.update((s) => ({
               ...s,
-              notifyNightSleep: config.enabled === true,
-              notifyNightSleepStart: config.startHour,
-              notifyNightSleepEnd: config.endHour,
+              notifyEnabled: !disabled,
             }));
           }
-        }
-      })
-      .catch((e) => {
-        console.error("Failed to load night sleep config", e);
-      });
-
-    getDisableAllNotifications()
-      .then((disabled) => {
-        disableAllNotifications = disabled;
-        if (isAndroidApp) {
-          userSettings.update((s) => ({
-            ...s,
-            notifyEnabled: !disabled,
-          }));
-        }
-      })
-      .catch((e) => {
-        console.error("Failed to load disable all notifications config", e);
-      });
-
-    if (!isAndroidApp && !isIOSApp) {
-      void getDefaultNotifyAdapter()
-        .permission()
-        .then((permission) => {
-          notifyPermission = permission;
         })
-        .catch(() => {
-          notifyPermission = "unsupported";
+        .catch((e) => {
+          console.error("Failed to load disable all notifications config", e);
         });
-    }
 
-    getDndAccessStatus()
-      .then((granted) => {
-        dndAccessGranted = granted;
-      })
-      .catch((e) => {
-        console.error("Failed to load DND access status", e);
-      });
-
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
-        getDndAccessStatus()
-          .then((granted) => {
-            dndAccessGranted = granted;
+      if (!isAndroidApp && !isIOSApp) {
+        void getDefaultNotifyAdapter()
+          .permission()
+          .then((permission) => {
+            notifyPermission = permission;
           })
-          .catch(() => {});
-        if (!isAndroidApp && !isIOSApp) {
-          void getDefaultNotifyAdapter()
-            .permission()
-            .then((permission) => {
-              notifyPermission = permission;
+          .catch(() => {
+            notifyPermission = "unsupported";
+          });
+      }
+
+      getDndAccessStatus()
+        .then((granted) => {
+          dndAccessGranted = granted;
+        })
+        .catch((e) => {
+          console.error("Failed to load DND access status", e);
+        });
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+          getDndAccessStatus()
+            .then((granted) => {
+              dndAccessGranted = granted;
             })
             .catch(() => {});
+          if (!isAndroidApp && !isIOSApp) {
+            void getDefaultNotifyAdapter()
+              .permission()
+              .then((permission) => {
+                notifyPermission = permission;
+              })
+              .catch(() => {});
+          }
         }
-      }
-    });
+      });
+    }
 
     // Fetch GitHub repo stats (never in the demo: zero network calls).
     if (!demo) {
@@ -601,30 +692,32 @@
       })
       .catch(() => {});
 
-    // Load AI config
-    getAiConfig()
-      .then((config: AiConfig) => {
-        aiApiKey = config.api_key;
-        aiHasKey = config.has_api_key;
-        aiBaseUrl = config.base_url;
-        aiModel = config.model;
-        aiEnabled = config.enabled;
-        aiProvider = config.provider || "openai";
-        aiMode = config.ai_mode ?? "auto";
-        aiUseDataAccess = config.use_data_access ?? true;
-        aiNotesAiCanEdit = config.ai_notes_ai_can_edit ?? true;
-        aiNotesUseInChats = config.ai_notes_use_in_chats ?? true;
-        aiModelOptions = [];
-        aiLoaded = true;
-        // Best-effort: a 404/offline just keeps the static suggestions.
-        if (config.enabled && (config.has_api_key || config.api_key)) {
-          void refreshAiModelOptions();
-        }
-      })
-      .catch((e) => {
-        console.error("Failed to load AI config", e);
-        aiLoaded = true;
-      });
+    // Load AI config only when the provider supports AI.
+    if (features.aiChat) {
+      getAiConfig()
+        .then((config: AiConfig) => {
+          aiApiKey = config.api_key;
+          aiHasKey = config.has_api_key;
+          aiBaseUrl = config.base_url;
+          aiModel = config.model;
+          aiEnabled = config.enabled;
+          aiProvider = config.provider || "openai";
+          aiMode = config.ai_mode ?? "auto";
+          aiUseDataAccess = config.use_data_access ?? true;
+          aiNotesAiCanEdit = config.ai_notes_ai_can_edit ?? true;
+          aiNotesUseInChats = config.ai_notes_use_in_chats ?? true;
+          aiModelOptions = [];
+          aiLoaded = true;
+          // Best-effort: a 404/offline just keeps the static suggestions.
+          if (config.enabled && (config.has_api_key || config.api_key)) {
+            void refreshAiModelOptions();
+          }
+        })
+        .catch((e) => {
+          console.error("Failed to load AI config", e);
+          aiLoaded = true;
+        });
+    }
   });
 
   function goBack() {
@@ -660,7 +753,7 @@
     return [...buildCards(grades, { threshold: 5.5 }).values()];
   })();
 
-  // Two-step reset: first tap arms it, second tap (within 4s) wipes the collection.
+  // Two-step reset: first tap arms it, second tap (within 4s) hides the collection again.
   let resetArmed = $state(false);
   function armOrResetCollection() {
     if (resetArmed) {
@@ -732,6 +825,7 @@
     title: string,
     message: string,
   ) {
+    if (!currentCapabilities().features.notifications) return;
     testingNotification = type;
     notifyTestResult = null;
     try {
@@ -757,11 +851,17 @@
         notifyTestResult = {
           ok: false,
           text:
-            result.reason === "permission"
-              ? "Meldingen zijn geblokkeerd. Zet ze aan met de knop hierboven."
-              : result.reason === "unsupported" && isIOSDevice
-                ? "Meldingen worden op iPhone en iPad nog niet ondersteund."
-                : `Melding niet verstuurd (${result.reason ?? "onbekend"}).`,
+            result.reason === "error"
+              ? `Melding niet verstuurd: ${result.error ?? "onbekende fout"}.`
+              : result.reason === "permission"
+                ? notifyPermission === "denied"
+                  ? "Meldingen zijn geblokkeerd. Zet ze aan met de knop hierboven."
+                  : "Meldingen staan nog niet aan. Zet ze aan met de knop hierboven en probeer opnieuw."
+                : result.reason === "unsupported" && isIOSDevice
+                  ? "Meldingen worden op iPhone en iPad nog niet ondersteund."
+                  : result.reason === "unsupported"
+                    ? "Deze omgeving ondersteunt geen meldingen (de meldingsplugin is niet beschikbaar)."
+                    : `Melding niet verstuurd (${result.reason ?? "onbekend"}).`,
         };
       } else {
         notifyTestResult = { ok: true, text: "Testmelding verstuurd." };
@@ -803,6 +903,7 @@
   }
 
   async function requestNotifyPermission() {
+    if (!currentCapabilities().features.notifications) return;
     notifyTestResult = null;
     try {
       const permission = await getDefaultNotifyAdapter().request();
@@ -845,6 +946,7 @@
   }
 
   async function openDndSettings() {
+    if (!currentCapabilities().features.notifications) return;
     try {
       if (dndAccessGranted === true) {
         await triggerDndTest();
@@ -869,6 +971,11 @@
 
   // --- Debug actions ---
   async function loadDebugInfo() {
+    if (
+      !currentCapabilities().features.crossDeviceSync &&
+      !currentCapabilities().features.notifications
+    )
+      return;
     debugLoading = true;
     addLog("info", "Fetching debug info...");
     try {
@@ -887,6 +994,11 @@
   }
 
   async function loadSyncState() {
+    if (
+      !currentCapabilities().features.crossDeviceSync &&
+      !currentCapabilities().features.notifications
+    )
+      return;
     addLog("info", "Fetching sync_state.json...");
     try {
       const result = await getSyncStateDebug();
@@ -910,6 +1022,11 @@
   }
 
   async function doClearState() {
+    if (
+      !currentCapabilities().features.crossDeviceSync &&
+      !currentCapabilities().features.notifications
+    )
+      return;
     addLog("warn", "Clearing sync state...");
     try {
       clearStateResult = await clearSyncState();
@@ -925,6 +1042,11 @@
   }
 
   async function doForceSync() {
+    if (
+      !currentCapabilities().features.crossDeviceSync &&
+      !currentCapabilities().features.notifications
+    )
+      return;
     forceSyncBusy = true;
     addLog("info", "Triggering force sync...");
     try {
@@ -942,6 +1064,7 @@
   }
 
   async function applyInterval() {
+    if (!currentCapabilities().features.notifications) return;
     const clamped = Math.max(900, intervalSeconds); // WorkManager 15-min floor
     addLog(
       "info",
@@ -961,6 +1084,7 @@
   }
 
   async function applyNightSleep() {
+    if (!currentCapabilities().features.notifications) return;
     addLog(
       "info",
       `Setting night sleep to ${disableSyncAtNight} (${disableSyncAtNightStart}-${disableSyncAtNightEnd})...`,
@@ -984,6 +1108,7 @@
   }
 
   async function applyDisableAllNotifications() {
+    if (!currentCapabilities().features.notifications) return;
     addLog(
       "info",
       `Setting disable all notifications to ${disableAllNotifications}...`,
@@ -1001,6 +1126,7 @@
   }
 
   async function doExport() {
+    if (!currentCapabilities().features.exportData) return;
     exportBusy = true;
     exportResult = null;
     addLog("info", "Exporteren gestart...");
@@ -1059,6 +1185,7 @@
   }
 
   async function doExportLog() {
+    if (!currentCapabilities().features.exportData) return;
     logExportBusy = true;
     logExportResult = null;
     addLog("info", "Logbestand exporteren gestart...");
@@ -1090,6 +1217,7 @@
   }
 
   async function doClearLogs() {
+    if (!currentCapabilities().features.exportData) return;
     if (
       !confirm(
         "Weet je zeker dat je alle logbestanden wilt wissen? Oude logs zijn daarna niet meer terug te halen.",
@@ -1121,6 +1249,11 @@
   }
 
   async function pickDownloadDir() {
+    if (
+      !currentCapabilities().features.offlineSave &&
+      !currentCapabilities().features.exportData
+    )
+      return;
     pickingDir = true;
     dirError = null;
     try {
@@ -1164,6 +1297,11 @@
   }
 
   function toggleDebug() {
+    if (
+      !currentCapabilities().features.crossDeviceSync &&
+      !currentCapabilities().features.notifications
+    )
+      return;
     debugOpen = !debugOpen;
     if (debugOpen && !debugInfo) loadDebugInfo();
   }
@@ -1174,6 +1312,7 @@
    * `aiModel`: a 404 or an empty list only falls back to the static examples.
    */
   async function refreshAiModelOptions() {
+    if (!currentCapabilities().features.aiChat) return;
     aiModelsLoading = true;
     aiModelsNote = null;
     try {
@@ -1196,6 +1335,7 @@
   }
 
   async function saveAiConfig() {
+    if (!currentCapabilities().features.aiChat) return;
     aiSaving = true;
     try {
       await setAiConfig(
@@ -1219,6 +1359,7 @@
   }
 
   async function testAiConnection() {
+    if (!currentCapabilities().features.aiChat) return;
     aiTesting = true;
     aiTestResult = null;
     try {
@@ -1252,6 +1393,7 @@
 
   /** Probeert één tool-aanroep: alleen bruikbaar met data-toegang en een persoon. */
   async function testAiTools() {
+    if (!currentCapabilities().features.aiChat) return;
     const pid = $personId;
     if (pid == null) {
       aiTestResult = "Log eerst in om tools te testen (persoon-ID ontbreekt).";
@@ -1327,6 +1469,7 @@
   }
 
   async function loadNotes() {
+    if (!currentCapabilities().features.aiChat) return;
     notesLoading = true;
     try {
       applyNotesSnapshot(await getNotes());
@@ -1358,6 +1501,7 @@
   }
 
   async function saveNotesUi() {
+    if (!currentCapabilities().features.aiChat) return;
     notesSaving = true;
     try {
       applyNotesSnapshot(await saveNotes(notesText, notesRevision));
@@ -1376,6 +1520,7 @@
   }
 
   async function toggleNotesHistory() {
+    if (!currentCapabilities().features.aiChat) return;
     notesShowHistory = !notesShowHistory;
     if (notesShowHistory && notesHistory.length === 0) {
       notesHistoryLoading = true;
@@ -1390,6 +1535,7 @@
   }
 
   async function restoreNotesUi(revision: number) {
+    if (!currentCapabilities().features.aiChat) return;
     notesSaving = true;
     try {
       applyNotesSnapshot(await restoreNotesRevision(revision));
@@ -1402,6 +1548,7 @@
   }
 
   async function clearNotesUi() {
+    if (!currentCapabilities().features.aiChat) return;
     if (
       !confirm(
         "Weet je zeker dat je alle notities wilt wissen? Dit kan niet ongedaan worden gemaakt.",
@@ -1421,6 +1568,7 @@
   }
 
   async function clearChatsUi() {
+    if (!currentCapabilities().features.aiChat) return;
     if (
       !confirm(
         "Weet je zeker dat je alle bewaarde gesprekken wilt wissen? Dit kan niet ongedaan worden gemaakt.",
@@ -1438,6 +1586,7 @@
   }
 
   async function loadDiag() {
+    if (!currentCapabilities().features.aiChat) return;
     diagLoading = true;
     try {
       diagEntries = await getAiDiagnostics();
@@ -1459,6 +1608,7 @@
   }
 
   async function clearDiagUi() {
+    if (!currentCapabilities().features.aiChat) return;
     try {
       await clearAiDiagnostics();
       diagEntries = [];
@@ -1469,6 +1619,7 @@
 
   /** Live update while Settings is open (plan 4.6). */
   function onNotesChangedExternally() {
+    if (!currentCapabilities().features.aiChat) return;
     if (notesDirty() || document.activeElement?.id === "aiNotesText") {
       // Never clobber unsaved edits — banner instead.
       notesConflict = true;
@@ -1485,6 +1636,7 @@
   let notesUnlisten: (() => void) | null = null;
 
   onMount(() => {
+    if (!currentCapabilities().features.aiChat) return;
     void loadNotes();
     if (isWeb) {
       const handler = () => onNotesChangedExternally();
@@ -1533,6 +1685,59 @@
       isSync: true,
     },
     {
+      id: "mcp",
+      title: "MCP (AI-agents)",
+      description:
+        "Koppel een AI-agent aan Friday via de ingebouwde MCP-server op dit apparaat.",
+      isMcp: true,
+    },
+    {
+      id: "dashboard",
+      title: "Dashboard",
+      description:
+        "Kies welke blokken je op het dashboard ziet en in welke volgorde.",
+      settings: [],
+    },
+    {
+      id: "widgets",
+      title: "Widgets",
+      description:
+        "Kies wat er op je beginscherm-widgets staat (Android en iPhone). Op Android kun je dit per widget verder aanpassen bij het plaatsen.",
+      settings: [
+        {
+          id: "widgetLessons",
+          label: "Lessen",
+          description: "Eerstvolgende lessen met tijd en lokaal.",
+          type: "toggle",
+        },
+        {
+          id: "widgetHomework",
+          label: "Huiswerk",
+          description: "Openstaand huiswerk dat binnenkort af moet.",
+          type: "toggle",
+        },
+        {
+          id: "widgetTodos",
+          label: "Taken",
+          description: "Je openstaande taken (Te doen) met deadline.",
+          type: "toggle",
+        },
+        {
+          id: "widgetXp",
+          label: "Level en XP",
+          description: "Je huidige level en XP-saldo in de widgetkop.",
+          type: "toggle",
+        },
+        {
+          id: "widgetGrades",
+          label: "Cijfers (alleen geopende)",
+          description:
+            "Toon alleen cijfers die je al geopend hebt als kaart. Verborgen cijfers komen nooit in de widget. Standaard uit.",
+          type: "toggle",
+        },
+      ],
+    },
+    {
       id: "algemeen",
       title: "Algemeen",
       settings: [
@@ -1553,7 +1758,7 @@
           id: "gamesEnabled",
           label: "Spelletjes",
           description:
-            "Toon de Spellen-pagina met Blackjack, Rekensprint, Memory en de speelbeurs. Uit: de spelletjes zijn verborgen; op de Spellen-pagina zelf lees je hoe je ze weer aanzet.",
+            "Toon de Spellen-pagina met Blackjack en de speelbeurs. Uit: de spelletjes zijn verborgen; op de Spellen-pagina zelf lees je hoe je ze weer aanzet.",
           type: "toggle",
         },
       ],
@@ -1659,32 +1864,6 @@
           type: "toggle",
         },
         {
-          id: "revealStyle",
-          label: "Onthul-stijl",
-          description:
-            "Hoe je cijfers opent. Automatisch wisselt per kaart; je zeldzaamheid en XP blijven altijd hetzelfde.",
-          type: "select",
-          options: [
-            { value: "auto", label: "Automatisch (wisselend)" },
-            { value: "tear", label: "Scheuren" },
-            { value: "scratch", label: "Krassen" },
-            { value: "hold", label: "Vasthouden" },
-            { value: "tap", label: "Tikken" },
-            { value: "shake", label: "Schudden" },
-            { value: "dial", label: "Kluis" },
-            { value: "slots", label: "Gokkast" },
-            { value: "crack", label: "Breken" },
-            { value: "flick", label: "Slingeren" },
-          ],
-        },
-        {
-          id: "revealPredict",
-          label: "Voorspel je cijfer",
-          description:
-            "Raad eerst je cijfer. Zit je er dichtbij, dan krijg je een kleine XP-bonus (max. 6 per dag).",
-          type: "toggle",
-        },
-        {
           id: "previewGradeReveal",
           label: "Voorbeeldpakket",
           description:
@@ -1696,7 +1875,7 @@
           id: "resetCardCollection",
           label: "Verzameling resetten",
           description:
-            "Verberg al je cijfers opnieuw en wis je kaarten, XP en prestaties op dit apparaat.",
+            "Verberg al je cijfers opnieuw en wis je kaarten en prestaties op dit apparaat. Je XP blijft behouden.",
           type: "action",
           action: armOrResetCollection,
         },
@@ -2186,8 +2365,9 @@
 
   {#if !isDesktopLayout && mobilePanel === "list"}
     <!-- Mobile: section list (master) -->
-    <nav class="flex-1 overflow-y-auto p-3 space-y-1">
+    <nav class="flex-1 min-h-0 overflow-y-auto p-3 space-y-1">
       {#each navItems as item}
+        {@const icon = sectionIcon(item.id)}
         <button
           onclick={() => selectSection(item.id)}
           class="w-full flex items-center gap-3 px-3 py-3.5 rounded-m3-md transition-all text-left border border-transparent hover:bg-surface-800/60 active:scale-[0.99]"
@@ -2195,7 +2375,9 @@
           <span
             class="text-primary-400 flex items-center justify-center w-8 h-8 rounded-m3-sm bg-primary-500/10 shrink-0"
           >
-            {@html sectionIcon(item.id)}
+            {#if icon}
+              <Icon name={icon} size={16} />
+            {/if}
           </span>
           <span class="flex-1 text-title-small text-gray-100">{item.title}</span
           >
@@ -2223,8 +2405,9 @@
       <aside
         class="hidden md:flex flex-col w-56 shrink-0 border-r border-surface-800/50 bg-surface-900/40 h-full"
       >
-        <nav class="flex-1 py-4 px-2 space-y-1 overflow-y-auto no-scrollbar">
+        <nav class="flex-1 min-h-0 py-4 px-2 space-y-1 overflow-y-auto no-scrollbar">
           {#each navItems as item}
+            {@const icon = sectionIcon(item.id)}
             <button
               onclick={() => selectSection(item.id)}
               class="w-full flex items-center gap-3 px-3 py-2.5 rounded-m3-sm text-label-large transition-all text-left {activeSection ===
@@ -2232,7 +2415,9 @@
                 ? 'bg-primary-container text-on-primary-container'
                 : 'text-gray-400 hover:bg-surface-800 hover:text-gray-200'}"
             >
-              {@html sectionIcon(item.id)}
+              {#if icon}
+                <Icon name={icon} size={16} />
+              {/if}
               <span class="truncate">{item.title}</span>
               {#if item.id === "about" && $updateStatus.status === "available"}
                 <span
@@ -2245,7 +2430,7 @@
         </nav>
       </aside>
 
-      <main class="settings-scroll flex-1 overflow-y-auto">
+      <main class="settings-scroll flex-1 min-h-0 overflow-y-auto">
         <div class="max-w-3xl mx-auto w-full p-6 space-y-10 pb-20">
           <!-- Desktop: active section title -->
           <div class="hidden md:flex items-center justify-between">
@@ -2261,7 +2446,7 @@
           </div>
 
           {#each sections as section, i}
-            {#if (!section.hideOnWeb || !isWeb) && section.id === activeSection}
+            {#if (!section.hideOnWeb || !isWeb) && $capabilities.settingsSections.includes(section.id) && section.id === activeSection}
               <section
                 id="settings-{section.id}"
                 in:fly={{ y: 20, delay: 0 }}
@@ -3514,13 +3699,222 @@
                       </p>
                     {/if}
                   </div>
+                {:else if section.isMcp}
+                  <div class="space-y-4">
+                    <div class="glass p-6 rounded-m3-md border-primary-500/20 space-y-5">
+                      <p class="text-body-medium text-gray-500 leading-relaxed">
+                        De MCP-server is <b class="text-gray-300">ingebouwd in Friday</b>:
+                        zet hem aan en Friday zelf beantwoordt MCP-aanroepen van
+                        je AI-agent op <code>http://127.0.0.1:4721/mcp</code>
+                        (standaard alleen op dit apparaat; toegang via je lokale
+                        netwerk kun je hieronder aanzetten, nooit via internet).
+                        Werkt in de desktop- en mobiele app; de webversie heeft
+                        geen lokale server en kan dit niet aanbieden.
+                      </p>
+
+                      <div class="flex items-center justify-between gap-4">
+                        <div>
+                          <p class="text-title-small text-gray-100">
+                            MCP-server inschakelen
+                          </p>
+                          <p class="text-label-medium text-gray-500 mt-1">
+                            {#if isWeb}
+                              Niet beschikbaar in de webversie — gebruik de
+                              desktop- of mobiele app.
+                            {:else}
+                              Start de ingebouwde server (standaard
+                              127.0.0.1:4721).
+                            {/if}
+                          </p>
+                        </div>
+                        <Switch
+                          checked={$userSettings.mcpEnabled === true}
+                          disabled={isWeb}
+                          onCheckedChange={setMcpEnabled}
+                          ariaLabel="MCP-server inschakelen"
+                        />
+                      </div>
+
+                      <div class="flex items-center justify-between gap-4">
+                        <div>
+                          <p class="text-title-small text-gray-100">
+                            Schrijftoegang voor tools
+                          </p>
+                          <p class="text-label-medium text-gray-500 mt-1">
+                            Sta tools toe die iets wijzigen (bijv. een
+                            afspraak maken of een bericht sturen). Standaard
+                            uit: alleen lezen.
+                          </p>
+                        </div>
+                        <Switch
+                          checked={$userSettings.mcpAllowWrite === true}
+                          disabled={isWeb}
+                          onCheckedChange={(v) =>
+                            userSettings.update((s) => ({
+                              ...s,
+                              mcpAllowWrite: v,
+                            }))}
+                          ariaLabel="Schrijftoegang voor MCP-tools"
+                        />
+                      </div>
+
+                      <div class="space-y-2">
+                        <p class="text-title-small text-gray-100">Token</p>
+                        <div class="flex flex-wrap items-center gap-2">
+                          <code class="min-w-0 flex-1 truncate rounded-m3-sm bg-surface-900 px-3 py-2.5 text-label-large text-gray-200">
+                            {#if $userSettings.mcpToken}
+                              {mcpTokenVisible
+                                ? $userSettings.mcpToken
+                                : "•".repeat(24)}
+                            {:else}
+                              (nog geen token)
+                            {/if}
+                          </code>
+                          {#if $userSettings.mcpToken}
+                            <Button
+                              variant="tonal"
+                              size="sm"
+                              onclick={() =>
+                                (mcpTokenVisible = !mcpTokenVisible)}
+                            >
+                              {mcpTokenVisible ? "Verberg" : "Toon"}
+                            </Button>
+                            <Button
+                              variant="tonal"
+                              size="sm"
+                              onclick={() => {
+                                userSettings.update((s) => ({
+                                  ...s,
+                                  mcpToken: generateMcpToken(),
+                                }));
+                                mcpTokenVisible = true;
+                              }}
+                            >
+                              Vernieuw
+                            </Button>
+                          {:else}
+                            <Button
+                              variant="tonal"
+                              size="sm"
+                              disabled={isWeb}
+                              onclick={() =>
+                                userSettings.update((s) => ({
+                                  ...s,
+                                  mcpToken: generateMcpToken(),
+                                }))}
+                            >
+                              Genereer token
+                            </Button>
+                          {/if}
+                        </div>
+                        <p class="text-label-medium text-gray-500">
+                          Dit token hoort alleen in je MCP-client op dit
+                          apparaat. Friday stuurt het nooit naar Magister of
+                          de web-api.
+                        </p>
+                      </div>
+
+                      <div class="space-y-2">
+                        <div class="flex items-center justify-between gap-3">
+                          <p class="text-title-small text-gray-100">Status</p>
+                          <Button
+                            variant="text"
+                            size="sm"
+                            onclick={refreshMcpStatus}
+                          >
+                            Vernieuw
+                          </Button>
+                        </div>
+                        <p class="text-body-medium text-gray-400 tabular-nums">
+                          {mcpStatus ??
+                            "Nog niet opgehaald — klik op Vernieuw."}
+                        </p>
+                      </div>
+                    </div>
+
+                    <McpLanAccess disabled={isWeb} />
+
+                    <div class="glass p-6 rounded-m3-md border-white/5 space-y-4">
+                      <div>
+                        <p class="text-title-small text-gray-100">
+                          Je MCP-client koppelen
+                        </p>
+                        <p class="text-body-medium text-gray-500 mt-1 leading-relaxed">
+                          Voeg dit toe aan de configuratie van je MCP-client
+                          (bijv. Claude Desktop):
+                        </p>
+                      </div>
+                      <pre
+                        class="overflow-x-auto rounded-m3-sm bg-surface-900 p-3 text-label-medium text-gray-300">{JSON.stringify(
+                        {
+                          mcpServers: {
+                            friday: {
+                              url: "http://127.0.0.1:4721/mcp",
+                              headers: {
+                                Authorization: `Bearer ${$userSettings.mcpToken || "<token>"}`,
+                              },
+                            },
+                          },
+                        },
+                        null,
+                        2,
+                      )}</pre>
+                      <div class="flex items-center gap-2">
+                        <Button
+                          variant="tonal"
+                          size="sm"
+                          disabled={!$userSettings.mcpToken}
+                          onclick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(
+                                JSON.stringify(
+                                  {
+                                    mcpServers: {
+                                      friday: {
+                                        url: "http://127.0.0.1:4721/mcp",
+                                        headers: {
+                                          Authorization: `Bearer ${$userSettings.mcpToken}`,
+                                        },
+                                      },
+                                    },
+                                  },
+                                  null,
+                                  2,
+                                ),
+                              );
+                              mcpCopied = true;
+                              setTimeout(() => (mcpCopied = false), 2000);
+                            } catch {}
+                          }}
+                        >
+                          {mcpCopied ? "Gekopieerd" : "Kopieer configuratie"}
+                        </Button>
+                        <a
+                          href="https://github.com/JPDeerenberg/friday/blob/main/docs/MCP.md"
+                          target="_blank"
+                          rel="noreferrer"
+                          class="text-label-large text-primary-300 underline decoration-primary-300/40 underline-offset-2 hover:text-primary-200"
+                          >Volledige MCP-documentatie</a
+                        >
+                      </div>
+                      <p class="text-label-medium text-gray-500 leading-relaxed">
+                        Alleen-lezen tools werken altijd met een geldig token;
+                        wijzigende tools vereisen hierboven de
+                        schrijftoegang. Verborgen cijfers gaan nooit naar
+                        buiten: alleen cijfers die je zelf als kaart geopend
+                        hebt zijn zichtbaar voor de MCP-client.
+                      </p>
+                    </div>
+                  </div>
+                {:else if section.id === "dashboard"}
+                  <DashboardLayoutEditor />
                 {:else}
                   <div class="space-y-2">
                     {#if section.id === "meldingen"}
                       <SyncHealthCard />
                     {/if}
                     {#each section.settings as setting (setting.id)}
-                      {#if (!setting.hideOnWeb || !isWeb) && (!setting.hideOnAndroid || !isAndroidApp) && (!setting.hideOnIOS || !isIOSDevice) && (!setting.androidOnly || isAndroidApp) && (!setting.desktopOnly || isDesktopApp) && (setting.type !== "action" || !setting.compactFor)}
+                      {#if (!setting.hideOnWeb || !isWeb) && (!setting.hideOnAndroid || !isAndroidApp) && (!setting.hideOnIOS || !isIOSDevice) && (!setting.androidOnly || isAndroidApp) && (!setting.desktopOnly || isDesktopApp) && (setting.type !== "action" || !setting.compactFor) && (setting.id !== "gamesEnabled" || $capabilities.features.games)}
                         <div
                           class="glass p-5 rounded-m3-md border-white/5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-6 transition-all hover:bg-surface-800/40 {setting.type ===
                             'letters-editor' ||
@@ -3644,7 +4038,14 @@
                             <select
                               value={setting.id === "notifyIntervalMinutes"
                                 ? String($userSettings.notifyIntervalMinutes)
-                                : ($userSettings as any)[setting.id]}
+                                : setting.id === "startPage"
+                                  ? startPageOptions.some(
+                                      (option) =>
+                                        option.value === $userSettings.startPage,
+                                    )
+                                    ? $userSettings.startPage
+                                    : (startPageOptions[0]?.value ?? "dashboard")
+                                  : ($userSettings as any)[setting.id]}
                               onchange={(e) =>
                                 updateSetting(
                                   setting.id,
@@ -3652,7 +4053,7 @@
                                 )}
                               class="bg-surface-800 border-none text-gray-200 text-label-medium rounded-m3-sm px-4 py-2.5 outline-none cursor-pointer hover:bg-surface-700 transition-colors shadow-sm"
                             >
-                              {#each setting.options as option}
+                              {#each setting.id === "startPage" ? startPageOptions : setting.options as option}
                                 <option value={option.value}
                                   >{option.label}</option
                                 >
@@ -3961,6 +4362,29 @@
                         {/if}
                       {/if}
                     {/each}
+                    {#if section.id === "meldingen"}
+                      <DesktopNotifier />
+                    {/if}
+                    {#if section.id === "cijfers" && $resetCollectionNotice}
+                      <div
+                        class="glass p-4 rounded-m3-md border-emerald-400/20 flex items-center justify-between gap-3"
+                        role="status"
+                      >
+                        <p
+                          class="text-body-small text-emerald-300 flex items-center gap-2"
+                        >
+                          <Icon name="check-circle" size={14} />
+                          {$resetCollectionNotice}
+                        </p>
+                        <Button
+                          variant="text"
+                          size="sm"
+                          onclick={() => dismissResetCollectionNotice()}
+                        >
+                          Sluiten
+                        </Button>
+                      </div>
+                    {/if}
                     {#if section.id === "meldingen" && notifyTestResult}
                       <p
                         class="text-label-medium px-1 {notifyTestResult.ok
@@ -4497,6 +4921,19 @@
                   </p>
                 {/if}
               </div>
+              <UpdatePrefs />
+              <div
+                class="glass p-6 rounded-m3-md border-white/5 space-y-3 hover:bg-surface-800/40 transition-all"
+              >
+                <div>
+                  <h3 class="text-title-small text-gray-100">Foutlog</h3>
+                  <p class="text-body-small text-gray-400 mt-1 leading-relaxed">
+                    Bij problemen kun je de foutlog kopiëren en naar de
+                    beheerder sturen; er zitten geen wachtwoorden of tokens in.
+                  </p>
+                </div>
+                <ErrorLogButton variant="outlined" size="sm" />
+              </div>
               <div
                 class="glass p-6 rounded-m3-md border-white/5 space-y-4 hover:bg-surface-800/40 transition-all"
               >
@@ -4627,7 +5064,9 @@
                   </div>
                 {/if}
               </div>
-              {@render debugPanel()}
+              {#if $capabilities.features.crossDeviceSync || $capabilities.features.notifications}
+                {@render debugPanel()}
+              {/if}
             </section>
           {/if}
 

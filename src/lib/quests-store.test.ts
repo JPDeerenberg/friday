@@ -41,6 +41,10 @@ globalThis.localStorage = storage as unknown as Storage;
 const { emptyQuestState, earnedXp, walletXp } = await import("./quests.ts");
 const ledger = await import("./xp-ledger.ts");
 
+// Sync disabled for these ledger/migration tests so card XP credits happen
+// immediately (the sync-gate queue is covered in xp-sync-gate.test.ts).
+storage.setItem("friday_sync_settings_v1", JSON.stringify({ enabled: false }));
+
 // Pre-ledger wallet: 120 XP already in friday_quests_v1, no ledger yet.
 const seedNow = new Date();
 storage.setItem(

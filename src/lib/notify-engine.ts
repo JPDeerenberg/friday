@@ -22,6 +22,10 @@ import {
   type NotifySections,
 } from "./notify-diff.ts";
 import type { NotifyAdapter, NotifyPermission } from "./notify-adapters.ts";
+import {
+  isDesktopNotifyServiceActive,
+  readOpenedGradeIdsFromStorage,
+} from "./notify-desktop.ts";
 
 export const NOTIFY_INTERVAL_OPTIONS = [5, 10, 15, 30, 60] as const;
 export const DEFAULT_NOTIFY_INTERVAL_MINUTES = 15;
@@ -37,6 +41,10 @@ export interface NotifyEngineSettings {
   nightSleepEnabled: boolean;
   nightSleepStartHour: number;
   nightSleepEndHour: number;
+  /** Grade reveal setting; fail-closed default is true (hide). */
+  gradeReveal: boolean;
+  /** Opened grade ids when grade reveal is on (from localStorage). */
+  openedGradeIds: number[];
 }
 
 /** Shape of the relevant `userSettings` keys (kept structural for tests). */
@@ -50,6 +58,7 @@ export interface NotificationUserSettings {
   notifyNightSleep?: boolean;
   notifyNightSleepStart?: number;
   notifyNightSleepEnd?: number;
+  gradeReveal?: boolean;
 }
 
 export const DEFAULT_NOTIFY_ENGINE_SETTINGS: NotifyEngineSettings = {
@@ -62,6 +71,8 @@ export const DEFAULT_NOTIFY_ENGINE_SETTINGS: NotifyEngineSettings = {
   nightSleepEnabled: false,
   nightSleepStartHour: 22,
   nightSleepEndHour: 7,
+  gradeReveal: true,
+  openedGradeIds: [],
 };
 
 function clampHour(value: unknown, fallback: number): number {
@@ -82,6 +93,7 @@ function clampInterval(value: unknown): number {
 /** Map the persisted `userSettings` (with defaults) to engine settings. */
 export function notifySettingsFromUserSettings(
   settings: NotificationUserSettings,
+  openedGradeIds?: number[],
 ): NotifyEngineSettings {
   return {
     enabled: settings.notifyEnabled !== false,
@@ -93,6 +105,9 @@ export function notifySettingsFromUserSettings(
     nightSleepEnabled: settings.notifyNightSleep === true,
     nightSleepStartHour: clampHour(settings.notifyNightSleepStart, 22),
     nightSleepEndHour: clampHour(settings.notifyNightSleepEnd, 7),
+    // Fail closed when the setting is missing/corrupt.
+    gradeReveal: settings.gradeReveal !== false,
+    openedGradeIds: openedGradeIds ?? readOpenedGradeIdsFromStorage(),
   };
 }
 
@@ -101,6 +116,19 @@ export function notifySettingsFromUserSettings(
 const NOTIFY_DB = "friday-notify";
 const NOTIFY_STORE = "state";
 let dbPromise: Promise<IDBPDatabase> | null = null;
+
+/** Close this module's cached IndexedDB connection (full wipe/logout). */
+export async function closeFridayDb(): Promise<void> {
+  const pending = dbPromise;
+  dbPromise = null;
+  if (!pending) return;
+  try {
+    const db = await pending;
+    db?.close();
+  } catch {
+    // Connection already closed/unavailable; nothing to do.
+  }
+}
 
 function notifyDb(): Promise<IDBPDatabase> {
   if (!dbPromise) {
@@ -179,7 +207,8 @@ export type NotifySkipReason =
   | "night-sleep"
   | "permission"
   | "throttled"
-  | "unsupported";
+  | "unsupported"
+  | "service";
 
 export interface NotifyTickResult {
   status: "ok" | "skipped" | "error";
@@ -202,6 +231,11 @@ export interface NotifyEngineDeps {
   isLoggedIn: () => boolean;
   isOffline?: () => boolean;
   isAndroid?: () => boolean;
+  /**
+   * True when the standalone desktop notification service has a fresh
+   * heartbeat (<3 min): it owns seen-state, so the TS engine stands down.
+   */
+  isServiceActive?: () => Promise<boolean> | boolean;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
@@ -321,6 +355,15 @@ export class NotifyEngine {
     const personId = deps.personId();
     if (!personId) return skipped("logged-out");
     if (deps.isOffline?.()) return skipped("offline");
+    // Single-writer rule (N-8): when the background service is healthy it
+    // owns seen-state for every category, so never poll/notify twice.
+    if (deps.isServiceActive) {
+      try {
+        if (await deps.isServiceActive()) return skipped("service");
+      } catch (e) {
+        log("service heartbeat check failed", e);
+      }
+    }
     if (!settings.enabled) return skipped("disabled");
     if (
       isNightSleepActive(
@@ -341,6 +384,13 @@ export class NotifyEngine {
       return skipped("permission");
     }
     if (permission !== "granted") {
+      // Warn-level on purpose: a non-granted desktop permission makes every
+      // tick a silent no-op (no polling, no baseline), which is exactly how
+      // "notifications don't work" used to stay invisible in the logs.
+      log(
+        `meldingen overgeslagen: geen toestemming (${permission})`,
+        permission,
+      );
       return skipped("permission", { permission });
     }
 
@@ -398,7 +448,40 @@ export class NotifyEngine {
       };
     }
 
-    const diff = diffNotify(previous, sections, now);
+    const diff = diffNotify(previous, sections, now, {
+      gradeReveal: settings.gradeReveal !== false,
+      openedGradeIds: settings.openedGradeIds ?? [],
+    });
+
+    const events = diff.events.filter((event) => eventEnabled(event, settings));
+    let shown = 0;
+    let showFailures = 0;
+    for (const event of events) {
+      try {
+        const result = await deps.adapter.show(event);
+        if (result.shown) shown++;
+        else {
+          showFailures++;
+          log(
+            `adapter did not show ${event.type}: ${result.reason ?? "unknown"}` +
+              (result.error ? ` (${result.error})` : ""),
+            result.error ?? result.reason,
+          );
+        }
+      } catch (e) {
+        showFailures++;
+        log(`could not show ${event.type}`, e);
+      }
+    }
+    if (showFailures > 0) {
+      log(
+        `${showFailures}/${events.length} meldingen niet getoond`,
+        showFailures,
+      );
+    }
+
+    // Persist the baseline only after delivery was attempted, so a failed
+    // show (or a crash mid-loop) does not silently swallow the events.
     try {
       if (deps.saveState) await deps.saveState(personId, diff.state);
       else await saveNotifyState(personId, diff.state);
@@ -406,27 +489,12 @@ export class NotifyEngine {
       log("seen-state write failed", e);
       return {
         status: "error",
-        events: diff.events,
-        shown: 0,
+        events,
+        shown,
         failedSections,
         baseline: !previous,
         error: String(e),
       };
-    }
-
-    const events = diff.events.filter((event) => eventEnabled(event, settings));
-    let shown = 0;
-    for (const event of events) {
-      try {
-        const result = await deps.adapter.show(event);
-        if (result.shown) shown++;
-        else
-          log(
-            `adapter did not show ${event.type}: ${result.reason ?? "unknown"}`,
-          );
-      } catch (e) {
-        log(`could not show ${event.type}`, e);
-      }
     }
 
     return {
@@ -484,6 +552,7 @@ export interface LiveEngineOptions {
   isLoggedIn: () => boolean;
   isOffline?: () => boolean;
   isAndroid?: () => boolean;
+  isServiceActive?: () => Promise<boolean> | boolean;
   now?: () => number;
 }
 
@@ -499,6 +568,7 @@ export function createLiveNotifyEngine(
       isLoggedIn: opts.isLoggedIn,
       isOffline: opts.isOffline,
       isAndroid: opts.isAndroid,
+      isServiceActive: opts.isServiceActive ?? isDesktopNotifyServiceActive,
       now: opts.now,
     },
     settings,

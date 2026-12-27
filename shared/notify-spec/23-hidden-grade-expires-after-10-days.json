@@ -1,0 +1,54 @@
+{
+  "name": "23-hidden-grade-expires-after-10-days",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 1,
+    "grades": [],
+    "missingGrades": {
+      "1": 1795694399999
+    },
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "grades": [
+      {
+        "CijferId": 1,
+        "CijferStr": "9,1",
+        "CijferKolom": {
+          "KolomOmschrijving": "toets 1"
+        },
+        "Vak": {
+          "Omschrijving": "Wiskunde",
+          "Afkorting": "WI"
+        }
+      }
+    ]
+  },
+  "options": {
+    "gradeReveal": false
+  },
+  "expected": {
+    "events": [
+      {
+        "type": "grade",
+        "page": "grades",
+        "id": "1",
+        "title": "Nieuw cijfer",
+        "body": "Wiskunde: 9,1",
+        "relevance": 15
+      }
+    ],
+    "state": {
+      "version": 1,
+      "grades": [
+        {
+          "CijferId": 1
+        }
+      ],
+      "calendarSyncedAt": 1796554800000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

@@ -1,0 +1,122 @@
+{
+  "items": [
+    {
+      "links": [
+        {
+          "id": 9001,
+          "rel": "self",
+          "type": "resultaten.RGeldendVoortgangsdossierResultaat"
+        }
+      ],
+      "formattedResultaat": "7,5",
+      "isVoldoende": true,
+      "weging": 2,
+      "bijzonderheid": null,
+      "datumInvoerEerstePoging": "2026-11-07T22:20:13",
+      "periode": 2,
+      "toetscode": "T1",
+      "toetssoort": "Proefwerk",
+      "type": "Toetskolom",
+      "omschrijving": "Hoofdstuk 1",
+      "herkansing": "Geen",
+      "isLabel": false,
+      "additionalObjects": {
+        "vaknaam": "Wiskunde B",
+        "resultaatkolom": 44,
+        "vakuuid": "vak-wiskunde-b",
+        "periodeAfkorting": "P2",
+        "toetssoortafkorting": "PW"
+      }
+    },
+    {
+      "links": [{ "id": 9002, "rel": "self" }],
+      "formattedResultaat": "V",
+      "isVoldoende": true,
+      "weging": 0,
+      "isLabel": true,
+      "label": "V",
+      "bijzonderheid": "Vrijstelling",
+      "datumInvoerEerstePoging": "2026-11-08T09:00:00+01:00",
+      "periode": 1,
+      "toetscode": "V1",
+      "type": "Toetskolom",
+      "omschrijving": "Vrijstelling",
+      "herkansing": "Geen",
+      "additionalObjects": {
+        "vaknaam": "Nederlands",
+        "resultaatkolom": 45
+      }
+    },
+    {
+      "links": [{ "id": 9003, "rel": "self" }],
+      "formattedResultaat": "8,1",
+      "isVoldoende": true,
+      "weging": 1,
+      "herkansing": "EenKeerHoogste",
+      "herkansingsnummer": 1,
+      "datumInvoerEerstePoging": "2026-11-01T10:00:00",
+      "datumInvoerHerkansing1": "2026-11-10T10:00:00",
+      "datumInvoerHerkansing2": "2026-11-15T10:00:00",
+      "periode": 2,
+      "toetscode": "H1",
+      "toetssoort": "Herkansing",
+      "type": "DeeltoetsKolom",
+      "omschrijving": "Herkansing H1",
+      "vakkeuze": {
+        "vak": {
+          "UUID": "vak-wiskunde-b",
+          "naam": "Wiskunde B",
+          "afkorting": "wisB"
+        }
+      },
+      "additionalObjects": {
+        "resultaatkolom": "46"
+      }
+    },
+    {
+      "links": [{ "id": 9004, "rel": "self" }],
+      "formattedResultaat": "5,4",
+      "isVoldoende": false,
+      "weging": null,
+      "bijzonderheid": "TeltNietMee",
+      "datumInvoerEerstePoging": "2026-10-15T12:00:00+02:00",
+      "type": "Toetskolom",
+      "omschrijving": "Telt niet mee",
+      "additionalObjects": {
+        "vaknaam": "Frans",
+        "resultaatkolom": 47
+      }
+    },
+    {
+      "links": [{ "id": 9005, "rel": "self" }],
+      "formattedResultaat": "5,0",
+      "isVoldoende": false,
+      "weging": 1,
+      "bijzonderheid": "NietGemaakt",
+      "datumInvoerEerstePoging": "2026-10-20T14:00:00",
+      "type": "Toetskolom",
+      "omschrijving": "Niet gemaakt",
+      "additionalObjects": {
+        "vaknaam": "Scheikunde",
+        "resultaatkolom": 48
+      }
+    },
+    {
+      "formattedResultaat": "6,0"
+    },
+    {
+      "links": [{ "id": 9007, "rel": "self" }],
+      "formattedResultaat": "9,0",
+      "isVoldoende": true,
+      "weging": 1,
+      "bijzonderheid": "OnbekendeBijzonderheid",
+      "datumInvoerEerstePoging": "2026-10-25T09:00:00",
+      "type": "Advieskolom",
+      "omschrijving": "Advies",
+      "additionalObjects": {
+        "vaknaam": "Informatica",
+        "resultaatkolom": 49
+      }
+    }
+  ]
+}
