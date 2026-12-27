@@ -46,6 +46,7 @@ test("tool pack lookup matches the spec", () => {
   assert.strictEqual(packForTool("get_assignments"), "homework");
   assert.strictEqual(packForTool("get_ai_schedule"), "plan");
   assert.strictEqual(packForTool("get_absences"), "info");
+  assert.strictEqual(packForTool("search_everything"), "search");
 });
 
 test("lite tool cap trims whole packs, never core", () => {

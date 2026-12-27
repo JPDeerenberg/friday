@@ -6,6 +6,7 @@
  * *with* a date range (`getSchoolyears(pid, "2013-01-01", today)`); without one
  * Magister answers with the current enrolment only.
  */
+import { todayAmsterdam } from "./ai-time.ts";
 import type { Schoolyear } from "./types.ts";
 
 const dayOf = (iso: string) => (iso ?? "").slice(0, 10);
@@ -21,7 +22,7 @@ export function currentSchoolyear(
   now: Date = new Date(),
 ): Schoolyear | null {
   if (years.length === 0) return null;
-  const today = now.toISOString().slice(0, 10);
+  const today = todayAmsterdam(now);
   const sorted = sortSchoolyears(years);
   return (
     sorted.find((y) => dayOf(y.begin) <= today && today <= dayOf(y.einde)) ?? sorted[0]

@@ -1,0 +1,38 @@
+{
+  "items": [
+    {
+      "links": [{ "id": 9101, "rel": "self" }],
+      "formattedResultaat": "8,0",
+      "isVoldoende": true,
+      "weging": 1,
+      "examenWeging": 3,
+      "datumInvoerEerstePoging": "2026-05-12T13:30:00+02:00",
+      "periode": 4,
+      "toetscode": "CE-NE",
+      "toetssoort": "Centraal examen",
+      "type": "Toetskolom",
+      "omschrijving": "Centraal examen Nederlands",
+      "herkansing": "Geen",
+      "additionalObjects": {
+        "vaknaam": "Nederlands",
+        "resultaatkolom": 61
+      }
+    },
+    {
+      "links": [{ "id": 9102, "rel": "self" }],
+      "formattedResultaat": "6,4",
+      "isVoldoende": true,
+      "weging": 2,
+      "examenWeging": 2,
+      "datumInvoerEerstePoging": "2026-05-15T13:30:00+02:00",
+      "periode": 4,
+      "toetscode": "CE-WI",
+      "type": "SEGemiddeldeKolom",
+      "omschrijving": "SE gemiddelde",
+      "additionalObjects": {
+        "vaknaam": "Wiskunde B",
+        "resultaatkolom": 62
+      }
+    }
+  ]
+}

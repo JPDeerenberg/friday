@@ -143,6 +143,7 @@ test("grades: only unseen ids notify; texts match Android", () => {
     previous,
     { grades: [grade(1), grade(2, "9,1")] },
     NOW,
+    { gradeReveal: false },
   );
   assert.equal(result.events.length, 1);
   assert.equal(result.events[0].type, "grade");
@@ -153,6 +154,7 @@ test("grades: only unseen ids notify; texts match Android", () => {
     baselineWith({ grades: [grade(1)] }),
     { grades: [grade(1), grade(2, "9,1"), grade(3, "4,0")] },
     NOW,
+    { gradeReveal: false },
   );
   assert.equal(batch.events[0].title, "2 nieuwe cijfers");
   assert.equal(batch.events[0].body, "Laatste: Wiskunde (9,1)");
@@ -347,7 +349,8 @@ test("a partial first run records only the fetched sections", () => {
   );
   assert.equal(result.events.length, 0);
   assert.deepEqual(result.state.messages, undefined);
-  assert.deepEqual(result.state.grades, [grade(1)]);
+  // Persisted baseline strips grade values/course detail (N-10).
+  assert.deepEqual(result.state.grades, [{ CijferId: 1 }]);
   assert.equal(result.state.calendarSyncedAt, undefined);
 });
 

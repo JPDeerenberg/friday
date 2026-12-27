@@ -245,7 +245,26 @@ export function toggleShowcase(id: number): void {
   });
 }
 
-/** Forget everything: all grades are hidden again and the collection is empty. */
+/** Dutch note shown after a collection reset: XP already earned is kept. */
+export const RESET_COLLECTION_NOTE = "Je XP blijft behouden";
+
+/**
+ * Last reset notice for the UI (null until a reset happened; a component can
+ * render it as a short snackbar/note and dismiss it). The ledger entries
+ * `card:<id>` are permanent tombstones and are never touched by a reset.
+ */
+export const resetCollectionNotice = writable<string | null>(null);
+
+export function dismissResetCollectionNotice(): void {
+  resetCollectionNotice.set(null);
+}
+
+/**
+ * Hide every grade again and empty the visible collection (opened, tally,
+ * achievements, showcase). Credited card XP lives in the append-only ledger
+ * (`card:<id>`) and is deliberately kept: re-opening the same grades can
+ * never farm XP again, and the UI note says "Je XP blijft behouden".
+ */
 export function resetCollection(): void {
   gradeRevealState.set({
     opened: [],
@@ -253,6 +272,7 @@ export function resetCollection(): void {
     showcase: [],
     tally: emptyTally(),
   });
+  resetCollectionNotice.set(RESET_COLLECTION_NOTE);
 }
 
 export function getGradeRevealState(): GradeRevealState {

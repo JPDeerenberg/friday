@@ -16,6 +16,11 @@
 
 import type { IconName } from "#lib/icons.ts";
 import { earnedOf, walletOf, type LedgerEntry } from "./xp-ledger.ts";
+import {
+  trustedDayKey,
+  trustedSeasonKey,
+  trustedWeekKey,
+} from "./trusted-time.ts";
 
 export type QuestEvent =
   | "app_open"
@@ -262,23 +267,36 @@ export const SEEN_MAX_AGE_DAYS = 400;
 // ---------------------------------------------------------------- keys
 
 const pad = (n: number) => String(n).padStart(2, "0");
-export const dayKey = (d: Date) =>
-  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
-/** ISO week key "2026-W46" (weeks start on Monday). */
+/**
+ * Quest day/week/season keys always use the Europe/Amsterdam calendar, via
+ * the trusted-time helpers (same Intl-based clock as `ai-time.ts`). Before
+ * this they used device-local getters, so a phone in another timezone rolled
+ * missions over at a different moment than the Dutch school day.
+ */
+export const dayKey = (d: Date): string => trustedDayKey(d.getTime());
+
+/** ISO week key "2026-W46" (weeks start on Monday), Amsterdam calendar. */
 export function weekKey(d: Date): string {
-  const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
-  const dayNum = t.getUTCDay() || 7;
-  t.setUTCDate(t.getUTCDate() + 4 - dayNum);
-  const yearStart = Date.UTC(t.getUTCFullYear(), 0, 1);
-  const week = Math.ceil(((t.getTime() - yearStart) / 86400000 + 1) / 7);
-  return `${t.getUTCFullYear()}-W${pad(week)}`;
+  return trustedWeekKey(d.getTime());
 }
 
-/** School year "2026-2027" (Aug-Jul), same as the card seasons. */
+/** Shift a "YYYY-MM-DD" day key by whole days (pure calendar arithmetic). */
+export function shiftDayKey(day: string, days: number): string {
+  const [y, mo, d] = day.split("-").map(Number);
+  const t = new Date(Date.UTC(y, mo - 1, d) + days * 86400000);
+  return `${t.getUTCFullYear()}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}`;
+}
+
+function weekKeyOfDay(day: string): string {
+  const [y, mo, d] = day.split("-").map(Number);
+  // Noon UTC is always the same Amsterdam calendar date (CET/CEST).
+  return trustedWeekKey(Date.UTC(y, mo - 1, d, 12));
+}
+
+/** School year "2026-2027" (Aug-Jul), same as the card seasons, Amsterdam calendar. */
 export function questSeason(d: Date): string {
-  const start = d.getMonth() + 1 >= 8 ? d.getFullYear() : d.getFullYear() - 1;
-  return `${start}-${start + 1}`;
+  return trustedSeasonKey(d.getTime());
 }
 
 /** Stable key for a homework appointment; the same lesson only ever counts once. */
@@ -399,9 +417,7 @@ function pruneSeen(
       .map(([key]) => key),
   );
 
-  const cutoff = new Date(now);
-  cutoff.setDate(cutoff.getDate() - SEEN_MAX_AGE_DAYS);
-  const cutoffKey = dayKey(cutoff);
+  const cutoffKey = shiftDayKey(dayKey(now), -SEEN_MAX_AGE_DAYS);
   const fresh = entries.filter(
     ([key, day]) =>
       !isPreserved(key) && typeof day === "string" && day >= cutoffKey,
@@ -484,18 +500,19 @@ export function applyQuestEvent(
     const gain = Math.max(0, Math.min(q.xp, room));
     awarded += gain;
     completed.push(q);
+    // The wallet (`state.xp`) is derived from the XP ledger by the store
+    // after a successful appendEntry. This pure reducer only tracks mission
+    // progress and the awarded amount so it can never mint unbacked XP.
     s = daily
       ? {
           ...s,
           dailyDone: [...s.dailyDone, q.id],
           dayXp: s.dayXp + gain,
-          xp: s.xp + gain,
         }
       : {
           ...s,
           weeklyDone: [...s.weeklyDone, q.id],
           weekXp: s.weekXp + gain,
-          xp: s.xp + gain,
         };
     if (daily && !s.activeWeeks.includes(s.week)) {
       s = { ...s, activeWeeks: [...s.activeWeeks, s.week].slice(-60) };
@@ -507,12 +524,12 @@ export function applyQuestEvent(
 /** Consecutive active weeks, counted back from this week (or from last week when this one is still quiet). */
 export function weekStreak(state: QuestState, now: Date): number {
   const active = new Set(state.activeWeeks);
-  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  if (!active.has(weekKey(d))) d.setDate(d.getDate() - 7);
+  let day = dayKey(now);
+  if (!active.has(weekKeyOfDay(day))) day = shiftDayKey(day, -7);
   let n = 0;
-  while (active.has(weekKey(d)) && n < 60) {
+  while (active.has(weekKeyOfDay(day)) && n < 60) {
     n++;
-    d.setDate(d.getDate() - 7);
+    day = shiftDayKey(day, -7);
   }
   return n;
 }

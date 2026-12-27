@@ -24,6 +24,8 @@
   import { describeDownload } from "#lib/attachments.ts";
   import { openExternalUrl } from "#lib/bron-actions.ts";
   import { formatBytes } from "#lib/assignments.ts";
+  import { capabilities } from "#lib/provider.ts";
+  import { attachmentsAvailable } from "#lib/capability-ui.ts";
   import type {
     Contact,
     Message,
@@ -48,6 +50,8 @@
   let loadingMessages = $state(false);
   let loadingDetail = $state(false);
   let showCompose = $state(false);
+  const writesEnabled = $derived($capabilities.features.writes);
+  const attachmentsEnabled = $derived(attachmentsAvailable($capabilities));
 
   let panel = $state<"list" | "detail">("list");
 
@@ -203,7 +207,7 @@
       const link = msg.links?.self?.href ?? "";
       if (link) {
         selectedMessage = await getMessageDetail(link);
-        if (!msg.isGelezen) {
+        if (!msg.isGelezen && writesEnabled) {
           // Offline kan dit mislukken; het bericht zelf blijft dan gewoon staan.
           try {
             await markMessagesAsRead([msg.id], true);
@@ -219,12 +223,22 @@
       selectedMessage = msg;
     }
     loadingDetail = false;
-    if (selectedMessage) await loadAttachments(selectedMessage, msg);
+    if (selectedMessage && attachmentsEnabled) {
+      await loadAttachments(selectedMessage, msg);
+    } else {
+      messageAttachments = [];
+      attachmentsError = null;
+      attachmentsLoading = false;
+    }
   }
 
   async function loadAttachments(msg: Message, fallback?: Message) {
     messageAttachments = [];
     attachmentsError = null;
+    if (!attachmentsEnabled) {
+      attachmentsLoading = false;
+      return;
+    }
     // The detail response normally carries the link, but fall back to the list
     // item's link (same fallback Discipulus uses).
     const href = msg.links?.bijlagen?.href ?? fallback?.links?.bijlagen?.href;
@@ -248,6 +262,7 @@
   }
 
   async function downloadAttachment(attachment: MessageAttachment) {
+    if (!attachmentsEnabled) return;
     if (downloadingAttachment) return;
     if (!attachment.downloadUrl) {
       alert("Deze bijlage heeft geen downloadlink.");
@@ -283,6 +298,7 @@
   }
 
   async function doSearchContacts() {
+    if (!writesEnabled) return;
     if (composeQuery.length < 2) {
       composeContacts = [];
       return;
@@ -300,6 +316,7 @@
   }
 
   async function onComposeFilesPicked(event: Event) {
+    if (!writesEnabled) return;
     const input = event.currentTarget as HTMLInputElement;
     const files = Array.from(input.files ?? []);
     if (files.length === 0) return;
@@ -326,6 +343,7 @@
   }
 
   async function doSend() {
+    if (!writesEnabled) return;
     if (
       composeRecipients.length === 0 ||
       !composeSubject.trim() ||
@@ -360,6 +378,7 @@
   }
 
   function replyToMessage() {
+    if (!writesEnabled) return;
     if (!selectedMessage) return;
     composeError = null;
     composeAttachments = [];
@@ -371,7 +390,9 @@
   }
 
   function formatDate(iso: string): string {
+    if (!iso) return "—";
     const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "—";
     const today = new Date();
     if (d.toDateString() === today.toDateString())
       return d.toLocaleTimeString("nl-NL", {
@@ -485,20 +506,22 @@
       class="hidden md:flex flex-col w-52 bg-surface-900/50 border-r border-surface-700/20 shrink-0"
     >
       <div class="p-3 border-b border-surface-700/20 flex items-center gap-2">
-        <Button onclick={() => (showCompose = true)} class="flex-1">
-          <svg
-            class="w-4 h-4"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="3"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M12 5v14M5 12h14" />
-          </svg>
-          Nieuw
-        </Button>
+        {#if writesEnabled}
+          <Button onclick={() => (showCompose = true)} class="flex-1">
+            <svg
+              class="w-4 h-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="3"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+            Nieuw
+          </Button>
+        {/if}
         <IconButton
           onclick={refresh}
           disabled={refreshing}
@@ -624,22 +647,24 @@
                 /><path d="M21 3v5h-5" />
               </svg>
             </IconButton>
-            <IconButton
-              onclick={() => (showCompose = true)}
-              aria-label="Nieuw bericht"
-            >
-              <svg
-                class="w-5 h-5"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
+            {#if writesEnabled}
+              <IconButton
+                onclick={() => (showCompose = true)}
+                aria-label="Nieuw bericht"
               >
-                <path
-                  d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"
-                /><path d="m15 5 4 4" />
-              </svg>
-            </IconButton>
+                <svg
+                  class="w-5 h-5"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.5"
+                >
+                  <path
+                    d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"
+                  /><path d="m15 5 4 4" />
+                </svg>
+              </IconButton>
+            {/if}
           </div>
         {/if}
       </div>
@@ -709,6 +734,15 @@
           </IconButton>
         {/if}
       </div>
+
+      {#if !writesEnabled}
+        <div
+          class="px-3 py-2 text-label-small text-gray-400 bg-primary-500/5 border-b border-primary-500/10"
+          role="status"
+        >
+          Alleen lezen — berichten bewerken of versturen is niet beschikbaar.
+        </div>
+      {/if}
 
       <!-- Filter chips -->
       <div
@@ -909,24 +943,30 @@
             </div>
           {/if}
 
-          {@render attachmentsBlock()}
+          {#if attachmentsEnabled}
+            {@render attachmentsBlock()}
+          {/if}
 
-          <div class="pt-4 border-t border-surface-800/50 flex flex-wrap gap-2">
-            <Button variant="filled" onclick={replyToMessage} class="px-5">
-              <svg
-                class="w-4 h-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <path d="m9 17-5-5 5-5m10 5H5" />
-              </svg>
-              Beantwoord
-            </Button>
-          </div>
+          {#if writesEnabled}
+            <div
+              class="pt-4 border-t border-surface-800/50 flex flex-wrap gap-2"
+            >
+              <Button variant="filled" onclick={replyToMessage} class="px-5">
+                <svg
+                  class="w-4 h-4"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="m9 17-5-5 5-5m10 5H5" />
+                </svg>
+                Beantwoord
+              </Button>
+            </div>
+          {/if}
         </div>
       {:else}
         <div
@@ -1020,22 +1060,26 @@
               <p class="text-body-medium text-gray-600">Geen berichtinhoud</p>
             {/if}
 
-            {@render attachmentsBlock()}
+            {#if attachmentsEnabled}
+              {@render attachmentsBlock()}
+            {/if}
 
-            <Button variant="filled" onclick={replyToMessage} class="w-full">
-              <svg
-                class="w-4 h-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <path d="m9 17-5-5 5-5m10 5H5" />
-              </svg>
-              Beantwoorden
-            </Button>
+            {#if writesEnabled}
+              <Button variant="filled" onclick={replyToMessage} class="w-full">
+                <svg
+                  class="w-4 h-4"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="m9 17-5-5 5-5m10 5H5" />
+                </svg>
+                Beantwoorden
+              </Button>
+            {/if}
           </div>
         {/if}
       </div>
@@ -1044,7 +1088,7 @@
 </div>
 
 <!-- ====== COMPOSE MODAL ====== -->
-{#if showCompose}
+{#if showCompose && writesEnabled}
   <div
     class="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-end md:items-center justify-center p-0 md:p-4"
   >

@@ -8,9 +8,23 @@ description = "Stateless Friday web API: password login, token refresh, Tier-A M
 name = "web-api"
 path = "src/main.rs"
 
+[features]
+# Off by default until Stage 7 (plan v5 §1/§7). `somtoday-mock` links the local
+# Somtoday mock for rehearsals and must never ship in release builds.
+default = []
+somtoday = ["dep:somtoday-core"]
+# Somtoday test mode (Stage 4): probe routes, additionally gated at runtime by
+# env `SOMTODAY_PROBE=1`. Test/dev builds only; never enabled by default and
+# removed from release builds in Stage 7.
+somtoday-probe = ["somtoday"]
+somtoday-mock = ["somtoday", "somtoday-core/mock"]
+
 [dependencies]
 # Shared protocol logic (auth flow, TLS, tokens, jsparser, cookies).
 magister-core = { path = "../magister-core" }
+# Somtoday protocol core (OAuth/PKCE, web form login, GET client, optional
+# mock). Only linked with feature `somtoday`.
+somtoday-core = { path = "../somtoday-core", optional = true }
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
 tower = { version = "0.5", features = ["limit"] }

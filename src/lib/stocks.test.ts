@@ -4,7 +4,10 @@ import {
   buyStock,
   costMicroFor,
   DEFAULT_STARTING_CASH_MICRO,
+  DUST_QTY_MICRO,
+  eligibleSellQtyMicro,
   emptyPortfolio,
+  heldQtyMicro,
   isStaleQuote,
   isValidQuoteDate,
   isWhitelistedTicker,
@@ -16,6 +19,8 @@ import {
   portfolioEquityMicro,
   proceedsMicroFor,
   qtyMicroForAmount,
+  sanitizePortfolio,
+  sellAllQtyMicro,
   sellStock,
   STOCK_WHITELIST,
   STALE_QUOTE_MS,
@@ -510,5 +515,55 @@ describe("position summaries and equity", () => {
     const [summary] = positionSummaries(s, { ASML: euro(75) });
     assert.equal(summary.pnlMicro, euro(-250));
     assert.equal(summary.pnlBps, -2500);
+  });
+});
+
+describe("X-5 sell-all, dust and zero-qty cleanup (F10)", () => {
+  it("sell-all uses the exact held quantity and leaves no remainder", () => {
+    // Buy a fractional position from an XP amount (€900 share, €100 budget).
+    const qty = qtyMicroForAmount(euro(100), euro(900));
+    let s = buyOk(
+      emptyPortfolio(euro(10_000)),
+      quote("ASML", 900, DAY1),
+      qty,
+    ).state;
+    assert.equal(heldQtyMicro(s, "ASML"), qty);
+    assert.equal(sellAllQtyMicro(s, "ASML"), qty);
+    assert.equal(eligibleSellQtyMicro(s, "ASML", DAY1), 0);
+    assert.equal(eligibleSellQtyMicro(s, "ASML", DAY2), qty);
+    const r = sellOk(s, quote("ASML", 900, DAY2), sellAllQtyMicro(s, "ASML"));
+    assert.equal(r.state.lots.length, 0);
+    assert.deepEqual(positionSummaries(r.state, { ASML: euro(900) }), []);
+    assert.deepEqual(sanitizePortfolio(r.state).lots, []);
+  });
+
+  it("a partial sale leaving only dust closes the lot instead of leaving a micro-share", () => {
+    const s = buyOk(
+      emptyPortfolio(euro(10_000)),
+      quote("ASML", 100, DAY1),
+      shares(10),
+    ).state;
+    const qty = shares(10) - DUST_QTY_MICRO;
+    const r = sellOk(s, quote("ASML", 110, DAY2), qty);
+    assert.equal(r.state.lots.length, 0);
+    assert.deepEqual(positionSummaries(r.state), []);
+    // No zero-qty rows ever appear from a manually crafted/legacy portfolio.
+    const withZero: PortfolioState = {
+      ...s,
+      lots: [...s.lots, { ...s.lots[0], qtyMicro: 0 }],
+    };
+    assert.equal(positionSummaries(withZero).length, 1);
+    assert.deepEqual(sanitizePortfolio(withZero).lots.length, 1);
+    assert.deepEqual(
+      sanitizePortfolio({
+        cashMicro: euro(100),
+        lots: [
+          { ...s.lots[0], qtyMicro: 0 },
+          { ...s.lots[0], qtyMicro: -5 },
+          s.lots[0],
+        ],
+      }).lots,
+      s.lots,
+    );
   });
 });

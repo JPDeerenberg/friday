@@ -46,6 +46,7 @@ const PACK_SECTIONS: &[(&str, &str)] = &[
     ("notes", "PACK_NOTES"),
     ("reminders", "PACK_REMINDERS"),
     ("info", "PACK_INFO"),
+    ("search", "PACK_SEARCH"),
 ];
 
 /// Lite/core profiles send only these packs.
@@ -234,9 +235,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spec_holds_39_tools() {
+    fn spec_holds_54_tools() {
         let specs = tool_specs();
-        assert_eq!(specs.len(), 39);
+        assert_eq!(specs.len(), 54);
         for t in specs {
             assert!(!t.name.is_empty());
             assert!(!t.description.is_empty());

@@ -12,15 +12,21 @@ import assert from "node:assert";
 
 import {
   addDays,
+  attachMeta,
+  amsterdamOffsetAtLocal,
   currentTimeJson,
   diffDays,
   formatNowBlock,
   getContextWindow,
   isValidDateStr,
+  magisterTimeToAmsterdamIso,
+  metaNow,
   nextSchoolDay,
   nowAmsterdam,
   startOfWeek,
   todayAmsterdam,
+  toAmsterdamIso,
+  toAmsterdamWall,
   weekdayIndex,
 } from "./ai-time.ts";
 
@@ -180,4 +186,81 @@ test("currentTimeJson carries the NOW block plus machine fields", () => {
     end: "2026-10-11",
   });
   assert.match((j["tekst"] as string) ?? "", /^NU: vrijdag 2 oktober 2026/);
+});
+
+// ─── Local offset, DST errors and tool output convention ────────────────────
+
+test("amsterdamOffsetAtLocal handles winter, summer, gap and overlap", () => {
+  assert.strictEqual(amsterdamOffsetAtLocal("2026-12-15T08:30:00"), 60);
+  assert.strictEqual(amsterdamOffsetAtLocal("2026-06-15T08:30:00"), 120);
+  assert.throws(
+    () => amsterdamOffsetAtLocal("2026-03-29T02:30:00"),
+    (e: any) =>
+      e.kind === "gap" &&
+      /bestaat niet/.test(e.message) &&
+      /2026-03-29T03:30:00\+02:00/.test(e.message),
+  );
+  assert.throws(
+    () => amsterdamOffsetAtLocal("2026-10-25T02:30:00"),
+    (e: any) =>
+      e.kind === "ambiguous" &&
+      /komt twee keer voor/.test(e.message) &&
+      /2026-10-25T02:30:00\+02:00/.test(e.message) &&
+      /2026-10-25T02:30:00\+01:00/.test(e.message),
+  );
+});
+
+test("toAmsterdamIso converts naive, Z and offset timestamps", () => {
+  assert.strictEqual(
+    toAmsterdamIso("2026-12-15T08:30:00"),
+    "2026-12-15T08:30:00+01:00",
+  );
+  assert.strictEqual(
+    toAmsterdamIso("2026-06-15T08:30:00"),
+    "2026-06-15T08:30:00+02:00",
+  );
+  assert.strictEqual(
+    toAmsterdamIso("2026-12-15T08:30:00Z"),
+    "2026-12-15T09:30:00+01:00",
+  );
+  assert.strictEqual(
+    toAmsterdamIso("2026-12-15T08:30:00.0000000Z"),
+    "2026-12-15T09:30:00+01:00",
+  );
+  assert.strictEqual(
+    toAmsterdamWall("2026-12-15T08:30:00Z"),
+    "2026-12-15T09:30:00",
+  );
+  assert.throws(() => toAmsterdamIso("volgende week"), /Ongeldige datum/);
+});
+
+test("magisterTimeToAmsterdamIso matches app convention", () => {
+  assert.strictEqual(
+    magisterTimeToAmsterdamIso("2026-12-15T08:30:00"),
+    "2026-12-15T08:30:00+01:00",
+  );
+  assert.strictEqual(
+    magisterTimeToAmsterdamIso("2026-06-15T08:30:00"),
+    "2026-06-15T08:30:00+02:00",
+  );
+  assert.strictEqual(
+    magisterTimeToAmsterdamIso("2026-12-15T08:30:00.0000000Z"),
+    "2026-12-15T09:30:00+01:00",
+  );
+  assert.strictEqual(magisterTimeToAmsterdamIso("nope"), null);
+});
+
+test("metaNow + attachMeta add meta.tz and meta.now", () => {
+  const m = metaNow(new Date("2026-10-02T12:35:00Z"));
+  assert.deepStrictEqual(m, {
+    tz: "Europe/Amsterdam",
+    now: "2026-10-02T14:35:00+02:00",
+  });
+  const obj = attachMeta({ items: [], meta: { total: 0 } }) as any;
+  assert.strictEqual(obj.meta.total, 0);
+  assert.strictEqual(obj.meta.tz, "Europe/Amsterdam");
+  assert.match(obj.meta.now, /^2026-|^20\d\d-/);
+  const arr = attachMeta([1, 2]) as any;
+  assert.strictEqual(arr.count, 2);
+  assert.strictEqual(arr.meta.tz, "Europe/Amsterdam");
 });

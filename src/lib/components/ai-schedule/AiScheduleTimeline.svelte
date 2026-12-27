@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { AiScheduleItem } from "#lib/ai-schedule-types.ts";
   import type { CalendarEvent } from "#lib/types.ts";
+  import { localDateKey } from "#lib/local-date.ts";
   import AiScheduleItemCard from "./AiScheduleItemCard.svelte";
   import MagisterEventGhost from "./MagisterEventGhost.svelte";
   import UpdateScheduleButton from "./UpdateScheduleButton.svelte";
@@ -43,7 +44,7 @@
     for (let i = 0; i < 14; i++) {
       const d = new Date(start);
       d.setDate(start.getDate() + i);
-      const isoDate = d.toISOString().slice(0,10);
+      const isoDate = localDateKey(d);
       const label = d.toLocaleDateString("nl-NL", { weekday: "long", day: "numeric", month: "short" });
       const dayAi = aiItems.filter(a => a.start.slice(0,10) === isoDate || a.end.slice(0,10) === isoDate);
       // Sort by start

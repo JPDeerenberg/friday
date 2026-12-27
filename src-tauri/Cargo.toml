@@ -1,6 +1,7 @@
 [package]
 name = "friday"
-version = "2.26.0"
+default-run = "friday"
+version = "2.29.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -44,6 +45,14 @@ tauri = { version = "2", features = ["tray-icon"] }
 # existing `crate::auth::` / `crate::tls::` / `crate::client::TokenSet`
 # path keeps working unchanged.
 magister-core = { path = "../crates/magister-core" }
+# Tauri-free auth/session/client core (OS keyring, token persistence, refresh
+# lock, lock-free GET helpers). Re-exported by src/client.rs and
+# src/secure_store.rs so every existing crate::client/secure_store path works.
+friday-auth = { path = "../crates/friday-auth" }
+# Somtoday protocol core (OAuth/PKCE, web login form loop, GET client, optional
+# local mock). Off by default: only linked with `--features somtoday` (and
+# `somtoday-mock` never ships in release builds). See plan v5 §7 Stage 2.
+somtoday-core = { path = "../crates/somtoday-core", optional = true }
 log = "0.4"
 tauri-plugin-log = "2"
 tauri-plugin-opener = "2"
@@ -131,6 +140,14 @@ devtools = ["tauri-plugin-mcp-bridge"]
 # Friday MCP server core (src-tauri/src/mcp/): std-only protocol/auth/filter
 # code, compiled only on request. Default builds are unchanged.
 mcp = []
+# Somtoday desktop login/session support. Off by default until Stage 7;
+# release builds must not enable it without the plan's explicit rollout.
+somtoday = ["dep:somtoday-core"]
+# Somtoday test mode (Stage 4): desktop probe commands and UI. Test/dev builds
+# only; remove from release builds in Stage 7 (never enabled by default).
+somtoday-probe = ["somtoday"]
+# Local mock for Somtoday rehearsals (`SOMTODAY_MOCK_URL`). Never in release.
+somtoday-mock = ["somtoday", "somtoday-core/mock"]
 
 [profile.dev]
 debug = "line-tables-only"

@@ -1,61 +1,53 @@
 <script lang="ts">
   /**
-   * Spellen: Dutch hub for Blackjack, Rekensprint, Memory and the paper
-   * stock market ("Beurs"). Pure game/trading logic lives in
-   * `#lib/games/*`, `#lib/stocks.ts`; this page owns only UI state and the
-   * localStorage persistence for daily game XP and the portfolio.
-   * XP only ever leaves through `awardXp(awardGameXp(...).awarded)`.
+   * Spellen: Dutch hub for Blackjack and the paper stock market ("Beurs").
+   * Pure game/trading logic lives in `#lib/games/*`, `#lib/stocks.ts`; the
+   * portfolio is derived from synced append-only trade events in
+   * `#lib/stocks-store.ts` and every XP change goes through the quests ledger.
+   * This page owns only UI state, the quotes cache and the one-time legacy
+   * fake-cash -> XP migration marker.
    */
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import Button from "#lib/components/Button.svelte";
+  import Chip from "#lib/components/Chip.svelte";
+  import Icon from "#lib/components/Icon.svelte";
   import BlackjackCard from "#lib/components/BlackjackCard.svelte";
   import { currentPage, userSettings } from "#lib/stores.ts";
   import { awardXp, quests } from "#lib/quests-store.ts";
+  import { isDemoMode } from "#lib/demo-mode.ts";
   import {
-    awardGameXp,
-    GAME_DAILY_CAPS,
-    type GameId,
-  } from "#lib/games/shared.ts";
-  import {
-    answerRekenQuestion,
-    createRekenState,
-    finishReken,
-    rekenRawXp,
-    type RekenState,
-  } from "#lib/games/reken.ts";
-  import {
-    createMemoryState,
-    flipMemoryCard,
-    isMemoryFinished,
-    memoryRawXp,
-    type MemoryState,
-  } from "#lib/games/memory.ts";
+    getMotionMode,
+    prefersReducedMotion,
+    springIn,
+  } from "#lib/motion.ts";
   import {
     DEFAULT_STARTING_CASH_MICRO,
     MICRO_PER_EURO,
     MICRO_PER_SHARE,
     STOCK_WHITELIST,
-    buyStock,
     emptyPortfolio,
     isStaleQuote,
     isValidQuoteDate,
     latestCloseOnOrBefore,
     positionSummaries,
     qtyMicroForAmount,
-    sellStock,
+    sanitizePortfolio,
+    sellAllQtyMicro,
     type ClosePoint,
     type PortfolioState,
-    type StockLot,
     type StockQuote,
-    type StockRejectReason,
   } from "#lib/stocks.ts";
   import { fetchQuotes } from "#lib/stocks-quotes.ts";
+  import {
+    buyShares,
+    sellShares,
+    stockPortfolio,
+    type StockTradeError,
+  } from "#lib/stocks-store.ts";
 
-  const GAMES_KEY = "friday_games_v1";
   const STOCKS_KEY = "friday_stocks_v1";
-  const REKEN_DURATION_MS = 60_000;
   const BEURS_DISCLAIMER =
-    "Geen echt geld, geen beleggingsadvies. Koersen komen dagelijks automatisch van Stooq (slotkoers van de vorige beursdag); handmatig invoeren kan ook als dat niet lukt.";
+    "Je handelt met je echte Friday-XP — hetzelfde saldo als bij Blackjack en cijferkaarten. Koersen (in euro's) tellen 1-op-1 als XP per aandeel en komen automatisch binnen als slotkoers van de vorige beursdag; handelen kan alleen tegen zo'n opgehaalde koers — zelf een koers invoeren kan niet. Kopen rondt af naar hele XP omhoog, verkopen naar beneden.";
 
   function localTodayKey(date = new Date()): string {
     const year = date.getFullYear();
@@ -78,190 +70,7 @@
     try {
       if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
     } catch {
-      // storage blocked/full: in-memory state still works
-    }
-  }
-
-  function saneCount(value: unknown): number {
-    const n = Number(value);
-    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-  }
-
-  // ---------------------------------------------------------- daily game XP
-
-  interface GamesToday {
-    date: string;
-    reken: number;
-    memory: number;
-  }
-
-  function loadGamesToday(): GamesToday {
-    const today = localTodayKey();
-    try {
-      const raw = readLocal(GAMES_KEY);
-      if (!raw) return { date: today, reken: 0, memory: 0 };
-      const parsed = JSON.parse(raw) as Partial<GamesToday>;
-      if (parsed.date !== today) return { date: today, reken: 0, memory: 0 };
-      return {
-        date: today,
-        reken: saneCount(parsed.reken),
-        memory: saneCount(parsed.memory),
-      };
-    } catch {
-      return { date: today, reken: 0, memory: 0 };
-    }
-  }
-
-  let gamesToday = $state<GamesToday>(loadGamesToday());
-
-  const rekenEarnedToday = $derived(
-    gamesToday.date === localTodayKey() ? gamesToday.reken : 0,
-  );
-  const memoryEarnedToday = $derived(
-    gamesToday.date === localTodayKey() ? gamesToday.memory : 0,
-  );
-
-  /** Award XP for a finished game, honouring the daily caps in shared.ts. */
-  function awardGame(game: GameId, rawXp: number): number {
-    const today = localTodayKey();
-    const base: GamesToday =
-      gamesToday.date === today
-        ? gamesToday
-        : { date: today, reken: 0, memory: 0 };
-    const alreadyToday = base[game];
-    const award = awardGameXp(game, rawXp, alreadyToday);
-    if (award.awarded <= 0) {
-      if (gamesToday.date !== today) gamesToday = base;
-      return 0;
-    }
-    awardXp(award.awarded, { kind: "game_payout", ref: game });
-    gamesToday = { ...base, [game]: alreadyToday + award.awarded };
-    writeLocal(GAMES_KEY, JSON.stringify(gamesToday));
-    return award.awarded;
-  }
-
-  // ----------------------------------------------------------------- reken
-
-  let reken = $state<RekenState | null>(null);
-  let rekenAnswer = $state("");
-  let rekenMessage = $state<string | null>(null);
-  let rekenAwarded = $state(0);
-  let rekenNowMs = $state(Date.now());
-  let rekenInput = $state<HTMLInputElement | null>(null);
-  let rekenTimer: ReturnType<typeof setInterval> | undefined;
-
-  const rekenRemainingSeconds = $derived.by(() => {
-    if (!reken || reken.finishedAtMs !== null) return 0;
-    return Math.max(
-      0,
-      Math.ceil((REKEN_DURATION_MS - (rekenNowMs - reken.startedAtMs)) / 1000),
-    );
-  });
-  const rekenElapsedSeconds = $derived(
-    reken
-      ? Math.max(
-          0,
-          Math.floor(
-            ((reken.finishedAtMs ?? rekenNowMs) - reken.startedAtMs) / 1000,
-          ),
-        )
-      : 0,
-  );
-
-  function stopRekenTimer(): void {
-    if (rekenTimer !== undefined) {
-      clearInterval(rekenTimer);
-      rekenTimer = undefined;
-    }
-  }
-
-  function startRekenTimer(): void {
-    stopRekenTimer();
-    rekenTimer = setInterval(() => {
-      rekenNowMs = Date.now();
-      if (
-        reken &&
-        reken.finishedAtMs === null &&
-        rekenNowMs - reken.startedAtMs >= REKEN_DURATION_MS
-      ) {
-        finishRekenGame();
-      }
-    }, 200);
-  }
-
-  function startReken(): void {
-    const now = Date.now();
-    reken = createRekenState(now >>> 0, now);
-    rekenAnswer = "";
-    rekenMessage = null;
-    rekenAwarded = 0;
-    rekenNowMs = now;
-    startRekenTimer();
-    queueMicrotask(() => rekenInput?.focus());
-  }
-
-  function submitRekenAnswer(): void {
-    if (!reken || reken.finishedAtMs !== null) return;
-    const cleaned = rekenAnswer.trim().replace(/\s/g, "").replace(",", ".");
-    const value = cleaned === "" ? NaN : Number(cleaned);
-    if (!Number.isFinite(value)) {
-      rekenMessage = "Vul een getal in als antwoord.";
-      return;
-    }
-    const correctBefore = reken.correct;
-    reken = answerRekenQuestion(reken, value, Date.now());
-    rekenMessage =
-      reken.correct > correctBefore
-        ? `Goed! Je reeks is nu ${reken.streak}.`
-        : "Fout. Op naar de volgende som!";
-    rekenAnswer = "";
-    queueMicrotask(() => rekenInput?.focus());
-  }
-
-  function finishRekenGame(): void {
-    if (!reken || reken.finishedAtMs !== null) return;
-    const finished = finishReken(reken, Date.now());
-    reken = finished;
-    stopRekenTimer();
-    const raw = rekenRawXp(finished);
-    const awarded = awardGame("reken", raw);
-    rekenAwarded = awarded;
-    rekenMessage =
-      awarded > 0
-        ? `Klaar! Je hebt ${finished.correct} van de ${finished.correct + finished.wrong} goed. +${awarded} XP verdiend.`
-        : raw > 0
-          ? "Klaar! Je daglimiet voor Rekensprint is bereikt, dus er komt geen XP meer bij vandaag."
-          : `Klaar! ${finished.correct} van de ${finished.correct + finished.wrong} goed. Nog geen XP — probeer het opnieuw!`;
-  }
-
-  onDestroy(stopRekenTimer);
-
-  // ---------------------------------------------------------------- memory
-
-  let memory = $state<MemoryState | null>(null);
-  let memoryMessage = $state<string | null>(null);
-  let memoryAwarded = $state(0);
-  let memoryAwardDone = $state(false);
-
-  function startMemory(): void {
-    memory = createMemoryState(undefined, { nowMs: Date.now() });
-    memoryMessage = null;
-    memoryAwarded = 0;
-    memoryAwardDone = false;
-  }
-
-  function flipCard(index: number): void {
-    if (!memory) return;
-    const next = flipMemoryCard(memory, index, Date.now());
-    memory = next;
-    if (isMemoryFinished(next) && !memoryAwardDone) {
-      memoryAwardDone = true;
-      const awarded = awardGame("memory", memoryRawXp(next));
-      memoryAwarded = awarded;
-      memoryMessage =
-        awarded > 0
-          ? `Klaar! Alle paren gevonden in ${next.moves} zetten. +${awarded} XP verdiend.`
-          : `Klaar! Alle paren gevonden in ${next.moves} zetten. Je daglimiet voor Memory is bereikt.`;
+      // storage blocked/full: unsaved state still works this session
     }
   }
 
@@ -270,37 +79,15 @@
   type StoredQuote = ClosePoint & { fetchedAtMs?: number };
 
   interface StoredStocks {
-    portfolio: PortfolioState;
+    /**
+     * Legacy local portfolio (kept only for the one-time fake-cash -> XP
+     * migration and as input for the stocks event-store migration). The live
+     * portfolio is derived from synced trade events in `stocks-store.ts`.
+     */
+    legacyPortfolio: PortfolioState;
     quotes: Record<string, StoredQuote[]>;
-  }
-
-  function sanitizePortfolio(value: unknown): PortfolioState {
-    const fallback = () => emptyPortfolio(DEFAULT_STARTING_CASH_MICRO);
-    if (!value || typeof value !== "object") return fallback();
-    const parsed = value as Partial<PortfolioState>;
-    const cash = parsed.cashMicro;
-    if (typeof cash !== "number" || !Number.isSafeInteger(cash) || cash < 0)
-      return fallback();
-    const lots: StockLot[] = [];
-    if (Array.isArray(parsed.lots)) {
-      for (const lot of parsed.lots) {
-        if (!lot || typeof lot.ticker !== "string") continue;
-        const date = lot.date;
-        if (!isValidQuoteDate(date)) continue;
-        if (!Number.isSafeInteger(lot.qtyMicro) || lot.qtyMicro <= 0) continue;
-        if (!Number.isSafeInteger(lot.priceMicro) || lot.priceMicro <= 0)
-          continue;
-        if (!Number.isSafeInteger(lot.costMicro) || lot.costMicro < 0) continue;
-        lots.push({
-          ticker: lot.ticker,
-          qtyMicro: lot.qtyMicro,
-          priceMicro: lot.priceMicro,
-          costMicro: lot.costMicro,
-          date,
-        });
-      }
-    }
-    return { cashMicro: cash, lots };
+    /** One-time migration marker: fake Beurs-cash converted to real XP. */
+    xpUnified: boolean;
   }
 
   function sanitizeQuotes(value: unknown): Record<string, StoredQuote[]> {
@@ -341,8 +128,9 @@
 
   function defaultStocks(): StoredStocks {
     return {
-      portfolio: emptyPortfolio(DEFAULT_STARTING_CASH_MICRO),
+      legacyPortfolio: emptyPortfolio(DEFAULT_STARTING_CASH_MICRO),
       quotes: {},
+      xpUnified: false,
     };
   }
 
@@ -353,28 +141,90 @@
       const parsed = JSON.parse(raw) as {
         portfolio?: unknown;
         quotes?: unknown;
+        xpUnified?: unknown;
       };
       return {
-        portfolio: sanitizePortfolio(parsed.portfolio),
+        legacyPortfolio: sanitizePortfolio(parsed.portfolio),
         quotes: sanitizeQuotes(parsed.quotes),
+        xpUnified: parsed.xpUnified === true,
       };
     } catch {
       return defaultStocks();
     }
   }
 
-  let stocks = $state<StoredStocks>(loadStocks());
-
-  function updateStocks(next: StoredStocks): void {
-    stocks = next;
-    writeLocal(STOCKS_KEY, JSON.stringify(next));
+  function persistStoredStocks(value: StoredStocks): void {
+    writeLocal(
+      STOCKS_KEY,
+      JSON.stringify({
+        portfolio: value.legacyPortfolio,
+        quotes: value.quotes,
+        xpUnified: value.xpUnified,
+      }),
+    );
   }
 
-  function formatEuro(micro: number): string {
-    return new Intl.NumberFormat("nl-NL", {
-      style: "currency",
-      currency: "EUR",
-    }).format(micro / MICRO_PER_EURO);
+  // One-time XP unification: the Beurs used to keep a separate fake cash
+  // wallet. Trades now spend/award the REAL Friday XP (same ledger as
+  // Blackjack and grade cards), so convert the stored fake cash into real
+  // XP exactly once (kind "migration" counts as earned), then zero it.
+  // Fresh installs get the same 10.000 XP starting stake as before, as XP.
+  //
+  // The grant MUST be idempotent: a fixed entry id makes appendEntry dedupe
+  // it globally (ledger sync merges by id), so a second device, a storage
+  // clear, or a re-login can never mint it again. If the ledger rejects the
+  // append, the flag stays false so the next start retries (X-2: no fallback).
+  function runLegacyXpUnification(initial: StoredStocks): StoredStocks {
+    if (initial.xpUnified) return initial;
+    const grantXp = Math.floor(
+      initial.legacyPortfolio.cashMicro / MICRO_PER_EURO,
+    );
+    let unified = true;
+    if (grantXp > 0 && !isDemoMode()) {
+      unified = awardXp(grantXp, {
+        kind: "migration",
+        ref: "beurs-start",
+        id: "migration:beurs-xp-unification",
+      });
+    }
+    if (!unified) return initial;
+    const next: StoredStocks = {
+      ...initial,
+      xpUnified: true,
+      legacyPortfolio: { ...initial.legacyPortfolio, cashMicro: 0 },
+    };
+    persistStoredStocks(next);
+    return next;
+  }
+
+  const initialStocks = runLegacyXpUnification(loadStocks());
+  let stocks = $state<StoredStocks>(initialStocks);
+
+  function updateStocks(patch: Partial<StoredStocks>): void {
+    stocks = { ...stocks, ...patch };
+    persistStoredStocks(stocks);
+  }
+
+  /** Live portfolio derived by replaying append-only stock trades. */
+  const portfolio = $derived($stockPortfolio);
+
+  /** Real Friday XP balance (micro-XP) — the Beurs wallet IS this balance. */
+  const xpBalanceMicro = $derived(($quests.xp ?? 0) * MICRO_PER_EURO);
+
+  /**
+   * Beurs amounts are XP, not euros: fetched EUR closes are taken 1-op-1 as
+   * XP per share (see BEURS_DISCLAIMER), so the micro math is unchanged —
+   * only the displayed unit is XP. Large totals render without decimals,
+   * per-share prices keep cents precision.
+   */
+  function formatXp(micro: number): string {
+    const value = micro / MICRO_PER_EURO;
+    const decimals = Math.abs(value) >= 10000 ? 0 : 2;
+    const formatted = new Intl.NumberFormat("nl-NL", {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    }).format(value);
+    return `${formatted} XP`;
   }
 
   function formatShares(qtyMicro: number): string {
@@ -389,6 +239,14 @@
       minimumFractionDigits: 1,
       maximumFractionDigits: 1,
     })}%`;
+  }
+
+  function signedPercent(bps: number): string {
+    return `${bps > 0 ? "+" : ""}${formatPercent(bps)}`;
+  }
+
+  function pnlArrow(micro: number): string {
+    return micro > 0 ? "▲" : micro < 0 ? "▼" : "";
   }
 
   function formatDateKey(key: string): string {
@@ -413,6 +271,12 @@
     return micro > 0 ? micro : null;
   }
 
+  /** Micro-euros → a Dutch amount string for the amount input ("100", "182,40"). */
+  function amountInputValue(micro: number): string {
+    const text = (micro / MICRO_PER_EURO).toFixed(2).replace(".", ",");
+    return text.endsWith(",00") ? text.slice(0, -3) : text;
+  }
+
   function withQuote(
     quotes: Record<string, StoredQuote[]>,
     quote: StockQuote & { fetchedAtMs: number },
@@ -429,14 +293,16 @@
     return { ...quotes, [quote.ticker]: list };
   }
 
-  const stockReasonText: Record<StockRejectReason, string> = {
+  const stockReasonText: Record<StockTradeError, string> = {
     "not-whitelisted": "Dit aandeel staat niet op de toegestane lijst.",
-    "invalid-price": "Vul een geldige koers in (meer dan € 0).",
-    "invalid-date": "Vul een geldige datum in.",
-    "stale-quote": "Deze koers is te oud. Voer een nieuwe koers in.",
+    "invalid-price":
+      "Er is geen geldige koers beschikbaar. Vernieuw eerst de koersen.",
+    "invalid-date": "Er is geen geldige koersdatum. Vernieuw eerst de koersen.",
+    "stale-quote": "Deze koers is te oud. Vernieuw eerst de koersen.",
     "invalid-amount": "Vul een geldig bedrag in.",
-    "below-min-position": "Kopen kan vanaf € 50 per keer.",
-    "insufficient-cash": "Niet genoeg speelgeld in kas.",
+    "below-min-position": "Kopen kan vanaf 50 XP per keer.",
+    "insufficient-cash":
+      "Niet genoeg XP. Verdien eerst meer XP met cijfers of Blackjack.",
     "too-many-positions":
       "Je hebt al 5 verschillende aandelen. Verkoop er eerst een.",
     "exceeds-position-limit":
@@ -445,86 +311,147 @@
     "exceeds-holding": "Je hebt niet zoveel van dit aandeel in bezit.",
     "hold-until-next-close":
       "Verkopen kan pas bij een koers van een latere dag dan je aankoop.",
+    "ledger-rejected": "Je XP-saldo bijwerken lukte niet. Probeer het opnieuw.",
+    conflict:
+      "Deze transactie bestaat al met andere gegevens. Vernieuw de koersen en probeer opnieuw.",
   };
 
   let stockTicker = $state(STOCK_WHITELIST[0].ticker);
-  let stockDate = $state(localTodayKey());
-  let stockPrice = $state("");
   let stockAmount = $state("");
+  let tradeKind = $state<"buy" | "sell">("buy");
+  /** Exact share fraction chosen by a sell shortcut (25/50/Alles); null = amount input. */
+  let sellFraction = $state<number | null>(null);
   let stockMessage = $state<string | null>(null);
   let stockError = $state<string | null>(null);
+  let tradePanelEl = $state<HTMLDivElement | null>(null);
 
-  function formQuote(): (StockQuote & { fetchedAtMs: number }) | null {
-    const priceMicro = parseEuroToMicro(stockPrice);
-    if (!priceMicro) {
-      stockError = "Vul een geldige koers in, bijvoorbeeld 182,40.";
+  /**
+   * The only quote a trade may settle at: the latest close actually fetched
+   * from the quote source (stored by refreshLiveQuotes). There is deliberately
+   * NO way to type your own price — that would let anyone buy at 0,01 XP or sell
+   * at an invented high price and farm XP/P&L.
+   */
+  function tradeQuote(): (StockQuote & { fetchedAtMs?: number }) | null {
+    const latest = latestQuoteInfo(stockTicker);
+    if (!latest) {
+      stockError =
+        "Nog geen opgehaalde koers voor dit aandeel. Tik op Vernieuwen om de koersen op te halen.";
       return null;
     }
-    if (!isValidQuoteDate(stockDate)) {
-      stockError = "Vul een geldige datum in.";
-      return null;
-    }
+    const point = (stocks.quotes[stockTicker] ?? []).find(
+      (candidate) => candidate.date === latest.date,
+    );
     return {
       ticker: stockTicker,
-      priceMicro,
-      date: stockDate,
-      fetchedAtMs: Date.now(),
+      priceMicro: latest.closeMicro,
+      date: latest.date,
+      fetchedAtMs: point?.fetchedAtMs,
     };
   }
 
-  function saveQuote(): void {
-    stockMessage = null;
-    stockError = null;
-    const quote = formQuote();
-    if (!quote) return;
-    updateStocks({
-      portfolio: stocks.portfolio,
-      quotes: withQuote(stocks.quotes, quote),
-    });
-    stockMessage = `Koers van ${quote.ticker} (${formatDateKey(quote.date)}) opgeslagen: ${formatEuro(quote.priceMicro)} per aandeel.`;
+  function nextDayKey(key: string): string {
+    const [year, month, day] = key.split("-").map(Number);
+    if (!year || !month || !day) return key;
+    const next = new Date(Date.UTC(year, month - 1, day + 1));
+    return `${next.getUTCFullYear()}-${String(next.getUTCMonth() + 1).padStart(2, "0")}-${String(next.getUTCDate()).padStart(2, "0")}`;
+  }
+
+  function lotsForTicker(ticker: string) {
+    return portfolio.lots.filter((lot) => lot.ticker === ticker);
+  }
+
+  /**
+   * Earliest quote date from which the whole position can be sold. Null when
+   * every lot can settle at today's latest fetched close.
+   */
+  function positionLockedUntil(ticker: string): string | null {
+    const lots = lotsForTicker(ticker);
+    if (lots.length === 0) return null;
+    const latest = latestQuoteInfo(ticker);
+    const total = lots.reduce((sum, lot) => sum + BigInt(lot.qtyMicro), 0n);
+    const eligible = latest
+      ? lots
+          .filter((lot) => lot.date < latest.date)
+          .reduce((sum, lot) => sum + BigInt(lot.qtyMicro), 0n)
+      : 0n;
+    if (eligible >= total) return null;
+    const newest = lots.reduce(
+      (max, lot) => (lot.date > max ? lot.date : max),
+      lots[0].date,
+    );
+    return nextDayKey(newest);
+  }
+
+  function tradeErrorText(reason: StockTradeError): string {
+    if (reason === "hold-until-next-close") {
+      const until = positionLockedUntil(stockTicker);
+      if (until)
+        return `Kan nog niet verkocht worden tot ${formatDateKey(until)} (na een latere slotkoers).`;
+    }
+    return stockReasonText[reason];
   }
 
   function tradeStock(kind: "buy" | "sell"): void {
     stockMessage = null;
     stockError = null;
-    const quote = formQuote();
+    const quote = tradeQuote();
     if (!quote) return;
-    const amountMicro = parseEuroToMicro(stockAmount);
-    if (!amountMicro) {
-      stockError = "Vul een bedrag in euro's in, bijvoorbeeld 100.";
-      return;
-    }
-    const qtyMicro = qtyMicroForAmount(amountMicro, quote.priceMicro);
     const opts = { nowMs: Date.now() };
     if (kind === "buy") {
-      const result = buyStock(stocks.portfolio, quote, qtyMicro, opts);
-      if (!result.ok) {
-        stockError = stockReasonText[result.reason];
+      const amountMicro = parseEuroToMicro(stockAmount);
+      if (!amountMicro) {
+        stockError = "Vul een XP-bedrag in, bijvoorbeeld 100.";
         return;
       }
-      updateStocks({
-        portfolio: result.state,
-        quotes: withQuote(stocks.quotes, quote),
-      });
-      stockMessage = `Gekocht voor ${formatEuro(result.costMicro)}: ${formatShares(result.qtyMicro)} aandelen ${result.ticker}.`;
-    } else {
-      const result = sellStock(stocks.portfolio, quote, qtyMicro, opts);
+      const qtyMicro = qtyMicroForAmount(amountMicro, quote.priceMicro);
+      const result = buyShares(quote, qtyMicro, opts);
       if (!result.ok) {
-        stockError = stockReasonText[result.reason];
+        stockError = tradeErrorText(result.reason);
         return;
       }
-      updateStocks({
-        portfolio: result.state,
-        quotes: withQuote(stocks.quotes, quote),
-      });
-      const pnl =
-        result.pnlMicro > 0
-          ? `winst ${formatEuro(result.pnlMicro)}`
-          : result.pnlMicro < 0
-            ? `verlies ${formatEuro(result.pnlMicro)}`
-            : "geen winst of verlies";
-      stockMessage = `Verkocht voor ${formatEuro(result.proceedsMicro)}: ${formatShares(result.qtyMicro)} aandelen ${result.ticker} (${pnl}).`;
+      stockMessage = `Gekocht voor ${formatXp(result.costMicro)}: ${formatShares(result.trade.qtyMicro)} aandelen ${result.trade.ticker}.`;
+      stockAmount = "";
+      return;
     }
+
+    const position = positions.find((pos) => pos.ticker === stockTicker);
+    let qtyMicro: number;
+    if (sellFraction !== null && position) {
+      qtyMicro =
+        sellFraction >= 1
+          ? sellAllQtyMicro(portfolio, stockTicker)
+          : Math.max(1, Math.floor(position.qtyMicro * sellFraction));
+    } else {
+      const amountMicro = parseEuroToMicro(stockAmount);
+      if (!amountMicro) {
+        stockError = "Vul een XP-bedrag in, of kies 25%, 50% of Alles.";
+        return;
+      }
+      qtyMicro = qtyMicroForAmount(amountMicro, quote.priceMicro);
+      // Typing an amount that covers the whole position behaves like "Alles":
+      // sell the exact held quantity so no dust remains.
+      if (
+        position &&
+        amountMicro >= position.valueMicro &&
+        position.qtyMicro > 0
+      ) {
+        qtyMicro = sellAllQtyMicro(portfolio, stockTicker);
+      }
+    }
+    const result = sellShares(quote, qtyMicro, opts);
+    if (!result.ok) {
+      stockError = tradeErrorText(result.reason);
+      return;
+    }
+    const pnl =
+      result.pnlMicro > 0
+        ? `winst ${formatXp(result.pnlMicro)}`
+        : result.pnlMicro < 0
+          ? `verlies ${formatXp(result.pnlMicro)}`
+          : "geen winst of verlies";
+    stockMessage = `Verkocht voor ${formatXp(result.proceedsMicro)}: ${formatShares(result.qtyMicro)} aandelen ${result.trade.ticker} (${pnl}).`;
+    stockAmount = "";
+    sellFraction = null;
   }
 
   // ------------------------------------------------------- live EOD quotes
@@ -546,7 +473,7 @@
   /** Held tickers + tickers with a stored series + the selected one. */
   function liveQuoteTickers(): string[] {
     const tickers = new Set<string>();
-    for (const lot of stocks.portfolio.lots) tickers.add(lot.ticker);
+    for (const lot of portfolio.lots) tickers.add(lot.ticker);
     for (const ticker of Object.keys(stocks.quotes)) tickers.add(ticker);
     tickers.add(stockTicker);
     return [...tickers];
@@ -560,20 +487,13 @@
       const live = await fetchQuotes(liveQuoteTickers());
       if (live.length === 0) {
         quotesNotice =
-          "Live koersen ophalen is niet gelukt. Je kunt hieronder een koers handmatig invoeren.";
+          "Koersen ophalen is niet gelukt. Probeer het later opnieuw met Vernieuwen.";
         return;
       }
       let nextQuotes = stocks.quotes;
       for (const quote of live) nextQuotes = withQuote(nextQuotes, quote);
-      updateStocks({ portfolio: stocks.portfolio, quotes: nextQuotes });
+      updateStocks({ quotes: nextQuotes });
       quotesUpdatedAtMs = Date.now();
-      const selected = live.find((quote) => quote.ticker === stockTicker);
-      if (selected) {
-        stockDate = selected.date;
-        stockPrice = (selected.priceMicro / MICRO_PER_EURO)
-          .toFixed(2)
-          .replace(".", ",");
-      }
       stockMessage = `Koersen bijgewerkt (${live.length} ${live.length === 1 ? "aandeel" : "aandelen"}).`;
     } finally {
       quotesRefreshing = false;
@@ -597,10 +517,33 @@
     return prices;
   });
 
-  const positions = $derived(positionSummaries(stocks.portfolio, latestPrices));
+  const positions = $derived(positionSummaries(portfolio, latestPrices));
   const totalValueMicro = $derived(
-    stocks.portfolio.cashMicro +
-      positions.reduce((sum, pos) => sum + pos.valueMicro, 0),
+    xpBalanceMicro + positions.reduce((sum, pos) => sum + pos.valueMicro, 0),
+  );
+  const investedMicro = $derived(
+    positions.reduce((sum, pos) => sum + pos.valueMicro, 0),
+  );
+  const totalCostBasisMicro = $derived(
+    positions.reduce((sum, pos) => sum + pos.costBasisMicro, 0),
+  );
+  const totalPnlMicro = $derived(
+    positions.reduce((sum, pos) => sum + pos.pnlMicro, 0),
+  );
+  const totalPnlBps = $derived.by(() =>
+    totalCostBasisMicro > 0
+      ? Number((BigInt(totalPnlMicro) * 10_000n) / BigInt(totalCostBasisMicro))
+      : 0,
+  );
+  const cashPct = $derived(
+    totalValueMicro > 0
+      ? Math.round((xpBalanceMicro / totalValueMicro) * 100)
+      : 0,
+  );
+  const investedPct = $derived(
+    totalValueMicro > 0
+      ? Math.round((investedMicro / totalValueMicro) * 100)
+      : 0,
   );
 
   function latestQuoteInfo(ticker: string): ClosePoint | null {
@@ -616,327 +559,802 @@
     return isStaleQuote(point?.fetchedAtMs, Date.now());
   }
 
+  /** Deduplicated, date-sorted close series for a ticker (last write wins). */
+  function quoteSeries(ticker: string): StoredQuote[] {
+    const byDate = new Map<string, StoredQuote>();
+    for (const point of stocks.quotes[ticker] ?? []) {
+      byDate.set(point.date, point);
+    }
+    return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  /** Latest close vs the close before it (both on/before today), in bps. */
+  function dayChangeBps(ticker: string): number | null {
+    const today = localTodayKey();
+    const series = quoteSeries(ticker).filter((point) => point.date <= today);
+    if (series.length < 2) return null;
+    const latest = series[series.length - 1];
+    const previous = series[series.length - 2];
+    if (previous.closeMicro <= 0) return null;
+    return Number(
+      (BigInt(latest.closeMicro - previous.closeMicro) * 10_000n) /
+        BigInt(previous.closeMicro),
+    );
+  }
+
+  /** Day P&L in micro-euros for a held quantity, or null without a previous close. */
+  function dayPnlMicroFor(ticker: string, qtyMicro: number): number | null {
+    const today = localTodayKey();
+    const series = quoteSeries(ticker).filter((point) => point.date <= today);
+    if (series.length < 2) return null;
+    const latest = series[series.length - 1];
+    const previous = series[series.length - 2];
+    return Number(
+      (BigInt(latest.closeMicro - previous.closeMicro) * BigInt(qtyMicro)) /
+        BigInt(MICRO_PER_SHARE),
+    );
+  }
+
+  const totalDayPnlMicro = $derived.by(() => {
+    let sum = 0;
+    let hasDay = false;
+    for (const pos of positions) {
+      const day = dayPnlMicroFor(pos.ticker, pos.qtyMicro);
+      if (day !== null) {
+        hasDay = true;
+        sum += day;
+      }
+    }
+    return hasDay ? sum : null;
+  });
+
   function stockName(ticker: string): string {
     return (
       STOCK_WHITELIST.find((meta) => meta.ticker === ticker)?.name ?? ticker
     );
   }
 
+  const selectedPosition = $derived(
+    positions.find((pos) => pos.ticker === stockTicker) ?? null,
+  );
+  const selectedLatest = $derived(latestQuoteInfo(stockTicker));
+  const selectedStale = $derived(latestQuoteStale(stockTicker));
+  const selectedDayBps = $derived(dayChangeBps(stockTicker));
+  const selectedLockedUntil = $derived(positionLockedUntil(stockTicker));
+
+  const sparkline = $derived.by(() => {
+    const series = quoteSeries(stockTicker).slice(-60);
+    if (series.length < 2) return null;
+    const width = 100;
+    const height = 36;
+    const pad = 3;
+    const values = series.map((point) => point.closeMicro);
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const range = max - min;
+    const stepX = (width - pad * 2) / (series.length - 1);
+    const pts = series.map((point, index) => {
+      const x = pad + index * stepX;
+      const y =
+        range === 0
+          ? height / 2
+          : pad + (1 - (point.closeMicro - min) / range) * (height - pad * 2);
+      return { date: point.date, closeMicro: point.closeMicro, x, y };
+    });
+    const points = pts
+      .map((pt) => `${pt.x.toFixed(2)},${pt.y.toFixed(2)}`)
+      .join(" ");
+    return {
+      points,
+      area: `${pad},${height - pad} ${points} ${width - pad},${height - pad}`,
+      pts,
+      up: values[values.length - 1] >= values[0],
+      from: series[0].date,
+      to: series[series.length - 1].date,
+    };
+  });
+
+  // Scrub position on the selected-stock chart (pointer/touch drag).
+  let scrubIdx = $state<number | null>(null);
+  const scrubPoint = $derived(
+    scrubIdx !== null && sparkline ? (sparkline.pts[scrubIdx] ?? null) : null,
+  );
+  function onChartPointer(e: PointerEvent): void {
+    if (!sparkline) return;
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = (e.clientX - rect.left) / rect.width;
+    const idx = Math.round(ratio * (sparkline.pts.length - 1));
+    scrubIdx = Math.max(0, Math.min(sparkline.pts.length - 1, idx));
+  }
+
+  // Portfolio allocation donut segments (cash + each position).
+  const ALLOC_COLORS = [
+    "#c4b5fd",
+    "#6ee7b7",
+    "#fcd34d",
+    "#93c5fd",
+    "#f9a8d4",
+    "#fca5a5",
+  ];
+  const allocation = $derived.by(() => {
+    const segs = [
+      {
+        label: "XP in kas",
+        micro: xpBalanceMicro,
+        color: ALLOC_COLORS[0],
+      },
+      ...positions.map((pos, i) => ({
+        label: pos.ticker,
+        micro: pos.valueMicro,
+        color: ALLOC_COLORS[(i + 1) % ALLOC_COLORS.length],
+      })),
+    ].filter((s) => s.micro > 0);
+    const total = Math.max(1, totalValueMicro);
+    const C = 2 * Math.PI * 44;
+    let acc = 0;
+    return segs.map((s) => {
+      const frac = s.micro / total;
+      const seg = {
+        ...s,
+        pct: Math.round(frac * 100),
+        dash: `${Math.max(0, frac * C - 1.5).toFixed(2)} ${(C - Math.max(0, frac * C - 1.5)).toFixed(2)}`,
+        offset: (-acc * C).toFixed(2),
+      };
+      acc += frac;
+      return seg;
+    });
+  });
+
+  // Tiny per-position sparklines for the positions list.
+  const miniSparks = $derived.by(() => {
+    const out: Record<string, { points: string; up: boolean }> = {};
+    for (const pos of positions) {
+      const series = quoteSeries(pos.ticker).slice(-20);
+      if (series.length < 2) continue;
+      const w = 100;
+      const h = 28;
+      const pad = 4;
+      const values = series.map((point) => point.closeMicro);
+      const min = Math.min(...values);
+      const range = Math.max(...values) - min || 1;
+      const pts = series
+        .map((point, index) => {
+          const x = pad + (index * (w - pad * 2)) / (series.length - 1);
+          const y =
+            pad + (1 - (point.closeMicro - min) / range) * (h - pad * 2);
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(" ");
+      out[pos.ticker] = {
+        points: pts,
+        up: values[values.length - 1] >= values[0],
+      };
+    }
+    return out;
+  });
+
+  interface QuickChip {
+    label: string;
+    value: string;
+    fraction?: number;
+  }
+
+  /**
+   * Buy shortcuts are XP amounts; sell shortcuts are exact share fractions
+   * (including "Alles" = the exact held quantity, never amount/price dust).
+   */
+  const quickAmountChips = $derived.by((): QuickChip[] => {
+    if (tradeKind === "buy") {
+      return [
+        { label: "10 XP", value: "10" },
+        { label: "50 XP", value: "50" },
+        { label: "100 XP", value: "100" },
+        { label: "Alles", value: amountInputValue(xpBalanceMicro) },
+      ];
+    }
+    if (!selectedPosition) return [];
+    return [
+      { label: "25%", fraction: 0.25 },
+      { label: "50%", fraction: 0.5 },
+      { label: "Alles", fraction: 1 },
+    ].map((chip) => ({
+      ...chip,
+      value: amountInputValue(
+        Math.floor(selectedPosition.valueMicro * (chip.fraction ?? 1)),
+      ),
+    }));
+  });
+
+  function selectStock(ticker: string): void {
+    stockTicker = ticker;
+    sellFraction = null;
+    stockError = null;
+    stockMessage = null;
+    const calm = prefersReducedMotion() || getMotionMode() === "uit";
+    tradePanelEl?.scrollIntoView({
+      behavior: calm ? "auto" : "smooth",
+      block: "nearest",
+    });
+  }
+
+  // Animated total: count toward the new value and flash up/down on change.
+  let displayedTotalMicro = $state(untrack(() => totalValueMicro));
+  let totalFlash = $state<"up" | "down" | null>(null);
+  let totalAnimatedOnce = false;
+  let totalRaf = 0;
+  let totalFlashTimer: ReturnType<typeof setTimeout> | undefined;
+
+  $effect(() => {
+    const target = totalValueMicro;
+    const from = untrack(() => displayedTotalMicro);
+    if (!totalAnimatedOnce) {
+      totalAnimatedOnce = true;
+      displayedTotalMicro = target;
+      return;
+    }
+    if (from === target) return;
+    if (totalFlashTimer !== undefined) clearTimeout(totalFlashTimer);
+    totalFlash = target > from ? "up" : "down";
+    totalFlashTimer = setTimeout(() => {
+      totalFlash = null;
+    }, 750);
+    if (prefersReducedMotion() || getMotionMode() === "uit") {
+      displayedTotalMicro = target;
+      return;
+    }
+    const started = performance.now();
+    const duration = 480;
+    const step = (now: number) => {
+      const p = Math.min(1, (now - started) / duration);
+      const eased = 1 - Math.pow(1 - p, 3);
+      displayedTotalMicro = Math.round(from + (target - from) * eased);
+      if (p < 1) totalRaf = requestAnimationFrame(step);
+    };
+    totalRaf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(totalRaf);
+  });
+
+  onDestroy(() => {
+    cancelAnimationFrame(totalRaf);
+    if (totalFlashTimer !== undefined) clearTimeout(totalFlashTimer);
+  });
+
   const cardClass =
-    "glass p-5 rounded-m3-md border border-white/5 bg-surface-900/40 space-y-4";
+    "glass p-5 rounded-m3-xl border border-white/5 bg-surface-900/40 space-y-4";
   const fieldClass =
     "w-full bg-surface-800/80 border border-white/10 rounded-m3-xs px-3 py-2.5 text-body-medium text-gray-100 focus:outline-none focus:border-primary-500/50";
   const labelClass = "block text-label-medium text-gray-400 mb-1";
+  const tinyChipClass =
+    "inline-flex items-center gap-1 rounded-m3-sm px-2 py-0.5 text-label-small tabular-nums";
 </script>
 
-<div class="flex flex-col bg-surface-950 min-h-full">
+<div class="flex flex-col bg-surface-950 h-full min-h-0">
   <header
     class="sticky top-0 z-20 border-b border-surface-800/50 bg-surface-950/95 backdrop-blur"
   >
-    <div class="max-w-3xl mx-auto w-full px-4 py-4">
-      <div class="flex items-end justify-between gap-3">
-        <div class="min-w-0">
-          <h1 class="text-title-large text-gray-100">Spellen</h1>
-          <p class="text-body-medium text-gray-500 mt-0.5">
-            Blackjack, Rekensprint, Memory en een speelbeurs — verdien XP zonder
-            huiswerk.
-          </p>
-        </div>
-        <span class="text-label-large text-primary-400 shrink-0 tabular-nums">
+    <div class="max-w-3xl mx-auto w-full px-4 py-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <h1 class="text-title-large text-gray-100">Spellen</h1>
+        <span
+          class="inline-flex items-center rounded-m3-sm bg-primary-500/15 px-2 py-0.5 text-label-medium text-primary-400 tabular-nums"
+        >
           {$quests.xp} XP
         </span>
+        {#if $userSettings.gamesEnabled}
+          <span class="text-label-medium text-gray-500">Blackjack · Beurs</span>
+        {/if}
       </div>
     </div>
   </header>
 
   {#if !$userSettings.gamesEnabled}
-    <main class="flex-1 overflow-y-auto pb-24">
+    <main class="flex-1 min-h-0 overflow-y-auto pb-24">
       <div class="max-w-3xl mx-auto w-full p-4 space-y-4">
         <section class={cardClass} aria-label="Spelletjes staan uit">
           <h2 class="text-title-medium text-gray-100">Spelletjes staan uit</h2>
-          <p class="text-body-medium text-gray-400 leading-relaxed">
-            Je hebt de spelletjes uitgezet, dus Blackjack, Rekensprint, Memory
-            en de speelbeurs zijn verborgen. Zet ze weer aan via Instellingen →
-            Algemeen → Spelletjes.
+          <p class="text-body-small text-gray-400">
+            Zet ze aan bij Instellingen → Algemeen → Spelletjes.
           </p>
-          <Button onclick={() => currentPage.set("settings")}>
+          <Button size="sm" onclick={() => currentPage.set("settings")}>
             Naar Instellingen
           </Button>
         </section>
       </div>
     </main>
   {:else}
-    <main class="flex-1 overflow-y-auto pb-24">
+    <main class="flex-1 min-h-0 overflow-y-auto pb-24">
       <div class="max-w-3xl mx-auto w-full p-4 space-y-4">
         <BlackjackCard />
 
-        <!-- Rekensprint -->
-        <section class={cardClass} aria-label="Rekensprint">
-          <div>
-            <h2 class="text-title-medium text-gray-100">Rekensprint</h2>
-            <p class="text-body-small text-gray-500 mt-1 leading-relaxed">
-              Los in 60 seconden zoveel sommen op als je kunt. Een goede reeks
-              levert extra punten op.
-            </p>
-            <p class="text-label-large text-gray-400 mt-2 tabular-nums">
-              Vandaag verdiend: {rekenEarnedToday} / {GAME_DAILY_CAPS.reken} XP
-            </p>
+        <!-- Beurs -->
+        <section class={cardClass} aria-label="Beurs">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-title-medium text-gray-100">Beurs</h2>
+            <span class={tinyChipClass + " bg-amber-500/15 text-amber-200"}>
+              Speelgeld
+            </span>
           </div>
 
-          {#if !reken}
-            <Button onclick={startReken}>Start rekensprint</Button>
-          {:else if reken.finishedAtMs !== null}
-            <div class="space-y-3">
+          <!-- Portfolio summary -->
+          <div class="space-y-3" in:springIn={{ y: 12 }}>
+            <div
+              class="relative elevation-2 overflow-hidden rounded-m3-xl bg-primary-container text-on-primary-container p-4"
+            >
               <div
-                class="flex flex-wrap gap-x-5 gap-y-1 text-body-medium text-gray-300 tabular-nums"
-              >
-                <span>Score <b class="text-gray-100">{reken.score}</b></span>
-                <span>Goed <b class="text-gray-100">{reken.correct}</b></span>
-                <span>Fout <b class="text-gray-100">{reken.wrong}</b></span>
-                <span>
-                  Beste reeks <b class="text-gray-100">{reken.bestStreak}</b>
-                </span>
-                <span>
-                  Tijd <b class="text-gray-100">{rekenElapsedSeconds}s</b>
-                </span>
-              </div>
-              {#if rekenMessage}
-                <p class="text-body-medium text-primary-400" aria-live="polite">
-                  {rekenMessage}
-                </p>
-              {/if}
-              <Button onclick={startReken}>Opnieuw spelen</Button>
-            </div>
-          {:else}
-            <div class="space-y-3">
+                aria-hidden="true"
+                class="beurs-drift pointer-events-none absolute -right-12 -top-20 h-48 w-48 rounded-full bg-white/15 blur-3xl"
+              ></div>
               <div
-                class="flex flex-wrap gap-x-5 gap-y-1 text-body-medium text-gray-300 tabular-nums"
+                aria-hidden="true"
+                class="beurs-drift2 pointer-events-none absolute -bottom-24 -left-10 h-44 w-44 rounded-full bg-emerald-300/10 blur-3xl"
+              ></div>
+              <div
+                class="relative flex flex-wrap items-start justify-between gap-3"
               >
-                <span>Score <b class="text-gray-100">{reken.score}</b></span>
-                <span>Reeks <b class="text-gray-100">{reken.streak}</b></span>
-                <span>Goed <b class="text-gray-100">{reken.correct}</b></span>
-                <span>Niveau <b class="text-gray-100">{reken.level}</b></span>
-                <span>
-                  Nog <b class="text-gray-100">{rekenRemainingSeconds}s</b>
-                </span>
-              </div>
-              <p class="text-headline-medium text-gray-100 tabular-nums">
-                {reken.current.text} = ?
-              </p>
-              <form
-                class="flex flex-wrap items-center gap-2"
-                onsubmit={(e) => {
-                  e.preventDefault();
-                  submitRekenAnswer();
-                }}
-              >
-                <input
-                  bind:this={rekenInput}
-                  type="text"
-                  inputmode="numeric"
-                  bind:value={rekenAnswer}
-                  placeholder="Antwoord"
-                  aria-label="Antwoord op de som"
-                  class="w-36 bg-surface-800/80 border border-white/10 rounded-m3-xs px-3 py-2.5 text-body-large text-gray-100 tabular-nums focus:outline-none focus:border-primary-500/50"
-                />
-                <Button type="submit">Antwoord geven</Button>
-                <Button variant="text" onclick={finishRekenGame}>
-                  Stop en verzilver
-                </Button>
-              </form>
-              {#if rekenMessage}
-                <p class="text-body-medium text-gray-400" aria-live="polite">
-                  {rekenMessage}
-                </p>
-              {/if}
-            </div>
-          {/if}
-        </section>
-
-        <!-- Memory -->
-        <section class={cardClass} aria-label="Memory">
-          <div>
-            <h2 class="text-title-medium text-gray-100">Memory</h2>
-            <p class="text-body-small text-gray-500 mt-1 leading-relaxed">
-              Vind alle paren. Hoe minder zetten en hoe sneller je klaar bent,
-              hoe meer XP je krijgt.
-            </p>
-            <p class="text-label-large text-gray-400 mt-2 tabular-nums">
-              Vandaag verdiend: {memoryEarnedToday} / {GAME_DAILY_CAPS.memory}
-              XP
-            </p>
-          </div>
-
-          {#if !memory}
-            <Button onclick={startMemory}>Start Memory</Button>
-          {:else}
-            <div class="space-y-3">
-              <p class="text-body-medium text-gray-300 tabular-nums">
-                Zetten <b class="text-gray-100">{memory.moves}</b> · Paren
-                <b class="text-gray-100">
-                  {memory.matchedPairs}/{memory.totalPairs}
-                </b>
-              </p>
-              <div class="grid grid-cols-4 gap-2 max-w-sm">
-                {#each memory.deck as card, index (card.id)}
-                  <button
-                    type="button"
-                    onclick={() => flipCard(index)}
-                    disabled={card.matched}
-                    aria-label={card.faceUp
-                      ? `Kaart met ${card.symbol}`
-                      : `Gesloten kaart ${index + 1}`}
-                    class="aspect-square rounded-m3-md border text-2xl flex items-center justify-center transition-colors {card.matched
-                      ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
-                      : card.faceUp
-                        ? 'bg-surface-700 border-white/20 text-gray-100'
-                        : 'bg-surface-800 border-white/10 text-gray-500 hover:bg-surface-700'}"
+                <div class="min-w-0">
+                  <p class="text-label-medium opacity-80">
+                    Totale waarde in XP
+                  </p>
+                  <p
+                    class="text-headline-medium-em tabular-nums {totalFlash ===
+                    'up'
+                      ? 'beurs-total-up'
+                      : totalFlash === 'down'
+                        ? 'beurs-total-down'
+                        : ''}"
                   >
-                    {card.faceUp ? card.symbol : "?"}
-                  </button>
+                    {formatXp(displayedTotalMicro)}
+                  </p>
+                </div>
+                <span
+                  class="{tinyChipClass} {totalPnlMicro >= 0
+                    ? 'bg-emerald-500/20 text-emerald-200'
+                    : 'bg-red-500/20 text-red-200'}"
+                >
+                  {#if totalPnlMicro !== 0}
+                    <Icon
+                      name={totalPnlMicro > 0 ? "trend-up" : "trend-down"}
+                      size={13}
+                    />
+                  {/if}
+                  {pnlArrow(totalPnlMicro)}
+                  {totalPnlMicro >= 0 ? "+" : ""}{formatXp(totalPnlMicro)} ({signedPercent(
+                    totalPnlBps,
+                  )})
+                </span>
+                <div class="relative h-24 w-24 shrink-0" aria-hidden="true">
+                  <svg viewBox="0 0 120 120" class="h-24 w-24 -rotate-90">
+                    <circle
+                      cx="60"
+                      cy="60"
+                      r="44"
+                      fill="none"
+                      stroke="rgba(255,255,255,0.12)"
+                      stroke-width="13"
+                    />
+                    {#each allocation as seg (seg.label)}
+                      <circle
+                        class="beurs-seg"
+                        cx="60"
+                        cy="60"
+                        r="44"
+                        fill="none"
+                        stroke={seg.color}
+                        stroke-width="13"
+                        stroke-dasharray={seg.dash}
+                        stroke-dashoffset={seg.offset}
+                      />
+                    {/each}
+                  </svg>
+                  <div
+                    class="absolute inset-0 flex flex-col items-center justify-center text-center"
+                  >
+                    <span class="text-title-medium tabular-nums">
+                      {investedPct}%
+                    </span>
+                    <span class="text-label-small opacity-75">belegd</span>
+                  </div>
+                </div>
+              </div>
+              <div
+                class="relative mt-3 h-2 overflow-hidden rounded-m3-full bg-black/25"
+                role="img"
+                aria-label="Verdeling: {investedPct}% belegd, {cashPct}% in kas"
+              >
+                <div
+                  class="h-full bg-[var(--m3-primary)] transition-[width] duration-300"
+                  style="width:{investedPct}%"
+                ></div>
+              </div>
+              <div class="relative mt-2.5 flex flex-wrap gap-1.5">
+                {#each allocation as seg (seg.label)}
+                  <span
+                    class="inline-flex items-center gap-1 rounded-m3-full bg-black/20 px-2 py-0.5 text-label-small tabular-nums"
+                  >
+                    <span
+                      class="h-2 w-2 rounded-full"
+                      style="background:{seg.color}"
+                    ></span>
+                    {seg.label} · {seg.pct}%
+                  </span>
                 {/each}
               </div>
-              {#if memory.flipped.length === 2 && !isMemoryFinished(memory)}
-                <p class="text-body-small text-gray-500">
-                  Geen paar. Tik op een andere kaart om verder te spelen.
+              {#if totalDayPnlMicro !== null}
+                <p
+                  class="relative mt-2 text-body-small tabular-nums opacity-90"
+                >
+                  Vandaag: {pnlArrow(totalDayPnlMicro)}
+                  {totalDayPnlMicro >= 0 ? "+" : ""}{formatXp(totalDayPnlMicro)}
                 </p>
-              {/if}
-              {#if memoryMessage}
-                <p class="text-body-medium text-primary-400" aria-live="polite">
-                  {memoryMessage}
-                </p>
-              {/if}
-              {#if isMemoryFinished(memory)}
-                <Button onclick={startMemory}>Opnieuw spelen</Button>
               {/if}
             </div>
-          {/if}
-        </section>
 
-        <!-- Beurs -->
-        <details open class={cardClass} aria-label="Beurs">
-          <summary class="cursor-pointer text-title-medium text-gray-100">
-            Beurs — speel met nepgeld
-          </summary>
-          <div class="space-y-4 pt-4">
-            <p
-              class="rounded-m3-sm px-4 py-3 bg-amber-500/10 border border-amber-400/20 text-body-medium text-amber-200 leading-relaxed"
-            >
-              {BEURS_DISCLAIMER}
-            </p>
-
-            <p class="text-body-medium text-gray-300 tabular-nums">
-              Kas: <b class="text-gray-100">
-                {formatEuro(stocks.portfolio.cashMicro)}
-              </b>
-              · Totale waarde (incl. kas):
-              <b class="text-gray-100">{formatEuro(totalValueMicro)}</b>
-            </p>
-
-            <div class="flex flex-wrap items-center gap-2">
-              <Button
-                variant="tonal"
-                onclick={() => void refreshLiveQuotes()}
-                disabled={quotesRefreshing}
+            <div class="grid grid-cols-2 gap-3">
+              <div
+                class="rounded-m3-lg border border-white/5 bg-surface-800/60 p-3"
               >
-                {quotesRefreshing ? "Koersen ophalen…" : "Ververs koersen"}
-              </Button>
-              {#if quotesUpdatedLabel}
+                <p class="text-label-medium text-gray-400">XP in kas</p>
+                <p class="text-title-medium text-gray-100 tabular-nums">
+                  {formatXp(xpBalanceMicro)}
+                </p>
                 <p class="text-body-small text-gray-500 tabular-nums">
-                  Koersen bijgewerkt om {quotesUpdatedLabel}
+                  {cashPct}%
                 </p>
+              </div>
+              <div
+                class="rounded-m3-lg border border-white/5 bg-surface-800/60 p-3"
+              >
+                <p class="text-label-medium text-gray-400">Belegd</p>
+                <p class="text-title-medium text-gray-100 tabular-nums">
+                  {formatXp(investedMicro)}
+                </p>
+                <p class="text-body-small text-gray-500">
+                  {investedPct}%
+                  {#if positions.length > 0}
+                    · {positions.length}
+                    {positions.length === 1 ? "positie" : "posities"}
+                  {/if}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Refresh -->
+          <div class="flex flex-wrap items-center gap-2">
+            <Button
+              variant="tonal"
+              size="sm"
+              onclick={() => void refreshLiveQuotes()}
+              disabled={quotesRefreshing}
+            >
+              {#if quotesRefreshing}
+                <span class="beurs-spin inline-flex" aria-hidden="true">
+                  <Icon name="loader" size={14} />
+                </span>
+              {/if}
+              {quotesRefreshing ? "Bezig…" : "Ververs koersen"}
+            </Button>
+            {#if quotesUpdatedLabel}
+              <span class={tinyChipClass + " bg-white/5 text-gray-400"}>
+                bijgewerkt {quotesUpdatedLabel}
+              </span>
+            {/if}
+          </div>
+          {#if quotesNotice}
+            <p
+              in:springIn={{ y: 6 }}
+              class="rounded-m3-sm px-3 py-2 bg-amber-500/10 border border-amber-400/20 text-body-small text-amber-200"
+              role="status"
+            >
+              {quotesNotice}
+            </p>
+          {/if}
+
+          <!-- Selected stock + trade -->
+          <div
+            bind:this={tradePanelEl}
+            class="rounded-m3-lg border border-white/5 bg-surface-800/60 p-4 space-y-3"
+            aria-label="Geselecteerd aandeel"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="text-title-small text-gray-100">
+                {stockTicker}
+                <span class="text-body-small text-gray-500 font-normal">
+                  {stockName(stockTicker)}
+                </span>
+              </h3>
+              {#if selectedLatest}
+                <span class={tinyChipClass + " bg-white/5 text-gray-300"}>
+                  {formatXp(selectedLatest.closeMicro)} · {formatDateKey(
+                    selectedLatest.date,
+                  )}
+                </span>
+                {#if selectedStale}
+                  <span
+                    class={tinyChipClass + " bg-amber-500/15 text-amber-200"}
+                  >
+                    <span class="h-1.5 w-1.5 rounded-full bg-current"></span>
+                    verouderd
+                  </span>
+                {:else}
+                  <span
+                    class={tinyChipClass +
+                      " bg-emerald-500/15 text-emerald-200"}
+                  >
+                    <span class="h-1.5 w-1.5 rounded-full bg-current"></span>
+                    live
+                  </span>
+                {/if}
+                {#if selectedDayBps !== null}
+                  <span
+                    class="{tinyChipClass} {selectedDayBps >= 0
+                      ? 'bg-emerald-500/15 text-emerald-200'
+                      : 'bg-red-500/15 text-red-200'}"
+                  >
+                    {pnlArrow(selectedDayBps)}
+                    {signedPercent(selectedDayBps)}
+                  </span>
+                {/if}
+              {:else}
+                <span class={tinyChipClass + " bg-white/5 text-gray-400"}>
+                  geen koers
+                </span>
               {/if}
             </div>
-            {#if quotesNotice}
+
+            {#if selectedLockedUntil}
               <p
-                class="rounded-m3-sm px-4 py-3 bg-amber-500/10 border border-amber-400/20 text-body-medium text-amber-200"
-                role="status"
+                class="flex items-center gap-2 rounded-m3-sm border border-amber-400/20 bg-amber-500/10 px-3 py-2 text-body-small text-amber-200"
               >
-                {quotesNotice}
+                <Icon name="clock" size={14} />
+                Kan nog niet verkocht worden tot {formatDateKey(
+                  selectedLockedUntil,
+                )}
               </p>
             {/if}
 
-            <details>
-              <summary class="cursor-pointer text-body-large text-gray-200">
-                Handmatig kopen of verkopen
-              </summary>
-              <div class="space-y-4 pt-3">
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label class={labelClass} for="spellen-aandeel">
-                      Aandeel
-                    </label>
-                    <select
-                      id="spellen-aandeel"
-                      bind:value={stockTicker}
-                      class={fieldClass}
+            {#if sparkline}
+              <div
+                class="{sparkline.up
+                  ? 'text-emerald-300'
+                  : 'text-red-300'} relative"
+                in:springIn={{ y: 8 }}
+              >
+                <div
+                  class="relative touch-pan-y"
+                  onpointerdown={onChartPointer}
+                  onpointermove={(e) => {
+                    if (e.buttons > 0 || e.pointerType === "touch")
+                      onChartPointer(e);
+                  }}
+                  onpointerup={() => (scrubIdx = null)}
+                  onpointerleave={() => (scrubIdx = null)}
+                  role="img"
+                  aria-label="Koersverloop van {stockTicker}, {formatDateKey(
+                    sparkline.from,
+                  )} tot {formatDateKey(
+                    sparkline.to,
+                  )}. Sleep om een dag te bekijken."
+                >
+                  <svg
+                    viewBox="0 0 100 36"
+                    preserveAspectRatio="none"
+                    class="h-28 w-full"
+                    aria-hidden="true"
+                  >
+                    <defs>
+                      <linearGradient
+                        id="beurs-area-grad"
+                        x1="0"
+                        y1="0"
+                        x2="0"
+                        y2="1"
+                      >
+                        <stop
+                          offset="0%"
+                          stop-color="currentColor"
+                          stop-opacity="0.35"
+                        />
+                        <stop
+                          offset="100%"
+                          stop-color="currentColor"
+                          stop-opacity="0.02"
+                        />
+                      </linearGradient>
+                    </defs>
+                    <polygon
+                      points={sparkline.area}
+                      fill="url(#beurs-area-grad)"
+                    />
+                    <polyline
+                      points={sparkline.points}
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linejoin="round"
+                      stroke-linecap="round"
+                      vector-effect="non-scaling-stroke"
+                    />
+                    {#if scrubPoint}
+                      <line
+                        x1={scrubPoint.x}
+                        y1="2"
+                        x2={scrubPoint.x}
+                        y2="34"
+                        stroke="currentColor"
+                        stroke-width="1"
+                        stroke-dasharray="2 2"
+                        vector-effect="non-scaling-stroke"
+                      />
+                      <circle
+                        cx={scrubPoint.x}
+                        cy={scrubPoint.y}
+                        r="2.2"
+                        fill="currentColor"
+                        stroke="#131022"
+                        stroke-width="1"
+                        vector-effect="non-scaling-stroke"
+                      />
+                    {/if}
+                  </svg>
+                  {#if scrubPoint}
+                    <span
+                      class="pointer-events-none absolute right-1 top-1 rounded-m3-full bg-surface-800/95 px-2.5 py-1 text-label-medium tabular-nums text-gray-100 shadow-lg"
                     >
-                      {#each STOCK_WHITELIST as meta (meta.ticker)}
-                        <option value={meta.ticker}>
-                          {meta.ticker} — {meta.name}
-                        </option>
-                      {/each}
-                    </select>
-                  </div>
-                  <div>
-                    <label class={labelClass} for="spellen-datum">
-                      Datum
-                    </label>
-                    <input
-                      id="spellen-datum"
-                      type="date"
-                      bind:value={stockDate}
-                      class={fieldClass}
-                    />
-                  </div>
-                  <div>
-                    <label class={labelClass} for="spellen-koers">
-                      Koers per aandeel (€)
-                    </label>
-                    <input
-                      id="spellen-koers"
-                      type="text"
-                      inputmode="decimal"
-                      bind:value={stockPrice}
-                      placeholder="bijv. 182,40"
-                      class={fieldClass}
-                    />
-                  </div>
-                  <div>
-                    <label class={labelClass} for="spellen-bedrag">
-                      Bedrag (€)
-                    </label>
-                    <input
-                      id="spellen-bedrag"
-                      type="text"
-                      inputmode="decimal"
-                      bind:value={stockAmount}
-                      placeholder="bijv. 100"
-                      class={fieldClass}
-                    />
-                  </div>
+                      {formatDateKey(scrubPoint.date)} · {formatXp(
+                        scrubPoint.closeMicro,
+                      )}
+                    </span>
+                  {/if}
                 </div>
-
-                <p class="text-body-small text-gray-500 leading-relaxed">
-                  Kopen kan vanaf € 50. Verkopen kan pas bij een koers van een
-                  latere datum dan je aankoop.
+                <p
+                  class="mt-1 flex justify-between text-body-small text-gray-500 tabular-nums"
+                >
+                  <span>{formatDateKey(sparkline.from)}</span>
+                  <span>{formatDateKey(sparkline.to)}</span>
                 </p>
-
-                <div class="flex flex-wrap gap-2">
-                  <Button variant="tonal" onclick={saveQuote}>
-                    Koers opslaan
-                  </Button>
-                  <Button onclick={() => tradeStock("buy")}>Koop</Button>
-                  <Button variant="outlined" onclick={() => tradeStock("sell")}>
-                    Verkoop
-                  </Button>
-                </div>
               </div>
-            </details>
+            {:else}
+              <p class="text-body-small text-gray-500">
+                Nog geen koersreeks voor {stockTicker} — ververs de koersen om er
+                een op te halen.
+              </p>
+            {/if}
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class={labelClass} for="spellen-aandeel">Aandeel</label>
+                <select
+                  id="spellen-aandeel"
+                  bind:value={stockTicker}
+                  onchange={() => {
+                    sellFraction = null;
+                    stockError = null;
+                    stockMessage = null;
+                  }}
+                  class={fieldClass}
+                >
+                  {#each STOCK_WHITELIST as meta (meta.ticker)}
+                    <option value={meta.ticker}>
+                      {meta.ticker} — {meta.name}
+                    </option>
+                  {/each}
+                </select>
+              </div>
+              <div>
+                <label class={labelClass} for="spellen-bedrag">
+                  {tradeKind === "buy"
+                    ? "Bedrag (XP)"
+                    : "Bedrag (XP) of kies een deel"}
+                </label>
+                <input
+                  id="spellen-bedrag"
+                  type="text"
+                  inputmode="decimal"
+                  bind:value={stockAmount}
+                  oninput={() => (sellFraction = null)}
+                  placeholder={tradeKind === "buy"
+                    ? "bijv. 100"
+                    : "kies 25%, 50% of Alles"}
+                  class={fieldClass}
+                />
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <Chip
+                variant="filter"
+                selected={tradeKind === "buy"}
+                onclick={() => {
+                  tradeKind = "buy";
+                  sellFraction = null;
+                  stockError = null;
+                  stockMessage = null;
+                }}
+              >
+                Kopen
+              </Chip>
+              <Chip
+                variant="filter"
+                selected={tradeKind === "sell"}
+                onclick={() => {
+                  tradeKind = "sell";
+                  sellFraction = null;
+                  stockError = null;
+                  stockMessage = null;
+                }}
+              >
+                Verkopen
+              </Chip>
+            </div>
+
+            {#if quickAmountChips.length > 0}
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-label-medium text-gray-400">
+                  {tradeKind === "buy" ? "Bedrag:" : "Deel:"}
+                </span>
+                {#each quickAmountChips as chip (chip.label)}
+                  <Chip
+                    variant="filter"
+                    selected={tradeKind === "buy"
+                      ? stockAmount === chip.value
+                      : sellFraction === chip.fraction}
+                    onclick={() => {
+                      if (tradeKind === "buy") {
+                        stockAmount = chip.value;
+                      } else {
+                        sellFraction = chip.fraction ?? null;
+                        stockAmount = chip.value;
+                      }
+                    }}
+                  >
+                    {chip.label}
+                  </Chip>
+                {/each}
+              </div>
+            {/if}
+
+            <div class="flex flex-wrap items-center gap-2">
+              <p
+                class="min-w-0 flex-1 truncate text-label-small sm:text-body-small text-gray-500"
+              >
+                Kopen vanaf 50 XP · verkopen pas bij een latere slotkoers
+              </p>
+              <details class="beurs-info relative shrink-0">
+                <summary
+                  class="list-none cursor-pointer rounded-full p-1.5 text-gray-400 transition-colors hover:text-gray-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
+                  aria-label="Meer uitleg over de beurs"
+                >
+                  <Icon name="info" size={16} />
+                </summary>
+                <div
+                  role="note"
+                  class="absolute right-0 z-20 mt-2 w-72 max-w-[calc(100vw-3rem)] rounded-m3-md border border-white/10 bg-surface-900 p-3 text-body-small text-gray-300 shadow-xl"
+                >
+                  {BEURS_DISCLAIMER} Alles verkoopt je hele positie in één keer, zonder
+                  restje.
+                </div>
+              </details>
+            </div>
+
+            <div class="flex flex-wrap gap-2">
+              <Button size="sm" onclick={() => tradeStock(tradeKind)}>
+                {tradeKind === "buy" ? "Koop" : "Verkoop"}
+              </Button>
+              {#if tradeKind === "sell" && selectedPosition}
+                <span
+                  class="self-center text-body-small text-gray-500 tabular-nums"
+                >
+                  {formatShares(selectedPosition.qtyMicro)} aandelen in bezit
+                </span>
+              {/if}
+            </div>
 
             {#if stockError}
               <p
-                class="rounded-m3-sm px-4 py-3 bg-red-500/10 border border-red-400/20 text-body-medium text-red-300"
+                in:springIn={{ y: 6 }}
+                class="rounded-m3-sm px-3 py-2 bg-red-500/10 border border-red-400/20 text-body-small text-red-300"
                 role="alert"
               >
                 {stockError}
@@ -944,26 +1362,47 @@
             {/if}
             {#if stockMessage}
               <p
-                class="rounded-m3-sm px-4 py-3 bg-emerald-500/10 border border-emerald-400/20 text-body-medium text-emerald-200"
+                in:springIn={{ y: 6 }}
+                class="rounded-m3-sm px-3 py-2 bg-emerald-500/10 border border-emerald-400/20 text-body-small text-emerald-200"
                 aria-live="polite"
               >
                 {stockMessage}
               </p>
             {/if}
+          </div>
 
-            <div>
-              <h3 class="text-title-small text-gray-100 mb-1">Je aandelen</h3>
-              {#if positions.length === 0}
-                <p class="text-body-medium text-gray-500 leading-relaxed">
-                  Nog geen aandelen. Ververs hierboven de koersen en koop je
-                  eerste aandeel met speelgeld bij “Handmatig kopen of
-                  verkopen”.
-                </p>
-              {:else}
-                <ul class="divide-y divide-white/5">
-                  {#each positions as pos (pos.ticker)}
-                    {@const latest = latestQuoteInfo(pos.ticker)}
-                    <li class="py-3">
+          <!-- Positions -->
+          <div>
+            <div class="flex items-center gap-2 mb-1">
+              <h3 class="text-title-small text-gray-100">Je aandelen</h3>
+              {#if positions.length > 0}
+                <span class={tinyChipClass + " bg-white/5 text-gray-400"}>
+                  {positions.length}
+                </span>
+              {/if}
+            </div>
+            {#if positions.length === 0}
+              <p class="text-body-small text-gray-500">
+                Nog geen aandelen — ververs de koersen en koop er een hierboven.
+              </p>
+            {:else}
+              <ul class="space-y-2">
+                {#each positions as pos, index (pos.ticker)}
+                  {@const latest = latestQuoteInfo(pos.ticker)}
+                  {@const stale = latest ? latestQuoteStale(pos.ticker) : false}
+                  {@const dayBps = dayChangeBps(pos.ticker)}
+                  {@const lockedUntil = positionLockedUntil(pos.ticker)}
+                  <li in:springIn={{ y: 12, delay: index * 60 }}>
+                    <button
+                      type="button"
+                      onclick={() => selectStock(pos.ticker)}
+                      aria-pressed={stockTicker === pos.ticker}
+                      aria-label="{pos.ticker} selecteren om te bekijken of te verhandelen"
+                      class="motion-press w-full rounded-m3-lg border p-3.5 text-left space-y-2 {stockTicker ===
+                      pos.ticker
+                        ? 'border-primary-500/40 bg-surface-700/70'
+                        : 'border-white/5 bg-surface-800/60 hover:bg-surface-800'}"
+                    >
                       <div class="flex items-start justify-between gap-3">
                         <div class="min-w-0">
                           <p class="text-title-small text-gray-100">
@@ -974,51 +1413,194 @@
                               {stockName(pos.ticker)}
                             </span>
                           </p>
-                          <p class="text-body-small text-gray-400 tabular-nums">
-                            {formatShares(pos.qtyMicro)} aandelen · kosten {formatEuro(
-                              pos.costBasisMicro,
-                            )}
-                          </p>
-                          {#if latest}
-                            <p
-                              class="text-body-small text-gray-500 tabular-nums"
-                            >
-                              Laatste koers: {formatEuro(latest.closeMicro)} ({formatDateKey(
-                                latest.date,
-                              )}){#if latestQuoteStale(pos.ticker)}
-                                · koers verouderd{/if}
-                            </p>
-                          {:else}
-                            <p class="text-body-small text-gray-500">
-                              Nog geen koers ingevoerd — gewaardeerd op
-                              aankoopprijs.
-                            </p>
-                          {/if}
+                          <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                            {#if !latest}
+                              <span
+                                class={tinyChipClass +
+                                  " bg-white/5 text-gray-400"}
+                              >
+                                geen koers
+                              </span>
+                            {:else if stale}
+                              <span
+                                class={tinyChipClass +
+                                  " bg-amber-500/15 text-amber-200"}
+                              >
+                                <span
+                                  class="h-1.5 w-1.5 rounded-full bg-current"
+                                ></span>
+                                verouderd
+                              </span>
+                            {:else}
+                              <span
+                                class={tinyChipClass +
+                                  " bg-emerald-500/15 text-emerald-200"}
+                              >
+                                <span
+                                  class="h-1.5 w-1.5 rounded-full bg-current"
+                                ></span>
+                                live
+                              </span>
+                            {/if}
+                            {#if dayBps !== null}
+                              <span
+                                class="{tinyChipClass} {dayBps >= 0
+                                  ? 'bg-emerald-500/15 text-emerald-200'
+                                  : 'bg-red-500/15 text-red-200'}"
+                              >
+                                {pnlArrow(dayBps)}
+                                {signedPercent(dayBps)}
+                              </span>
+                            {/if}
+                          </div>
                         </div>
-                        <div class="text-right shrink-0 tabular-nums">
-                          <p class="text-body-large text-gray-100">
-                            {formatEuro(pos.valueMicro)}
-                          </p>
-                          <p
-                            class="text-body-small {pos.pnlMicro >= 0
-                              ? 'text-emerald-300'
-                              : 'text-red-300'}"
+                        <div
+                          class="flex flex-wrap justify-end gap-1.5 shrink-0"
+                        >
+                          <span
+                            class={tinyChipClass +
+                              " bg-surface-900/70 text-gray-100 text-label-large"}
                           >
-                            {pos.pnlMicro >= 0 ? "+" : ""}{formatEuro(
+                            {formatXp(pos.valueMicro)}
+                          </span>
+                          <span
+                            class="{tinyChipClass} {pos.pnlMicro >= 0
+                              ? 'bg-emerald-500/15 text-emerald-200'
+                              : 'bg-red-500/15 text-red-200'}"
+                          >
+                            {pnlArrow(pos.pnlMicro)}
+                            {pos.pnlMicro >= 0 ? "+" : ""}{formatXp(
                               pos.pnlMicro,
                             )}
-                            ({formatPercent(pos.pnlBps)})
-                          </p>
+                            ({signedPercent(pos.pnlBps)})
+                          </span>
                         </div>
                       </div>
-                    </li>
-                  {/each}
-                </ul>
-              {/if}
-            </div>
+                      <p class="text-body-small text-gray-400 tabular-nums">
+                        {formatShares(pos.qtyMicro)} aandelen · kosten {formatXp(
+                          pos.costBasisMicro,
+                        )}
+                      </p>
+                      <div class="flex items-end justify-between gap-2">
+                        {#if latest}
+                          <p class="text-body-small text-gray-500 tabular-nums">
+                            Laatste koers: {formatXp(latest.closeMicro)} ({formatDateKey(
+                              latest.date,
+                            )})
+                          </p>
+                        {:else}
+                          <p class="text-body-small text-gray-500">
+                            Nog geen koers — gewaardeerd op aankoopprijs.
+                          </p>
+                        {/if}
+                        {#if miniSparks[pos.ticker]}
+                          <svg
+                            viewBox="0 0 100 28"
+                            preserveAspectRatio="none"
+                            class="h-6 w-20 shrink-0 {miniSparks[pos.ticker].up
+                              ? 'text-emerald-400/80'
+                              : 'text-red-400/80'}"
+                            aria-hidden="true"
+                          >
+                            <polyline
+                              points={miniSparks[pos.ticker].points}
+                              fill="none"
+                              stroke="currentColor"
+                              stroke-width="2"
+                              stroke-linejoin="round"
+                              stroke-linecap="round"
+                              vector-effect="non-scaling-stroke"
+                            />
+                          </svg>
+                        {/if}
+                      </div>
+                      {#if lockedUntil}
+                        <p
+                          class="flex items-center gap-1.5 text-label-small text-amber-200/90"
+                        >
+                          <Icon name="clock" size={13} />
+                          Kan nog niet verkocht worden tot {formatDateKey(
+                            lockedUntil,
+                          )}
+                        </p>
+                      {/if}
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
           </div>
-        </details>
+        </section>
       </div>
     </main>
   {/if}
 </div>
+
+<style>
+  /* Refresh spinner + total-value flash/count pop. Durations here are fixed
+     on purpose; the reduced-motion block below (and the app-wide motion
+     tokens for springIn) still the them for motion-uit / reduced motion. */
+  .beurs-info summary::-webkit-details-marker {
+    display: none;
+  }
+  .beurs-spin {
+    animation: beurs-spin 0.9s linear infinite;
+  }
+  .beurs-total-up {
+    color: rgb(110 231 183);
+    animation: beurs-pop 0.45s ease-out both;
+  }
+  .beurs-total-down {
+    color: rgb(252 165 165);
+    animation: beurs-pop 0.45s ease-out both;
+  }
+  @keyframes beurs-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @keyframes beurs-pop {
+    0% {
+      transform: scale(1);
+    }
+    35% {
+      transform: scale(1.045);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+  /* Donut segment transitions + hero glow drift (eye-candy, still under
+     reduced motion below). */
+  .beurs-seg {
+    transition:
+      stroke-dasharray 0.6s ease,
+      stroke-dashoffset 0.6s ease;
+  }
+  .beurs-drift {
+    animation: beurs-drift 9s ease-in-out infinite alternate;
+  }
+  .beurs-drift2 {
+    animation: beurs-drift 12s ease-in-out infinite alternate-reverse;
+  }
+  @keyframes beurs-drift {
+    from {
+      transform: translate(0, 0) scale(1);
+    }
+    to {
+      transform: translate(-20px, 12px) scale(1.1);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .beurs-spin,
+    .beurs-total-up,
+    .beurs-total-down,
+    .beurs-drift,
+    .beurs-drift2 {
+      animation: none;
+    }
+    .beurs-seg {
+      transition: none;
+    }
+  }
+</style>

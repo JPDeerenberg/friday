@@ -17,6 +17,9 @@ mod net_guard;
 mod proxy;
 mod quotes;
 mod ratelimit;
+mod schools;
+#[cfg(feature = "somtoday")]
+mod somtoday;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -78,6 +81,11 @@ struct AppState {
     quotes_cache: Arc<quotes::QuoteCache>,
     /// Request/failure budgets (login + all `/api/*` routes).
     limits: Arc<Mutex<ratelimit::Limiters>>,
+    /// 24 h in-memory runtime school list cache (feature `somtoday` only).
+    #[cfg(feature = "somtoday")]
+    somtoday_schools: Arc<somtoday::SchoolsCache>,
+    /// Short-lived in-memory Magister school picker search cache.
+    magister_schools: Arc<schools::SchoolsCache>,
 }
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -209,6 +217,7 @@ async fn index() -> impl IntoResponse {
         "endpoints": {
             "health": "GET /health",
             "login": "POST /api/auth/login",
+            "schools": "GET /api/auth/schools?q=...",
             "refresh": "POST /api/auth/refresh",
             "proxy": "ANY /api/magister/*",
             "ai": "POST /api/ai/chat, /api/ai/validate, /api/ai/models",
@@ -220,6 +229,8 @@ async fn index() -> impl IntoResponse {
 #[derive(Debug, serde::Deserialize)]
 struct LoginBody {
     school: Option<String>,
+    #[serde(alias = "tenantId", alias = "tenant_id")]
+    tenant_id: Option<String>,
     username: Option<String>,
     password: Option<String>,
 }
@@ -232,9 +243,19 @@ async fn login(
     Json(body): Json<LoginBody>,
 ) -> Response {
     let school = body.school.unwrap_or_default();
+    let tenant_raw = body.tenant_id.unwrap_or_default();
+    let tenant_id = tenant_raw.trim();
+    let tenant = if tenant_id.is_empty() {
+        None
+    } else {
+        Some(tenant_id)
+    };
     let username = body.username.unwrap_or_default();
     let ip = client_ip(&headers, addr);
-    let (pair_key, fail_key) = login_keys(ip, &school, &username);
+    // Selected tenant ids map all display-name variants of one school to the
+    // same login budgets; the legacy name-based flow still hashes the name.
+    let key_school = tenant.unwrap_or(school.trim());
+    let (pair_key, fail_key) = login_keys(ip, key_school, &username);
 
     // Three budgets, checked before any Magister I/O:
     // - per-account failures/hour (the real credential-guessing cap),
@@ -259,6 +280,7 @@ async fn login(
     match auth::password_login(
         &state.no_redirect,
         &school,
+        tenant,
         &username,
         &body.password.unwrap_or_default(),
     )
@@ -596,6 +618,9 @@ fn build_state() -> AppState {
             .expect("quotes client build"),
         quotes_cache: Arc::new(quotes::QuoteCache::new()),
         limits: Arc::new(Mutex::new(ratelimit::Limiters::new())),
+        #[cfg(feature = "somtoday")]
+        somtoday_schools: Arc::new(somtoday::SchoolsCache::new()),
+        magister_schools: Arc::new(schools::SchoolsCache::new()),
     }
 }
 
@@ -603,6 +628,7 @@ fn build_router(state: AppState, cors: CorsLayer) -> Router {
     // Auth: tiny bodies, no-store + hardening headers on every response.
     let auth_routes = Router::new()
         .route("/api/auth/login", post(login))
+        .route("/api/auth/schools", get(schools::schools))
         .route("/api/auth/refresh", post(refresh))
         .route("/api/auth/logout", post(logout))
         .route_layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
@@ -658,7 +684,12 @@ fn build_router(state: AppState, cors: CorsLayer) -> Router {
         .merge(ai_meta)
         .merge(ai_chat_route)
         .merge(magister_routes)
-        .merge(Router::new().route("/api/quotes", get(stock_quotes)))
+        .merge(Router::new().route("/api/quotes", get(stock_quotes)));
+    // Somtoday routes exist only with feature `somtoday` and sit inside the
+    // same global `/api/*` rate-limit + concurrency group.
+    #[cfg(feature = "somtoday")]
+    let api = api.merge(somtoday::routes());
+    let api = api
         .layer(ConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
         .layer(middleware::from_fn_with_state(state.clone(), api_rate_limit));
 
@@ -800,6 +831,24 @@ mod ref_tests {
     }
 
     #[tokio::test]
+    async fn school_search_requires_three_characters() {
+        for uri in ["/api/auth/schools", "/api/auth/schools?q=ab"] {
+            let req = with_peer(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+            let resp = test_app(CorsLayer::new()).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(json["error"].as_str().unwrap().contains("3 letters"));
+        }
+    }
+
+    #[tokio::test]
     async fn login_body_is_capped_at_8kb() {
         let too_big = vec![b'x'; AUTH_BODY_LIMIT + 1];
         let resp = test_app(CorsLayer::new())
@@ -865,6 +914,25 @@ mod ref_tests {
         let resp = test_app(cors_layer(None)).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+
+    #[cfg(not(feature = "somtoday"))]
+    #[tokio::test]
+    async fn somtoday_routes_are_absent_without_feature() {
+        for (method, uri) in [
+            (Method::GET, "/api/somtoday/schools"),
+            (Method::POST, "/api/somtoday/call"),
+        ] {
+            let req = with_peer(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+            let resp = test_app(CorsLayer::new()).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
     }
 
     #[tokio::test]

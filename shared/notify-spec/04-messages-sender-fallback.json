@@ -1,0 +1,80 @@
+{
+  "name": "04-messages-sender-fallback",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 1,
+    "messages": [
+      {
+        "id": 1,
+        "onderwerp": "oud"
+      }
+    ],
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "messages": [
+      {
+        "id": 1,
+        "onderwerp": "oud"
+      },
+      {
+        "id": 2,
+        "onderwerp": "a",
+        "afzender": {
+          "naam": "Mentor"
+        }
+      },
+      {
+        "id": 3,
+        "onderwerp": "b",
+        "afzenderNaam": "Decaan"
+      },
+      {
+        "id": 4,
+        "onderwerp": "c"
+      }
+    ]
+  },
+  "options": {},
+  "expected": {
+    "events": [
+      {
+        "type": "message",
+        "page": "messages",
+        "id": "2",
+        "title": "3 nieuwe berichten",
+        "body": "Van: Mentor en 2 andere(n)",
+        "relevance": 30
+      }
+    ],
+    "state": {
+      "version": 1,
+      "messages": [
+        {
+          "id": 1,
+          "onderwerp": "oud"
+        },
+        {
+          "id": 2,
+          "onderwerp": "a",
+          "afzender": {
+            "naam": "Mentor"
+          }
+        },
+        {
+          "id": 3,
+          "onderwerp": "b",
+          "afzenderNaam": "Decaan"
+        },
+        {
+          "id": 4,
+          "onderwerp": "c"
+        }
+      ],
+      "calendarSyncedAt": 1796554800000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

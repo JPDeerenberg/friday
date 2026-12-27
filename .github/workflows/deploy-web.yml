@@ -23,6 +23,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "shared/**"
       - "static/**"
       - "site/**"
       - "package.json"
@@ -45,6 +46,7 @@ jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
     env:
+      VITE_SOMTODAY: "1"
       VITE_API_URL: ${{ vars.VITE_API_URL || 'https://friday-api-kdz4.onrender.com/api' }}
     steps:
       - name: Checkout source (main)
@@ -61,7 +63,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9
 

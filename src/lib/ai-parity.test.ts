@@ -29,10 +29,10 @@ import TOOLS_JSON from "../../shared/ai-spec/tools.json" with { type: "json" };
 
 // ─── Tool definitions ──────────────────────────────────────────────────────
 
-test("spec holds 39 versioned tools", () => {
+test("spec holds 54 versioned tools", () => {
   const spec = getToolsSpec();
   assert.strictEqual(spec.version, 1);
-  assert.strictEqual(spec.tools.length, 39);
+  assert.strictEqual(spec.tools.length, 54);
   assert.deepStrictEqual(TOOLS_JSON, spec);
 });
 
@@ -105,6 +105,7 @@ test("template parses into ordered sections and packs", () => {
     "notes",
     "reminders",
     "info",
+    "search",
   ]) {
     assert.ok(sections.packs[pack]?.length > 0, `pack ${pack} missing`);
   }
@@ -128,7 +129,7 @@ test("each placeholder occurs exactly once", () => {
 test("tools mode renders every section in order, no leftovers", () => {
   const sections = getPromptSections();
   const list = renderToolList(getToolsSpec().tools);
-  assert.strictEqual(list.split("\n").length, 39);
+  assert.strictEqual(list.split("\n").length, 54);
   const out = renderPrompt(sections, {
     now: "NU: vrijdag 2 oktober 2026, 14:35 (Europe/Amsterdam, week 40, 2026-10-02)",
     notes: '<notities bewerkt_door="gebruiker" revisie="1">\nx\n</notities>',

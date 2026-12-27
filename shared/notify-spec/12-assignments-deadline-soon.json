@@ -1,0 +1,53 @@
+{
+  "name": "12-assignments-deadline-soon",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 1,
+    "assignments": [
+      {
+        "Id": 1,
+        "Titel": "Huiswerk",
+        "InleverenVoor": "2026-12-06T17:00:00.000Z"
+      }
+    ],
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "assignments": [
+      {
+        "Id": 1,
+        "Titel": "Huiswerk",
+        "InleverenVoor": "2026-12-06T17:00:00.000Z"
+      }
+    ]
+  },
+  "options": {},
+  "expected": {
+    "events": [
+      {
+        "type": "deadline",
+        "page": "assignments",
+        "id": "1",
+        "title": "Deadline over 5 uur",
+        "body": "Deadline nabij: Huiswerk",
+        "relevance": 20
+      }
+    ],
+    "state": {
+      "version": 1,
+      "assignments": [
+        {
+          "Id": 1,
+          "Titel": "Huiswerk",
+          "InleverenVoor": "2026-12-06T17:00:00.000Z"
+        }
+      ],
+      "calendarSyncedAt": 1796554800000,
+      "notifiedDeadlines": {
+        "1": 1796558400000
+      },
+      "lastSync": 1796558400000
+    }
+  }
+}

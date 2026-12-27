@@ -1,0 +1,43 @@
+[package]
+name = "friday-auth"
+version = "0.1.0"
+edition = "2021"
+description = "Tauri-free auth/session/OS-keyring persistence and Magister HTTP client core shared by the Friday app, Android sync and the desktop notifier."
+
+[dependencies]
+# Shared Magister protocol logic (auth flow, TLS, tokens, jsparser).
+magister-core = { path = "../magister-core" }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.13", features = ["json", "rustls-no-provider", "stream", "multipart"], default-features = false }
+rand = "0.10"
+# Token-refresh lock uses spawn_blocking; client state uses tokio::sync::Mutex.
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+thiserror = "2"
+url = "2"
+# Cross-process advisory file locking for the token-refresh critical section
+# (acquire_refresh_lock in client.rs). UFCS is used since std has an inherent `lock`.
+fs4 = "1.1"
+keyring-core = "1.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-context = "0.1.1"
+# JNI only for secure_store's cross-process SharedPreferences reload.
+jni = "0.21.1"
+# Android: Keystore-backed SharedPreferences store. Keep the same features as
+# src-tauri so both crates share one keyring implementation/features.
+keyring = { version = "4.1", features = ["cli", "android-native-keyring-store"] }
+
+# Desktop (Linux/Windows/macOS): OS keychain via keyring's `v1` feature.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+keyring = { version = "4.1", features = ["v1"] }
+
+# iOS: apple-native-keyring-store needs its `protected` feature on iOS.
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["protected"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6.5"

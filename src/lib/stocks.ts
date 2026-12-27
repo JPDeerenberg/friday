@@ -46,6 +46,11 @@ export const MAX_POSITION_BPS = 5000;
 export const STALE_QUOTE_MS = 36 * 60 * 60 * 1000;
 /** Suggested play-money start: €10,000. Funding source is the caller's choice. */
 export const DEFAULT_STARTING_CASH_MICRO = 10_000 * MICRO_PER_EURO;
+/**
+ * Leftover micro-shares at or below this are dust: a partial sale that would
+ * leave less than this closes the lot completely (no 1-micro-share rows).
+ */
+export const DUST_QTY_MICRO = 1;
 
 // ---------------------------------------------------------------- whitelist
 
@@ -255,6 +260,93 @@ export function emptyPortfolio(cashMicro: number): PortfolioState {
   return { cashMicro, lots: [] };
 }
 
+/**
+ * Defensive load boundary for portfolios: drop malformed and zero/negative-qty
+ * lots so an "empty" portfolio never renders phantom zero rows. Invalid cash
+ * falls back to `fallbackCashMicro` (the starting cash) like before.
+ */
+export function sanitizePortfolio(
+  value: unknown,
+  fallbackCashMicro: number = DEFAULT_STARTING_CASH_MICRO,
+): PortfolioState {
+  const fallback = () => emptyPortfolio(fallbackCashMicro);
+  if (!value || typeof value !== "object") return fallback();
+  const parsed = value as Partial<PortfolioState>;
+  const cash = parsed.cashMicro;
+  if (typeof cash !== "number" || !Number.isSafeInteger(cash) || cash < 0)
+    return fallback();
+  const lots: StockLot[] = [];
+  if (Array.isArray(parsed.lots)) {
+    for (const lot of parsed.lots) {
+      if (!lot || typeof lot.ticker !== "string") continue;
+      if (!isWhitelistedTicker(lot.ticker)) continue;
+      const date = lot.date;
+      if (!isValidQuoteDate(date)) continue;
+      if (
+        typeof lot.qtyMicro !== "number" ||
+        !Number.isSafeInteger(lot.qtyMicro) ||
+        lot.qtyMicro <= 0
+      )
+        continue;
+      if (
+        typeof lot.priceMicro !== "number" ||
+        !Number.isSafeInteger(lot.priceMicro) ||
+        lot.priceMicro <= 0
+      )
+        continue;
+      if (
+        typeof lot.costMicro !== "number" ||
+        !Number.isSafeInteger(lot.costMicro) ||
+        lot.costMicro < 0
+      )
+        continue;
+      lots.push({
+        ticker: normalizeTicker(lot.ticker),
+        qtyMicro: lot.qtyMicro,
+        priceMicro: lot.priceMicro,
+        costMicro: lot.costMicro,
+        date,
+      });
+    }
+  }
+  return { cashMicro: cash, lots };
+}
+
+/** Total micro-shares held in `ticker` across all lots (0 when none). */
+export function heldQtyMicro(state: PortfolioState, ticker: string): number {
+  const want = normalizeTicker(ticker);
+  let total = 0n;
+  for (const lot of state.lots) {
+    if (lot.ticker !== want || !isSafePositiveInt(lot.qtyMicro)) continue;
+    total += BigInt(lot.qtyMicro);
+  }
+  return bigToSafeNumber(total);
+}
+
+/**
+ * Exact quantity to sell for an "Alles" / sell-all action. Selling this exact
+ * quantity removes every lot (no amount-to-shares rounding dust left behind).
+ */
+export function sellAllQtyMicro(state: PortfolioState, ticker: string): number {
+  return heldQtyMicro(state, ticker);
+}
+
+/** Lots for one ticker in FIFO order that may settle at `quote`. */
+export function eligibleSellQtyMicro(
+  state: PortfolioState,
+  ticker: string,
+  quoteDate: string,
+): number {
+  const want = normalizeTicker(ticker);
+  let total = 0n;
+  for (const lot of state.lots) {
+    if (lot.ticker !== want || !isSafePositiveInt(lot.qtyMicro)) continue;
+    if (!isValidQuoteDate(lot.date) || lot.date >= quoteDate) continue;
+    total += BigInt(lot.qtyMicro);
+  }
+  return bigToSafeNumber(total);
+}
+
 // ---------------------------------------------------------------- integer money math
 
 const MICRO_PER_SHARE_BIG = BigInt(MICRO_PER_SHARE);
@@ -372,6 +464,7 @@ export function positionSummaries(
 ): PositionSummary[] {
   const byTicker = new Map<string, { qty: bigint; basis: bigint }>();
   for (const lot of state.lots) {
+    if (!isSafePositiveInt(lot.qtyMicro)) continue;
     const cur = byTicker.get(lot.ticker) ?? { qty: 0n, basis: 0n };
     cur.qty += BigInt(lot.qtyMicro);
     cur.basis += BigInt(lot.costMicro);
@@ -380,6 +473,7 @@ export function positionSummaries(
 
   const out: PositionSummary[] = [];
   for (const [ticker, agg] of byTicker) {
+    if (agg.qty <= 0n) continue;
     const price = pricesMicro[ticker];
     const value =
       isSafePositiveInt(price) && agg.qty > 0n
@@ -557,18 +651,22 @@ export function sellStock(
       nextLots.push(lot);
       continue;
     }
-    const take =
-      remaining < BigInt(lot.qtyMicro) ? remaining : BigInt(lot.qtyMicro);
+    const lotQty = BigInt(lot.qtyMicro);
+    const requestedTake = remaining < lotQty ? remaining : lotQty;
+    const leftQty = lotQty - requestedTake;
+    // A partial take that would leave only dust close the lot completely, so
+    // "Alles" (or a rounded split) never leaves a 1-micro-share tombstone.
+    const dustTake = leftQty > 0n && leftQty <= BigInt(DUST_QTY_MICRO);
+    const take = dustTake ? lotQty : requestedTake;
     // Whole-lot takes remove the full remaining basis (no dust left behind);
     // partial takes remove a proportional, floored share of the basis.
     const basisPart =
-      take === BigInt(lot.qtyMicro)
+      take === lotQty
         ? BigInt(lot.costMicro)
-        : (BigInt(lot.costMicro) * take) / BigInt(lot.qtyMicro);
+        : (BigInt(lot.costMicro) * take) / lotQty;
     basisRemoved += basisPart;
-    remaining -= take;
-    const leftQty = BigInt(lot.qtyMicro) - take;
-    if (leftQty > 0n) {
+    remaining = dustTake ? 0n : remaining - take;
+    if (leftQty > 0n && !dustTake) {
       nextLots.push({
         ...lot,
         qtyMicro: Number(leftQty),

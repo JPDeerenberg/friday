@@ -1,0 +1,106 @@
+{
+  "geoorloofdAfwezig": [
+    {
+      "registratieId": 1201,
+      "registratieSoort": "ABSENTIEMELDING",
+      "begin": "2026-10-02T08:30:00",
+      "eind": "2026-10-02T12:30:00",
+      "omschrijving": "Ziek gemeld",
+      "geoorloofd": true,
+      "afgehandeld": true,
+      "afspraak": {
+        "beginDatumTijd": "2026-10-02T08:30:00",
+        "beginLesuur": 1,
+        "titel": "Engels",
+        "vak": { "naam": "Engels", "afkorting": "en" }
+      }
+    }
+  ],
+  "ongeoorloofdAfwezig": [
+    {
+      "registratieId": 1202,
+      "registratieSoort": "WAARNEMING",
+      "begin": "2026-10-05T10:00:00+02:00",
+      "omschrijving": "Ongeoorloofd afwezig",
+      "geoorloofd": false
+    }
+  ],
+  "afwezigWaarnemingen": [
+    {
+      "registratieId": 1203,
+      "begin": "2026-10-06T11:25:00+02:00",
+      "eind": "2026-10-06T12:15:00+02:00",
+      "geoorloofd": true
+    },
+    {
+      "registratieId": 1209,
+      "registratieSoort": "WAARNEMING",
+      "begin": "2026-09-08T08:30:00+02:00",
+      "eind": "2026-09-08T09:20:00+02:00",
+      "omschrijving": "Afwezig bij topografietoets",
+      "geoorloofd": false,
+      "afspraak": {
+        "uniqueIdentifier": "afspraak-item-0003",
+        "beginDatumTijd": "2026-09-08T08:30:00+02:00",
+        "beginLesuur": 1,
+        "titel": "Topografie Europa",
+        "vak": { "naam": "Aardrijkskunde", "afkorting": "ak" }
+      }
+    }
+  ],
+  "teLaat": [
+    {
+      "registratieId": 1204,
+      "registratieSoort": "WAARNEMING",
+      "begin": "2026-11-03T08:35:00",
+      "eind": "2026-11-03T09:20:00",
+      "omschrijving": "Te laat",
+      "geoorloofd": false,
+      "afgehandeld": false,
+      "afspraak": {
+        "beginDatumTijd": "2026-11-03T08:30:00",
+        "beginLesuur": 1,
+        "titel": "Wiskunde B",
+        "vak": { "naam": "Wiskunde B", "afkorting": "wisB" }
+      }
+    }
+  ],
+  "verwijderd": [
+    {
+      "registratieId": 1205,
+      "begin": "2026-11-04T09:25:00+01:00",
+      "eind": "2026-11-04T10:15:00+01:00",
+      "omschrijving": "Uit de klas gestuurd",
+      "geoorloofd": false,
+      "afspraak": {
+        "beginLesuur": 2,
+        "vak": { "naam": "Nederlands", "afkorting": "ne" }
+      }
+    }
+  ],
+  "huiswerkNietGemaakt": [
+    {
+      "beginDatumTijd": "2026-11-05T10:30:00+01:00",
+      "registratieSoort": "WAARNEMING",
+      "beginLesuur": 3,
+      "vak": { "naam": "Frans", "afkorting": "fa" },
+      "geoorloofd": false
+    }
+  ],
+  "materiaalNietInOrde": [
+    {
+      "registratieId": 1207,
+      "beginDatumTijd": "2026-11-06T11:25:00+01:00",
+      "beginLesuur": 4,
+      "vak": { "naam": "Biologie", "afkorting": "bi" },
+      "geoorloofd": false
+    }
+  ],
+  "onbekendeCategorie": [
+    {
+      "registratieId": 1208,
+      "begin": "2026-11-07T13:00:00+01:00",
+      "omschrijving": "Onbekende registratie"
+    }
+  ]
+}

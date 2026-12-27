@@ -1,0 +1,26 @@
+[
+  {
+    "Id": 2704115537747205,
+    "UUID": "placement-uuid-2026",
+    "huidig": true,
+    "leerjaar": 4,
+    "opleidingsnaam": "havo 4",
+    "schooljaar": "2026/2027",
+    "stamgroepnaam": "h4b",
+    "totDatum": "2027-07-31",
+    "vanafDatum": "2026-08-01",
+    "vestiging": "Hoofdlocatie"
+  },
+  {
+    "Id": 2700817002862572,
+    "UUID": "placement-uuid-2025",
+    "huidig": false,
+    "leerjaar": 3,
+    "opleidingsnaam": "havo 3",
+    "schooljaar": "2025/2026",
+    "stamgroepnaam": "h3b",
+    "totDatum": "2026-07-31",
+    "vanafDatum": "2025-08-01",
+    "vestiging": "Hoofdlocatie"
+  }
+]

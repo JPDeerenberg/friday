@@ -136,14 +136,14 @@ export function initEffectsTier(): void {
   maybeStartPerfRecorder();
 }
 
-if (typeof window !== "undefined") initEffectsTier();
-
-// ---------------------------------------------------------------------------
-// Dev-only frame recorder (?perf=1)
-// ---------------------------------------------------------------------------
-
+// Dev-only frame recorder (?perf=1). isDev must be declared BEFORE the
+// initEffectsTier() call below: maybeStartPerfRecorder reads it, and a const
+// used before its declaration throws a TDZ ReferenceError at module init
+// (broke `pnpm dev` entirely; prod bundling happened to reorder it).
 const isDev =
   (import.meta as ImportMeta & { env?: { DEV?: boolean } }).env?.DEV === true;
+
+if (typeof window !== "undefined") initEffectsTier();
 
 interface PerfWindow {
   frames: number[];

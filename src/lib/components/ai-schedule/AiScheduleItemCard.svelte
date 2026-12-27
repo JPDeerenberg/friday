@@ -1,5 +1,7 @@
 <script lang="ts">
   import type { AiScheduleItem } from "#lib/ai-schedule-types.ts";
+  import { localIsoNoTz } from "#lib/local-date.ts";
+  import { resizeItemToDuration } from "#lib/ai-schedule-edit.ts";
   import DurationUrgencyInput from "./DurationUrgencyInput.svelte";
   import Icon from "#lib/components/Icon.svelte";
 
@@ -79,33 +81,40 @@
         <span
           class="text-label-small px-2 py-0.5 rounded-full border {urgencyColor(
             item.urgency,
-          )}">U{item.urgency}</span
+          )}"
         >
+          U{item.urgency}
+        </span>
         <span
           class="text-label-small px-2 py-0.5 rounded-full bg-surface-800 border border-white/5 text-gray-500"
-          >{typeLabel(item.item_type)}</span
         >
+          {typeLabel(item.item_type)}
+        </span>
         {#if item.source === "ai_chat"}
           <span
             class="text-label-small px-1.5 py-0.5 rounded bg-primary-500/15 text-primary-300 border border-primary-500/20"
-            >AI</span
           >
+            AI
+          </span>
         {:else if item.source === "auto"}
           <span
             class="text-label-small px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/20"
-            >Auto</span
           >
+            Auto
+          </span>
         {:else}
           <span
             class="text-label-small px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/20"
-            >Jij</span
           >
+            Jij
+          </span>
         {/if}
         {#if item.status !== "planned"}
           <span
             class="text-label-small px-2 py-0.5 rounded-full bg-surface-700 text-gray-300 capitalize"
-            >{item.status.replace("_", " ")}</span
           >
+            {item.status.replace("_", " ")}
+          </span>
         {/if}
       </div>
       {#if item.description}
@@ -114,9 +123,10 @@
         </p>
       {/if}
       <p class="text-label-small text-gray-500 mt-1 flex items-center gap-2">
-        <span class="inline-flex items-center gap-1"
-          ><Icon name="clock" size={11} /> {timeRange()}</span
-        >
+        <span class="inline-flex items-center gap-1">
+          <Icon name="clock" size={11} />
+          {timeRange()}
+        </span>
         {#if item.related_subject}
           <span>· {item.related_subject}</span>
         {/if}
@@ -139,15 +149,19 @@
           estimated_minutes: minutes,
           urgency,
           duration_source: "user_entered",
-          updated_at: new Date().toISOString(),
+          updated_at: localIsoNoTz(new Date()),
         };
-        // Adjust end time if duration changed: keep start, recompute end
+        // Adjust end time if duration changed: keep wall-clock start, recompute end
         try {
-          const s = new Date(item.start);
-          const e = new Date(s.getTime() + minutes * 60000);
-          const pad = (n: number) => String(n).padStart(2, "0");
-          updated.end = `${e.getFullYear()}-${pad(e.getMonth() + 1)}-${pad(e.getDate())}T${pad(e.getHours())}:${pad(e.getMinutes())}:${pad(e.getSeconds())}`;
-        } catch {}
+          const times = resizeItemToDuration(
+            item,
+            item.start.slice(0, 10),
+            minutes ?? 45,
+          );
+          updated.end = times.end;
+        } catch {
+          /* keep end if the start string is invalid */
+        }
         onUpdate(updated);
         editing = false;
       }}
@@ -177,11 +191,11 @@
         {editing ? "Annuleer" : "Wijzig"}
       </button>
     {:else}
-      <span class="text-label-small text-gray-600 italic"
-        >{item.item_type === "sleep"
+      <span class="text-label-small text-gray-600 italic">
+        {item.item_type === "sleep"
           ? "Slaap — vaste rusttijd"
-          : "Vrije tijd — nog te plannen"}</span
-      >
+          : "Vrije tijd — nog te plannen"}
+      </span>
     {/if}
     <button
       onclick={() => onDelete(item.id)}

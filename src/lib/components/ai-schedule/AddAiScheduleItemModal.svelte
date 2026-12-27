@@ -3,6 +3,7 @@
     AiScheduleItem,
     AiScheduleItemType,
   } from "#lib/ai-schedule-types.ts";
+  import { localIsoNoTz } from "#lib/local-date.ts";
   import DurationUrgencyInput from "./DurationUrgencyInput.svelte";
 
   let {
@@ -45,7 +46,7 @@
     error = null;
     saving = true;
     try {
-      const nowIso = new Date().toISOString().slice(0, 19);
+      const nowIso = localIsoNoTz(new Date());
       const item: AiScheduleItem = {
         id: "",
         title: title.trim(),

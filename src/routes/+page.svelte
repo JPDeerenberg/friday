@@ -1,5 +1,6 @@
 <script lang="ts">
   import { isLoggedIn, currentPage } from "#lib/stores.ts";
+  import { capabilities } from "#lib/provider.ts";
   import { springIn } from "#lib/motion.ts";
   import LoadingIndicator from "#lib/components/LoadingIndicator.svelte";
   import Login from "./login/Login.svelte";
@@ -34,7 +35,11 @@
   let ActivePage = $state<any>(null);
 
   $effect(() => {
-    const page = $currentPage in pageLoaders ? $currentPage : "dashboard";
+    const allowed = $capabilities.pages;
+    const page =
+      $currentPage in pageLoaders && allowed.includes($currentPage)
+        ? $currentPage
+        : "dashboard";
 
     if (componentCache[page]) {
       ActivePage = componentCache[page];
@@ -91,7 +96,11 @@
   {/key}
 {:else}
   {#key $currentPage}
-    <div in:springIn={{ y: 14 }}>
+    <!-- h-full: pages with h-full roots + inner flex-1 overflow-y-auto mains
+         (Grades/Settings/Spellen/Calendar/…) resolve their heights against
+         this wrapper; without a definite height the chain collapses to
+         content height and only the layout scroller can scroll. -->
+    <div class="h-full" in:springIn={{ y: 14 }}>
       {#if ActivePage}
         <ActivePage />
       {:else}

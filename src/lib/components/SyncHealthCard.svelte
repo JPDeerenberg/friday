@@ -16,6 +16,8 @@
   } from "#lib/sync-health.ts";
   import Button from "#lib/components/Button.svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
+  import { runSync, syncStatus } from "#lib/sync-service.ts";
+  import { personId } from "#lib/stores.ts";
 
   // E1f: "Meldingen komen te laat?" — the health card from the plan. It only
   // has something to say on Android (there is no background scheduler on
@@ -24,6 +26,7 @@
   let now = $state(Date.now());
   let loading = $state(true);
   let refreshedAt = $state(0);
+  let manualBusy = $state(false);
 
   async function refresh(): Promise<void> {
     loading = true;
@@ -40,8 +43,8 @@
 
   onMount(() => {
     void refresh();
-    // Keep the age text honest while the card is open.
-    const tick = setInterval(() => (now = Date.now()), 30_000);
+    // Keep the age/retry countdown honest while the card is open.
+    const tick = setInterval(() => (now = Date.now()), 1000);
     const onVisible = () => {
       if (document.visibilityState === "visible") void refresh();
     };
@@ -82,6 +85,25 @@
       if (typeof window !== "undefined") window.open(url, "_blank");
     }
   }
+
+  const syncing = $derived($syncStatus.state === "syncing" || manualBusy);
+  const retrySeconds = $derived(
+    $syncStatus.state === "error" && $syncStatus.retryAt != null
+      ? Math.max(0, Math.ceil(($syncStatus.retryAt - now) / 1000))
+      : null,
+  );
+
+  async function manualSync(): Promise<void> {
+    if ($personId == null || manualBusy) return;
+    manualBusy = true;
+    try {
+      await runSync($personId);
+    } catch {
+      // syncStatus already carries the calm Dutch message.
+    } finally {
+      manualBusy = false;
+    }
+  }
 </script>
 
 {#if health.supported}
@@ -109,8 +131,9 @@
         </span>
       </div>
       <div class="flex items-center justify-between gap-3">
-        <span class="text-body-small text-gray-300">Batterij-optimalisatie</span
-        >
+        <span class="text-body-small text-gray-300">
+          Batterij-optimalisatie
+        </span>
         <span
           class="text-label-medium {health.ignoringBatteryOptimizations ===
           false
@@ -135,9 +158,9 @@
         </span>
       </div>
       <div class="flex items-center justify-between gap-3">
-        <span class="text-body-small text-gray-300"
-          >Automatisch Niet Storen</span
-        >
+        <span class="text-body-small text-gray-300">
+          Automatisch Niet Storen
+        </span>
         <span
           class="text-label-medium {health.dndAccessGranted === false
             ? 'text-amber-400'
@@ -148,8 +171,9 @@
       </div>
       <div class="h-[1px] bg-white/5"></div>
       <div class="flex items-center justify-between gap-3">
-        <span class="text-body-small text-gray-300">Laatste geslaagde sync</span
-        >
+        <span class="text-body-small text-gray-300">
+          Laatste geslaagde sync
+        </span>
         <span
           class="text-label-medium {nightSleep
             ? 'text-gray-500'
@@ -254,3 +278,65 @@
     {/if}
   </div>
 {/if}
+
+<div class="glass p-5 rounded-m3-md border-white/5 space-y-4">
+  <div class="space-y-1">
+    <p class="text-title-small text-gray-100">Synchronisatie</p>
+    <p class="text-label-medium text-gray-500 leading-relaxed">
+      Friday bewaart je gegevens in een verborgen Magister-afspraak. Een
+      mislukte ronde verandert niets aan je balans of planning; we proberen het
+      rustig opnieuw.
+    </p>
+  </div>
+
+  {#if syncing}
+    <div class="flex items-center gap-2 text-body-small text-gray-300">
+      <span
+        class="inline-block h-3 w-3 rounded-full border-2 border-primary-400 border-t-transparent animate-spin"
+        aria-hidden="true"
+      ></span>
+      Bezig met synchroniseren…
+    </div>
+  {:else if $syncStatus.state === "error"}
+    <div
+      class="rounded-m3-sm border border-amber-500/25 bg-amber-500/5 p-3 space-y-1"
+    >
+      <p class="text-label-medium text-amber-200/90 leading-relaxed">
+        {$syncStatus.message}
+      </p>
+      {#if retrySeconds != null && retrySeconds > 0}
+        <p class="text-label-small text-gray-500">
+          Nieuwe poging over {retrySeconds} s.
+        </p>
+      {/if}
+      {#if $syncStatus.lastResult == null && $syncStatus.consecutiveFailures}
+        <p class="text-label-small text-gray-600">
+          {$syncStatus.consecutiveFailures} mislukte poging(en) op rij.
+        </p>
+      {/if}
+    </div>
+  {:else if $syncStatus.state === "ok"}
+    <p class="text-label-medium text-emerald-400 leading-relaxed">
+      {$syncStatus.message}
+    </p>
+  {:else}
+    <p class="text-label-medium text-gray-500">
+      Nog niet gesynchroniseerd in deze sessie.
+    </p>
+  {/if}
+
+  <div class="flex flex-wrap gap-2">
+    <Button
+      variant="tonal"
+      onclick={() => manualSync()}
+      disabled={syncing || $personId == null}
+      class="text-label-small!"
+    >
+      {syncing
+        ? "Bezig…"
+        : $syncStatus.state === "error"
+          ? "Opnieuw proberen"
+          : "Nu synchroniseren"}
+    </Button>
+  </div>
+</div>

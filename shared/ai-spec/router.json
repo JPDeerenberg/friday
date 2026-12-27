@@ -27,6 +27,8 @@
         "\\buitval",
         "\\blokaal",
         "\\bagenda",
+        "\\bafspraak",
+        "\\bafspraken",
         "\\bvandaag",
         "\\bmorgen",
         "\\bdeze week"
@@ -105,6 +107,28 @@
         "\\bbronnen",
         "\\bleermiddel",
         "\\bprofiel"
+      ]
+    },
+    {
+      "pack": "search",
+      "patterns": [
+        "\\bzoek",
+        "\\bzoeken",
+        "\\bdoorzoek",
+        "\\bvind",
+        "\\boverzicht",
+        "\\bdagoverzicht",
+        "\\bweekoverzicht",
+        "\\bkomende toets",
+        "\\baankomende toets",
+        "\\bopenstaand huiswerk",
+        "\\bnog niet afgerond",
+        "\\bniet afgerond",
+        "\\bmijn vakken",
+        "\\bwelke vakken",
+        "\\bdocenten",
+        "\\bleraren",
+        "\\bwie geeft"
       ]
     }
   ],

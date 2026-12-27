@@ -1,0 +1,4 @@
+#!/bin/sh
+# Placeholder: release workflow overwrites this with the built Rust sidecar.
+echo "friday-notifier sidecar placeholder; build crates/friday-notifier (see docs/NOTIFIER.md)" >&2
+exit 1

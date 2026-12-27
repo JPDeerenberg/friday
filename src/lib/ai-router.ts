@@ -35,6 +35,7 @@ export const ROUTER_PACKS = [
   "notes",
   "reminders",
   "info",
+  "search",
 ] as const;
 
 export type RouterPack = (typeof ROUTER_PACKS)[number];

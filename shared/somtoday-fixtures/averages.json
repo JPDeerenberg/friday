@@ -1,0 +1,44 @@
+{
+  "gemiddelden": [
+    {
+      "vakkeuze": {
+        "vak": {
+          "UUID": "vak-wiskunde-b",
+          "naam": "Wiskunde B",
+          "afkorting": "wisB"
+        },
+        "vrijstelling": false
+      },
+      "niveauOmschrijving": "HAVO",
+      "afwijkendNiveauOmschrijving": "VWO",
+      "voortgangsdossierResultaat": {
+        "formattedResultaat": "6,8",
+        "cijfer": 6.8,
+        "isVoldoende": true,
+        "formattedResultaatAlternatief": "7,4",
+        "cijferAlternatief": 7.4,
+        "isVoldoendeAlternatief": true
+      },
+      "voortgangsdossierResultaatAfwijkend": {
+        "formattedResultaat": "6,9",
+        "cijfer": 6.9
+      }
+    },
+    {
+      "vakkeuze": {
+        "vak": {
+          "UUID": "vak-nederlands",
+          "naam": "Nederlands",
+          "afkorting": "ne"
+        },
+        "vrijstelling": true
+      },
+      "voortgangsdossierResultaat": {
+        "cijfer": 5.4,
+        "isVoldoende": false
+      }
+    },
+    {}
+  ],
+  "voortgangsdossierGemiddelde": 6.9
+}

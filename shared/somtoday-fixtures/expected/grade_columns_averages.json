@@ -1,0 +1,41 @@
+[
+  {
+    "HeeftOnderliggendeKolommen": false,
+    "Id": 5715509968437061,
+    "IsDocentKolom": false,
+    "IsHerkansingKolom": false,
+    "IsPTAKolom": false,
+    "KolomKop": "Gemiddelde",
+    "KolomNaam": "Gemiddelde",
+    "KolomNummer": null,
+    "KolomOmschrijving": "HAVO",
+    "KolomSoort": 2,
+    "KolomVolgNummer": null
+  },
+  {
+    "HeeftOnderliggendeKolommen": false,
+    "Id": 8794129146277950,
+    "IsDocentKolom": false,
+    "IsHerkansingKolom": false,
+    "IsPTAKolom": false,
+    "KolomKop": "Gemiddelde",
+    "KolomNaam": "Gemiddelde",
+    "KolomNummer": null,
+    "KolomOmschrijving": "Gemiddelde",
+    "KolomSoort": 2,
+    "KolomVolgNummer": null
+  },
+  {
+    "HeeftOnderliggendeKolommen": false,
+    "Id": 8849448782022613,
+    "IsDocentKolom": false,
+    "IsHerkansingKolom": false,
+    "IsPTAKolom": false,
+    "KolomKop": "Gemiddelde",
+    "KolomNaam": "Gemiddelde",
+    "KolomNummer": null,
+    "KolomOmschrijving": "Gemiddelde",
+    "KolomSoort": 2,
+    "KolomVolgNummer": null
+  }
+]
