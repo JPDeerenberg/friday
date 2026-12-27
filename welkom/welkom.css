@@ -1388,6 +1388,76 @@ h2 {
   font-size: 0.78rem !important;
 }
 
+.install-subhead {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 1.1rem;
+  font-size: 0.95rem;
+  letter-spacing: -0.01em;
+}
+
+.install-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.35rem;
+  height: 1.35rem;
+  flex: none;
+  border: 1px solid rgba(216, 180, 254, 0.25);
+  border-radius: 50%;
+  background: rgba(216, 180, 254, 0.12);
+  color: var(--accent);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.install-details summary {
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.install-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.install-details summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 0.25rem;
+  border-radius: 0.35rem;
+}
+
+.install-details-title {
+  flex: 1;
+}
+
+.install-details-icon {
+  width: 0.55rem;
+  height: 0.55rem;
+  flex: none;
+  margin-right: 0.15rem;
+  border-right: 2px solid var(--muted);
+  border-bottom: 2px solid var(--muted);
+  transform: rotate(45deg);
+  transition: transform 0.2s ease;
+}
+
+.install-details[open] .install-details-icon {
+  transform: rotate(225deg);
+}
+
+.install-details-body {
+  padding-top: 0.65rem;
+}
+
+.install-card > .install-note,
+.install-details-body > .install-note {
+  margin-top: 0.35rem;
+  color: var(--muted-2);
+  font-size: 0.82rem;
+}
+
 .steps {
   margin: 0.8rem 0 0;
   padding-left: 1.2rem;
