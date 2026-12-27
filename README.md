@@ -4,7 +4,7 @@
 
 # Friday
 
-<p align="center"><strong>Jouw Magister, als een spel dat je wint.</strong></p>
+<p align="center"><strong>Je Magister, zonder bullshit.</strong></p>
 
 <p align="center">Een open-source Magister-client voor je rooster, cijfers, berichten en huiswerk — op Windows, Linux, macOS, Android, iPhone en in je browser.</p>
 
