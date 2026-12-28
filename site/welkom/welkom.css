@@ -1212,6 +1212,187 @@ h2 {
   font-weight: 650;
 }
 
+/* offline visual */
+
+.visual--offline {
+  background:
+    radial-gradient(
+      60% 75% at 25% 15%,
+      rgba(126, 226, 196, 0.18),
+      transparent 65%
+    ),
+    linear-gradient(145deg, rgba(255, 255, 255, 0.035), rgba(0, 0, 0, 0.14));
+}
+
+.offline-panel {
+  position: absolute;
+  top: 12%;
+  left: 50%;
+  width: 70%;
+  padding: 0.95rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.95rem;
+  background: rgba(16, 12, 30, 0.84);
+  box-shadow: 0 1rem 2.4rem rgba(0, 0, 0, 0.3);
+  transform: translateX(-50%) rotate(-1.5deg);
+}
+
+.offline-head {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--muted-2);
+  font-size: 0.6rem;
+  font-weight: 750;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.offline-status-dot {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--mint);
+  box-shadow: 0 0 0.6rem rgba(126, 226, 196, 0.8);
+}
+
+.offline-list {
+  margin: 0.65rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.offline-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.4rem 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  color: var(--muted);
+  font-size: 0.66rem;
+  font-weight: 600;
+}
+
+.offline-list em {
+  color: var(--mint);
+  font-size: 0.54rem;
+  font-style: normal;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.offline-foot {
+  display: block;
+  margin-top: 0.45rem;
+  color: var(--muted-2);
+  font-size: 0.54rem;
+}
+
+/* games visual */
+
+.visual--games {
+  background:
+    radial-gradient(
+      50% 70% at 20% 20%,
+      rgba(255, 212, 121, 0.16),
+      transparent 65%
+    ),
+    radial-gradient(
+      50% 70% at 85% 80%,
+      rgba(126, 226, 196, 0.12),
+      transparent 65%
+    ),
+    linear-gradient(145deg, rgba(255, 255, 255, 0.035), rgba(0, 0, 0, 0.14));
+}
+
+.game-card {
+  position: absolute;
+  padding: 0.85rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.9rem;
+  background: rgba(16, 12, 30, 0.85);
+  box-shadow: 0 1rem 2.4rem rgba(0, 0, 0, 0.3);
+}
+
+.game-card--blackjack {
+  top: 10%;
+  left: 7%;
+  width: 43%;
+  transform: rotate(-4deg);
+}
+
+.game-card--beurs {
+  right: 6%;
+  bottom: 9%;
+  width: 47%;
+  transform: rotate(3deg);
+}
+
+.game-label {
+  display: block;
+  color: var(--muted-2);
+  font-size: 0.55rem;
+  font-weight: 750;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.playing-cards {
+  display: flex;
+  gap: 0.35rem;
+  margin-top: 0.45rem;
+}
+
+.playing-card {
+  display: grid;
+  width: 2rem;
+  height: 2.8rem;
+  place-items: center;
+  border-radius: 0.35rem;
+  background: var(--text);
+  color: #171025;
+  font-size: 0.78rem;
+  font-weight: 850;
+}
+
+.playing-card--back {
+  border: 1px solid var(--line-strong);
+  background: linear-gradient(145deg, #4b2479, #1a1030);
+  color: var(--accent);
+}
+
+.game-card--blackjack strong {
+  display: block;
+  margin-top: 0.55rem;
+  color: var(--amber);
+  font-size: 0.78rem;
+  font-weight: 750;
+}
+
+.game-card--beurs strong {
+  display: block;
+  margin-top: 0.45rem;
+  font-size: 1.05rem;
+  letter-spacing: -0.03em;
+}
+
+.stock-chart {
+  display: block;
+  width: 100%;
+  height: 2.2rem;
+  margin-top: 0.35rem;
+  color: var(--mint);
+}
+
+.stock-up {
+  display: inline-block;
+  margin-top: 0.25rem;
+  color: var(--mint);
+  font-size: 0.58rem;
+  font-weight: 750;
+}
+
 /* ------------------------------------------------------------- trust bar */
 
 .trust {
