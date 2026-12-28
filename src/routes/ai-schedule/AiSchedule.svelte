@@ -33,6 +33,8 @@
   import PlanQuickAddSheet from "#lib/components/ai-schedule/PlanQuickAddSheet.svelte";
   import PlanItemSheet from "#lib/components/ai-schedule/PlanItemSheet.svelte";
   import DayTimeline from "#lib/components/ai-schedule/DayTimeline.svelte";
+  import AgendaWeekList from "#lib/components/AgendaWeekList.svelte";
+  import type { AgendaWeekListDay } from "#lib/agenda-week-list.ts";
   import { on } from "svelte/events";
   import { slide } from "svelte/transition";
   import {
@@ -579,6 +581,12 @@
   function prevDay() {
     stepDays(showWeekView ? -7 : -1);
   }
+  function nextWeek() {
+    stepDays(7);
+  }
+  function prevWeek() {
+    stepDays(-7);
+  }
   function goToToday() {
     if (isOnToday) return;
     navigateToDay(new Date(todayTarget));
@@ -680,7 +688,8 @@
   function dayBreaks(
     lessons: CalendarEvent[],
   ): { minutes: number; start: string }[] {
-    if (!$userSettings.showBreakSeparator) return [];
+    // Friday's plan always shows breaks with their duration; the agenda keeps
+    // its own Pauze-indicatie toggle.
     const out: { minutes: number; start: string }[] = [];
     for (let i = 1; i < lessons.length; i++) {
       const prev = lessons[i - 1];
@@ -865,6 +874,33 @@
       };
     });
   });
+
+  const planWeekListDays = $derived.by((): AgendaWeekListDay[] =>
+    weekViewDays.map((day) => ({
+      date: day.date,
+      isToday: day.isToday,
+      isSelected: day.isSelected,
+      entries: day.merged.map((entry) => {
+        if (entry.kind === "lesson")
+          return {
+            kind: "lesson" as const,
+            key: `lesson-${entry.event.Id ?? entry.event.Start}`,
+            app: entry.event,
+          };
+        if (entry.kind === "ai")
+          return {
+            kind: "ai" as const,
+            key: `ai-${entry.item.id}`,
+            item: entry.item,
+          };
+        return {
+          kind: "break" as const,
+          key: `break-${entry.start}-${entry.minutes}`,
+          minutes: entry.minutes,
+        };
+      }),
+    })),
+  );
 
   const grid = $derived.by(() => {
     let minH = 8,
@@ -1567,12 +1603,16 @@
   let touchStartY = 0;
   let isDragging = $state(false);
   let isHorizontalSwipe = false;
+  let swipeOrigin: "day-bar" | "content" = "content";
 
   function handleTouchStart(e: TouchEvent) {
     touchStartX = e.touches[0].clientX;
     touchStartY = e.touches[0].clientY;
     isDragging = false;
     isHorizontalSwipe = false;
+    swipeOrigin = (e.target as Element).closest?.("[data-daybar]")
+      ? "day-bar"
+      : "content";
   }
   function handleTouchMove(e: TouchEvent) {
     const dx = e.touches[0].clientX - touchStartX;
@@ -1592,8 +1632,14 @@
       swipeOffset = dx > 0 ? window.innerWidth : -window.innerWidth;
       isAnimating = true;
       setTimeout(() => {
-        if (dx > 0) prevDay();
-        else nextDay();
+        isAnimating = false;
+        if (swipeOrigin === "day-bar" || showWeekView) {
+          if (dx > 0) prevWeek();
+          else nextWeek();
+        } else {
+          if (dx > 0) prevDay();
+          else nextDay();
+        }
         noTransition = true;
         swipeOffset =
           dx > 0 ? -window.innerWidth * 0.3 : window.innerWidth * 0.3;
@@ -1610,21 +1656,43 @@
     }
     isDragging = false;
   }
+  function handleTouchCancel() {
+    isDragging = false;
+    isHorizontalSwipe = false;
+    swipeOffset = 0;
+  }
+  function findScrollParent(node: HTMLElement): HTMLElement | null {
+    let el = node.parentElement;
+    while (el && el !== document.body) {
+      const overflowY = getComputedStyle(el).overflowY;
+      if (overflowY === "auto" || overflowY === "scroll") return el;
+      el = el.parentElement;
+    }
+    return null;
+  }
   function swipeGesture(node: HTMLDivElement) {
-    const removeTouchStart = on(node, "touchstart", handleTouchStart, {
+    // Touches in the empty area below the content land on the layout's scroll
+    // container instead of this node, so listen there too (same as Agenda).
+    const target = findScrollParent(node) ?? node;
+    const previousTouchAction = target.style.touchAction;
+    target.style.touchAction = "pan-y";
+    const removeTouchStart = on(target, "touchstart", handleTouchStart, {
       passive: false,
     });
-    const removeTouchMove = on(node, "touchmove", handleTouchMove, {
+    const removeTouchMove = on(target, "touchmove", handleTouchMove, {
       passive: false,
     });
-    const removeTouchEnd = on(node, "touchend", handleTouchEnd, {
+    const removeTouchEnd = on(target, "touchend", handleTouchEnd, {
       passive: false,
     });
+    const removeTouchCancel = on(target, "touchcancel", handleTouchCancel);
     return {
       destroy() {
         removeTouchStart();
         removeTouchMove();
         removeTouchEnd();
+        removeTouchCancel();
+        target.style.touchAction = previousTouchAction;
       },
     };
   }
@@ -1972,9 +2040,16 @@
                           PX_PER_HOUR}px;"
                         title="{br.minutes} min pauze"
                       >
-                        <div
-                          class="border-t border-dashed border-surface-500/40"
-                        ></div>
+                        <div class="relative">
+                          <div
+                            class="border-t border-dashed border-surface-500/40"
+                          ></div>
+                          <span
+                            class="absolute right-0 -top-4 px-1 rounded bg-surface-950/70 text-[10px] text-gray-400 tabular-nums whitespace-nowrap"
+                          >
+                            {br.minutes} min
+                          </span>
+                        </div>
                       </div>
                     {/each}
                     {#each day.slots as s}
@@ -2021,7 +2096,7 @@
                       {:else if s.kind === "ai" && s.item}
                         {@const item = s.item}
                         <button
-                          onclick={() => navigateToDay(new Date(day.date))}
+                          onclick={() => openItemSheet(item)}
                           class="absolute rounded-m3-sm border px-2 py-1.5 text-left overflow-hidden transition-all hover:brightness-125 cursor-pointer {item.status ===
                           'completed'
                             ? 'bg-surface-800/50 border-surface-700/40 opacity-60'
@@ -2053,156 +2128,19 @@
           </div>
         </div>
       {:else}
-        <!-- Mobile week list: day sections with merged rows -->
-        <div class="space-y-3">
-          {#each weekViewDays as day}
-            <div
-              class="rounded-m3-md overflow-hidden border {day.isToday
-                ? 'border-primary-500/40 bg-primary-500/5'
-                : 'border-surface-800/40 bg-surface-900/30'}"
-            >
-              <div class="flex items-stretch">
-                <button
-                  onclick={() => navigateToDay(new Date(day.date))}
-                  class="flex-1 flex items-center justify-between px-3 py-2 {day.isToday
-                    ? 'bg-primary-500/10'
-                    : 'bg-surface-900/50'}"
-                >
-                  <span class="flex items-center gap-2">
-                    <span
-                      class="text-label-medium {day.isToday
-                        ? 'text-primary-300'
-                        : 'text-gray-500'}"
-                    >
-                      {day.date.toLocaleDateString("nl-NL", {
-                        weekday: "long",
-                      })}
-                    </span>
-                    <span
-                      class="text-title-small {day.isToday
-                        ? 'text-white'
-                        : 'text-gray-300'}"
-                    >
-                      {day.date.getDate()}
-                    </span>
-                  </span>
-                  {#if day.isToday}
-                    <span
-                      class="text-label-small text-primary-400 px-2 py-0.5 rounded-m3-full bg-primary-500/15"
-                    >
-                      Vandaag
-                    </span>
-                  {/if}
-                </button>
-                <button
-                  type="button"
-                  onclick={() => openQuickAdd(localDateKey(day.date))}
-                  aria-label="Item toevoegen op {localDateKey(day.date)}"
-                  title="Item toevoegen"
-                  class="w-11 shrink-0 flex items-center justify-center text-title-medium text-primary-300 hover:bg-primary-500/15 border-l border-surface-800/40"
-                >
-                  +
-                </button>
-              </div>
-              <div class="divide-y divide-surface-800/40">
-                {#each day.merged as s}
-                  {#if s.kind === "lesson" && s.event}
-                    {@const app = s.event}
-                    {@const absence = absenceOf(app)}
-                    <button
-                      type="button"
-                      onclick={() => openLesson(app)}
-                      class="w-full flex items-center gap-2 px-3 py-2.5 text-left hover:bg-surface-800/50 transition-colors"
-                    >
-                      <span
-                        class="text-label-small tabular-nums {app.Status ===
-                          4 || app.Status === 5
-                          ? 'text-red-400'
-                          : 'text-primary-300'} w-10 shrink-0"
-                      >
-                        {formatTime(app.Start)}
-                      </span>
-                      <span
-                        class="flex-1 min-w-0 text-title-small truncate {app.Status ===
-                          4 || app.Status === 5
-                          ? 'text-red-400 line-through'
-                          : 'text-white'}"
-                      >
-                        {app.Vakken?.[0]?.Naam || app.Omschrijving || "Vrij"}
-                      </span>
-                      {#if absence}
-                        <span
-                          class="text-label-small text-amber-300 shrink-0 px-1.5 py-0.5 rounded-m3-full bg-amber-500/15 border border-amber-500/30"
-                          title={absenceDetail(absence)}
-                        >
-                          {absenceLabel(absence)}
-                        </span>
-                      {/if}
-                      {#if app.Lokatie}<span
-                          class="text-label-small text-gray-500 shrink-0"
-                        >
-                          {app.Lokatie}
-                        </span>{/if}
-                      {#if app.InfoType === 1 && !app.Afgerond}
-                        <span
-                          class="w-1.5 h-1.5 rounded-full bg-primary-400 shrink-0"
-                          title="Huiswerk"
-                        ></span>
-                      {/if}
-                    </button>
-                  {:else if s.kind === "break"}
-                    <div class="w-full flex items-center gap-2 px-3 py-1">
-                      <span class="w-10 shrink-0"></span>
-                      <div class="h-px flex-1 bg-surface-600/50"></div>
-                      <span
-                        class="text-label-small text-gray-500 tabular-nums shrink-0"
-                      >
-                        {s.minutes} min pauze
-                      </span>
-                    </div>
-                  {:else if s.kind === "ai" && s.item}
-                    {@const item = s.item}
-                    <div
-                      class="w-full flex items-center gap-2 px-3 py-2 text-left bg-emerald-500/5"
-                    >
-                      <span
-                        class="text-label-small tabular-nums text-emerald-300 w-10 shrink-0"
-                      >
-                        {formatTime(item.start)}
-                      </span>
-                      <span
-                        class="flex-1 min-w-0 text-title-small truncate text-emerald-100"
-                      >
-                        {item.title}
-                      </span>
-                      {#if item.status !== "completed"}
-                        <button
-                          onclick={() => doComplete(item.id)}
-                          aria-label="Markeer als klaar"
-                          class="w-7 h-7 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 flex items-center justify-center shrink-0"
-                        >
-                          <svg
-                            class="w-3.5 h-3.5"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="4"
-                          >
-                            <path d="M20 6L9 17L4 12" />
-                          </svg>
-                        </button>
-                      {/if}
-                    </div>
-                  {/if}
-                {:else}
-                  <p class="px-3 py-2.5 text-label-small text-gray-600">
-                    Geen lessen of planning
-                  </p>
-                {/each}
-              </div>
-            </div>
-          {/each}
-        </div>
+        <AgendaWeekList
+          days={planWeekListDays}
+          onOpenDay={(date) => {
+            selectedDate = new Date(date);
+            $userSettings.weekView = "off";
+          }}
+          onAddDay={(date) => openQuickAdd(localDateKey(date))}
+          onOpenLesson={openLesson}
+          onToggleDone={toggleDone}
+          onOpenAi={openItemSheet}
+          onCompleteAi={doComplete}
+          onDeleteAi={doDelete}
+        />
       {/if}
     {:else}
       <DayTimeline
@@ -2216,6 +2154,7 @@
         compactView={$userSettings.compactView}
         onAdd={openQuickAddFromDay}
         onOpenLesson={openLesson}
+        onToggleDone={toggleDone}
         onOpenItem={openItemSheet}
         onComplete={doComplete}
         onDismiss={doDismiss}

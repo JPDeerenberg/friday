@@ -206,6 +206,8 @@
 
 <style>
   .sim {
+    width: 100%;
+    min-width: 0;
     border-radius: 1.5rem;
     padding: 1.1rem 1.2rem 1.2rem;
     border: 1px solid color-mix(in oklch, white, transparent 92%);

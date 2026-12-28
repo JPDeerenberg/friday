@@ -2,7 +2,12 @@
   import { X } from "@lucide/svelte";
   import Button from "#lib/components/Button.svelte";
   import Chip from "#lib/components/Chip.svelte";
-  import { addDays, localDateKey, localIsoNoTz } from "#lib/local-date.ts";
+  import {
+    addDays,
+    localDateKey,
+    localIsoNoTz,
+    parseLocalDate,
+  } from "#lib/local-date.ts";
   import {
     wallNow,
     type PlanLesson,
@@ -70,6 +75,7 @@
 
   let title = $state("");
   let description = $state("");
+  let location = $state("");
   let kind = $state<QuickAddKind>("study");
   let initialKind = $state<QuickAddKind>("study");
   let selectedSubject = $state<string | null>(null);
@@ -158,6 +164,37 @@
     });
   });
 
+  const rescheduleTimes = $derived.by((): DraggedTimes | null => {
+    if (!item || !plannable) return null;
+    const base = previewTimes ?? { start: item.start, end: item.end };
+    return findNextFreeMoment({
+      item: { ...item, start: base.start, end: base.end },
+      earliestStart: base.end,
+      lessons,
+      items,
+      settings,
+      cutoffTime,
+      nowMs: wallNow(),
+      searchDays: 14,
+    });
+  });
+
+  function rescheduleLabel(times: DraggedTimes): string {
+    const day = wallDayKey(times.start);
+    if (!day) return `${labelHm(times.start)}–${labelHm(times.end)}`;
+    try {
+      const d = parseLocalDate(day);
+      const dayLabel = d.toLocaleDateString("nl-NL", {
+        weekday: "short",
+        day: "numeric",
+        month: "short",
+      });
+      return `${dayLabel} ${labelHm(times.start)}–${labelHm(times.end)}`;
+    } catch {
+      return `${day} ${labelHm(times.start)}–${labelHm(times.end)}`;
+    }
+  }
+
   $effect(() => {
     if (!open) {
       initKey = "";
@@ -171,6 +208,7 @@
     initKey = key;
     title = item.title;
     description = item.description ?? "";
+    location = item.location ?? "";
     initialKind = kindForItem(item);
     kind = initialKind;
     selectedSubject = item.related_subject ?? null;
@@ -207,6 +245,7 @@
         ...item,
         title: title.trim() || autoQuickAddTitle(kind, selectedSubject),
         description: description.trim() || null,
+        location: location.trim() || null,
         item_type: itemType,
         start: startIso,
         end: endIso,
@@ -246,6 +285,29 @@
   async function applyFix() {
     if (!item || !conflictFix || saving) return;
     await saveWithTimes(conflictFix.start, conflictFix.end);
+  }
+
+  async function applyReschedule() {
+    if (!item || !rescheduleTimes || saving) return;
+    await saveWithTimes(rescheduleTimes.start, rescheduleTimes.end);
+  }
+
+  async function handleReopen() {
+    if (!item || saving) return;
+    saving = true;
+    try {
+      await onSave({
+        ...item,
+        status: "planned",
+        completed_at: null,
+        updated_at: localIsoNoTz(new Date()),
+      });
+      open = false;
+    } catch (e) {
+      error = String(e);
+    } finally {
+      saving = false;
+    }
   }
 
   async function doCopy(copy: AiScheduleItem) {
@@ -413,6 +475,30 @@
           {:else}
             <p class="text-label-small text-gray-600">Geen vakken bekend.</p>
           {/if}
+          <input
+            type="text"
+            value={selectedSubject ?? ""}
+            oninput={(e) =>
+              (selectedSubject = e.currentTarget.value.trim()
+                ? e.currentTarget.value
+                : null)}
+            placeholder="Of typ een vak…"
+            aria-label="Vak"
+            class="w-full px-3 py-2 rounded-m3-xs bg-surface-800 border border-surface-700 text-white text-body-small focus:outline-none focus:border-primary-500"
+          />
+        </div>
+
+        <div class="space-y-2">
+          <label for="planItemLocation" class="text-label-medium text-gray-500">
+            Lokaal / ruimte
+          </label>
+          <input
+            id="planItemLocation"
+            type="text"
+            bind:value={location}
+            placeholder="bv. B2.14 of thuis"
+            class="w-full px-3 py-2.5 rounded-m3-xs bg-surface-800 border border-surface-700 text-white focus:outline-none focus:border-primary-500"
+          />
         </div>
 
         <div class="space-y-2">
@@ -484,6 +570,18 @@
           </div>
         </div>
 
+        {#if plannable && rescheduleTimes}
+          <Button
+            variant="tonal"
+            size="sm"
+            onclick={applyReschedule}
+            disabled={saving}
+            class="w-full h-10! text-label-medium"
+          >
+            Verplaats naar {rescheduleLabel(rescheduleTimes)}
+          </Button>
+        {/if}
+
         {#if plannable && previewConflicts.length > 0}
           <div
             class="p-3 rounded-m3-sm bg-red-500/10 border border-red-500/30 space-y-2"
@@ -514,7 +612,7 @@
 
         <div class="space-y-2">
           <label for="planItemDesc" class="text-label-medium text-gray-500">
-            Notitie
+            Huiswerk / notitie
           </label>
           <textarea
             id="planItemDesc"
@@ -597,6 +695,16 @@
             >
               ✓ Klaar
             </Button>
+          {:else}
+            <Button
+              variant="tonal"
+              size="sm"
+              onclick={handleReopen}
+              disabled={saving}
+              class="flex-1 h-10! text-label-medium"
+            >
+              Heropenen
+            </Button>
           {/if}
           <Button
             variant="tonal"
@@ -605,7 +713,7 @@
             disabled={saving}
             class="flex-1 h-10! text-label-medium !text-red-300"
           >
-            Wis
+            Verwijderen
           </Button>
         </div>
         <Button

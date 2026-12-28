@@ -5,6 +5,7 @@
   import IconButton from "#lib/components/IconButton.svelte";
   import DropdownMenu from "#lib/components/DropdownMenu.svelte";
   import type { PlanAutomationLevel } from "#lib/plan-automation.ts";
+  import { Sparkles, RefreshCw } from "@lucide/svelte";
 
   let {
     selectedDate,
@@ -78,12 +79,8 @@
 <header
   class="sticky top-0 z-20 bg-surface-950/90 backdrop-blur-xl border-b border-surface-800/30 px-3 py-2 md:px-4 md:py-2.5"
 >
-  <div
-    class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 md:flex-nowrap"
-  >
-    <div
-      class="flex items-center gap-1.5 min-w-0 flex-1 max-sm:flex-[1_1_100%]"
-    >
+  <div class="flex flex-nowrap items-center justify-between gap-2">
+    <div class="flex items-center gap-1.5 min-w-0 flex-1">
       <label
         class="flex flex-col relative cursor-pointer group min-w-0 shrink max-sm:flex-1"
       >
@@ -178,19 +175,7 @@
             }}
             role="menuitem"
           >
-            <svg
-              class="w-4 h-4 text-primary-400 shrink-0"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path
-                d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"
-              /><path d="M21 3v5h-5" />
-            </svg>
+            <Sparkles size={16} class="text-primary-400 shrink-0" />
             <span class="text-label-medium text-gray-200">
               Bijwerken (huiswerk &amp; toetsen)
             </span>
@@ -223,19 +208,7 @@
             }}
             role="menuitem"
           >
-            <svg
-              class="w-4 h-4 text-gray-400 shrink-0"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path
-                d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"
-              /><path d="M21 3v5h-5" />
-            </svg>
+            <RefreshCw size={16} class="text-gray-400 shrink-0" />
             <span class="text-label-medium text-gray-200">
               Alleen agenda verversen
             </span>
@@ -407,26 +380,6 @@
       <!-- Desktop view buttons -->
       <div class="hidden md:flex items-center gap-1.5">
         <IconButton
-          onclick={() => void onUpdate()}
-          class="hover:rotate-180 duration-500 shrink-0"
-          title="Bijwerken — huiswerk, toetsen en vrije tijd opnieuw plannen"
-          aria-label="Bijwerken"
-        >
-          <svg
-            class="w-3.5 h-3.5"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="3"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path
-              d="M21 3v5h-5"
-            />
-          </svg>
-        </IconButton>
-        <IconButton
           onclick={() =>
             ($userSettings.hideCancelled = !$userSettings.hideCancelled)}
           class="{$userSettings.hideCancelled
@@ -580,19 +533,7 @@
           title="Bijwerken — plan deze + volgende week opnieuw"
           aria-label="Bijwerken"
         >
-          <svg
-            class="w-3.5 h-3.5"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="3"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path
-              d="M21 3v5h-5"
-            />
-          </svg>
+          <Sparkles size={14} />
         </IconButton>
         <IconButton
           onclick={onAdd}
@@ -630,9 +571,7 @@
       </div>
     </div>
 
-    <div
-      class="flex flex-wrap items-center justify-end gap-1.5 shrink-0 max-sm:ml-auto"
-    >
+    <div class="flex items-center justify-end gap-1.5 shrink-0">
       <div class="flex md:hidden items-center gap-1.5">
         <IconButton
           onclick={() => void onUpdate()}
@@ -642,19 +581,7 @@
             ? 'animate-spin'
             : ''}"
         >
-          <svg
-            class="w-3.5 h-3.5"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="3"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path
-              d="M21 3v5h-5"
-            />
-          </svg>
+          <Sparkles size={14} />
         </IconButton>
         <IconButton
           onclick={onAdd}
@@ -673,50 +600,54 @@
           </svg>
         </IconButton>
       </div>
-      <IconButton
-        onclick={onPrev}
-        title={showWeekView ? "Vorige week" : "Vorige dag"}
-        aria-label="Vorige"
-      >
-        <svg
-          class="w-4 h-4"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="3"
-          stroke-linecap="round"
-          stroke-linejoin="round"
+      <div class="hidden md:flex">
+        <IconButton
+          onclick={onPrev}
+          title={showWeekView ? "Vorige week" : "Vorige dag"}
+          aria-label="Vorige"
         >
-          <path d="m15 18-6-6 6-6" />
-        </svg>
-      </IconButton>
+          <svg
+            class="w-4 h-4"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="3"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="m15 18-6-6 6-6" />
+          </svg>
+        </IconButton>
+      </div>
       <Button
         variant="tonal"
         onclick={onToday}
         disabled={isOnToday}
         title="Naar vandaag"
         aria-label="Naar vandaag"
-        class="px-4 h-8!"
+        class="px-3! md:px-4! h-8!"
       >
         Vandaag
       </Button>
-      <IconButton
-        onclick={onNext}
-        title={showWeekView ? "Volgende week" : "Volgende dag"}
-        aria-label="Volgende"
-      >
-        <svg
-          class="w-4 h-4"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="3"
-          stroke-linecap="round"
-          stroke-linejoin="round"
+      <div class="hidden md:flex">
+        <IconButton
+          onclick={onNext}
+          title={showWeekView ? "Volgende week" : "Volgende dag"}
+          aria-label="Volgende"
         >
-          <path d="m9 18 6-6-6-6" />
-        </svg>
-      </IconButton>
+          <svg
+            class="w-4 h-4"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="3"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="m9 18 6-6-6-6" />
+          </svg>
+        </IconButton>
+      </div>
     </div>
   </div>
 

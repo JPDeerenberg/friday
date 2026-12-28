@@ -2164,6 +2164,7 @@ async fn dispatch_schedule_tool(
                     .get("description")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                location: None,
                 item_type,
                 start: start.clone(),
                 end: end.clone(),
@@ -2487,6 +2488,7 @@ async fn dispatch_schedule_tool(
                 id: format!("work-{}-manual", assignment_id),
                 title: format!("Huiswerk {}", assignment_id),
                 description: Some("Duur ingesteld via MCP".to_string()),
+                location: None,
                 item_type: AiScheduleItemType::AssignmentWork,
                 start: now.clone(),
                 end: crate::ai::schedule::naive_to_iso(end_dt),
@@ -3359,6 +3361,7 @@ mod tests {
             id: "plan-1".to_string(),
             title: "Leren".to_string(),
             description: None,
+            location: None,
             item_type: crate::models::ai_schedule::AiScheduleItemType::StudyBlock,
             start: "2026-01-12T15:00:00".to_string(),
             end: "2026-01-12T16:00:00".to_string(),

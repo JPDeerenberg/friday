@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { Moon } from "@lucide/svelte";
+  import { GripVertical, Moon } from "@lucide/svelte";
+  import AgendaLessonCard from "#lib/components/AgendaLessonCard.svelte";
   import { fly } from "svelte/transition";
   import { formatTime } from "#lib/format.ts";
-  import { displayTeacherName } from "#lib/teachers.ts";
   import { userSettings } from "#lib/stores.ts";
   import { localDateKey, localIsoNoTz } from "#lib/local-date.ts";
   import type { AiScheduleItem, PlanDayEntry } from "#lib/ai-schedule-types.ts";
-  import type { Absence, CalendarEvent } from "#lib/types.ts";
+  import type { CalendarEvent } from "#lib/types.ts";
   import type { PlanLesson } from "#lib/web-planner.ts";
   import {
     blockDurationMinutes,
@@ -31,8 +31,10 @@
     planLessons = [],
     allItems = [],
     compactView = false,
+    writesEnabled = true,
     onAdd,
     onOpenLesson,
+    onToggleDone,
     onOpenItem,
     onComplete,
     onDismiss,
@@ -48,12 +50,14 @@
     planLessons: PlanLesson[];
     allItems: AiScheduleItem[];
     compactView?: boolean;
+    writesEnabled?: boolean;
     onAdd: (
       dayKey: string,
       preferredStart?: string,
       preferredDuration?: number,
     ) => void;
     onOpenLesson: (event: CalendarEvent) => void;
+    onToggleDone?: (event: CalendarEvent) => void;
     onOpenItem: (item: AiScheduleItem) => void;
     onComplete: (id: string) => void;
     onDismiss: (id: string) => void;
@@ -137,54 +141,6 @@
     return withNow;
   });
 
-  function absenceOf(app: CalendarEvent): Absence | null {
-    return app.merged_absence ?? app.Afwezigheid ?? null;
-  }
-  function absenceLabel(a: Absence): string {
-    if (a.Verantwoordingtype === 2 || a.Code === "L") return "Te laat";
-    if (a.Verantwoordingtype === 3 || a.Code === "S" || a.Code === "Z")
-      return "Ziek";
-    if (a.Verantwoordingtype === 4 || a.Code === "V") return "Verwijderd";
-    if (a.Verantwoordingtype === 7) return "Boeken vergeten";
-    if (a.Verantwoordingtype === 8) return "Huiswerk vergeten";
-    return "Afwezig";
-  }
-  function absenceDetail(a: Absence): string {
-    const from = a.Start ? formatTime(a.Start) : "";
-    const to = a.Eind ? formatTime(a.Eind) : "";
-    const range =
-      from && to
-        ? `${from}–${to}`
-        : from || a.Lesuur
-          ? `lesuur ${a.Lesuur}`
-          : "";
-    return [range, a.Omschrijving].filter(Boolean).join(" · ");
-  }
-  function lesuurLabel(e: CalendarEvent): string {
-    const lv = e.LesuurVan ?? null,
-      lt = e.LesuurTotMet ?? null;
-    if (lv && lt && lv !== lt) return `${lv}–${lt}`;
-    if (lv) return `${lv}`;
-    return "—";
-  }
-  function getInfoLabel(info: number) {
-    if (info === 1) return "Huiswerk";
-    if (info === 2) return "Toets";
-    if (info === 3) return "Tentamen";
-    if (info === 4) return "SO";
-    if (info === 5) return "Mondeling";
-    return "Afspraak";
-  }
-  function getInfoColor(info: number, afgerond = false) {
-    if (info === 1) {
-      if (afgerond)
-        return "border-surface-600 text-gray-400 bg-surface-700/40 opacity-60";
-      return "border-primary-400/60 text-primary-200 bg-primary-500/25";
-    }
-    if ([2, 3, 4, 5].includes(info))
-      return "border-red-400/60 text-red-200 bg-red-500/25";
-    return "border-surface-600 text-gray-300 bg-surface-700/50";
-  }
   function aiTypeLabel(t: string) {
     const m: Record<string, string> = {
       assignment_work: "Huiswerk",
@@ -340,36 +296,35 @@
 </script>
 
 <div class="space-y-2 md:space-y-3">
-  <div class="flex items-center justify-between gap-2 px-1">
-    <div class="min-w-0">
-      <p class="text-label-small text-primary-400 capitalize">
-        {date.toLocaleDateString("nl-NL", { weekday: "long" })}
-      </p>
-      <h3 class="text-title-small text-gray-300 capitalize">
-        {date.toLocaleDateString("nl-NL", {
-          day: "numeric",
-          month: "long",
-        })}
-      </h3>
-    </div>
-    <button
-      type="button"
-      onclick={() => onAdd(dateKey)}
-      class="flex items-center gap-1 h-9 px-3 rounded-m3-sm bg-primary-500/15 border border-primary-500/25 text-primary-300 text-label-medium hover:bg-primary-500/25 transition-colors"
-      aria-label="Item toevoegen op {dateKey}"
-      title="Item toevoegen"
-    >
-      <span class="text-title-medium leading-none">+</span>
-      <span class="hidden sm:inline">Toevoegen</span>
-    </button>
-  </div>
-
   {#if merged.length === 0}
-    <div class="glass p-6 rounded-m3-md border-white/5 text-center space-y-2">
-      <p class="text-title-small text-white">Geen lessen of planning</p>
-      <p class="text-body-small text-gray-500 max-w-[280px] mx-auto">
-        Tik op een vrij moment of voeg zelf een blok toe.
-      </p>
+    <div
+      class="flex-1 flex flex-col items-center justify-center py-16 text-center space-y-4"
+    >
+      <div
+        class="w-20 h-20 rounded-full bg-surface-800/80 border border-surface-700/50 flex items-center justify-center"
+      >
+        <svg
+          class="w-8 h-8 text-gray-600"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+        >
+          <path d="M8 2v4" /><path d="M16 2v4" /><rect
+            width="18"
+            height="18"
+            x="3"
+            y="4"
+            rx="2"
+          /><path d="M3 10h18" /><path d="M18 22 13 17l-3 3-5-5" />
+        </svg>
+      </div>
+      <div>
+        <h3 class="text-headline-small text-white mb-1">Geen lessen gepland</h3>
+        <p class="text-body-medium text-gray-500 max-w-[220px] leading-relaxed">
+          Tik op een vrij moment of voeg zelf een blok toe.
+        </p>
+      </div>
     </div>
   {/if}
 
@@ -399,109 +354,30 @@
       </button>
     {:else if row.kind === "lesson"}
       {@const app = row.event}
-      {@const absence = absenceOf(app)}
-      <button
-        type="button"
-        in:fly={{ y: 12, duration: 200 }}
-        onclick={() => onOpenLesson(app)}
-        aria-label="Open les {app.Vakken?.[0]?.Naam ||
-          app.Omschrijving ||
-          'vrij'}"
-        class="w-full text-left rounded-m3-md {compactView
-          ? 'p-2 flex gap-2'
-          : 'p-3 md:p-4 flex gap-3 md:gap-4'} border transition-colors hover:border-primary-500/50 {app.InfoType ===
-          1 && !app.Afgerond
-          ? 'bg-primary-500/14 border-primary-500/40'
-          : app.Status === 4 || app.Status === 5
-            ? 'bg-red-500/8 border-red-500/30'
-            : 'bg-surface-800/60 border-surface-700/40'}"
-      >
-        <div
-          class="flex flex-col items-center justify-center min-w-[36px] md:min-w-[42px] gap-0.5"
-        >
-          <span
-            class="text-label-small {app.Status === 4 || app.Status === 5
-              ? 'text-red-400'
-              : 'text-primary-400'}"
-          >
-            Les
-          </span>
-          <span class="text-title-large text-white leading-none">
-            {lesuurLabel(app)}
-          </span>
-          <div class="h-px w-4 bg-surface-600 my-0.5"></div>
-          <span class="text-label-small text-primary-300/80">
-            {formatTime(app.Start)}
-          </span>
-        </div>
-        <div class="w-px bg-surface-600/50 my-1"></div>
-        <div class="flex-1 min-w-0 flex flex-col justify-center">
-          <div class="flex items-center justify-between gap-1.5 mb-0.5">
-            <span class="text-title-medium text-white truncate">
-              {app.Vakken?.[0]?.Naam || app.Omschrijving || "Vrij"}
-            </span>
-            {#if app.Docenten?.[0] && !compactView}
-              <span
-                class="text-label-small text-gray-500 shrink-0 bg-surface-900/60 px-1.5 py-0.5 rounded-m3-sm border border-white/5"
-              >
-                {displayTeacherName(app.Docenten[0].Naam)}
-              </span>
-            {/if}
-          </div>
-          <div class="flex items-center gap-2.5 text-label-small text-gray-400">
-            <span class="truncate">{app.Lokatie || "—"}</span>
-            <span class="shrink-0">Tot {formatTime(app.Einde)}</span>
-            {#if absence && compactView}
-              <span
-                class="text-amber-300 truncate"
-                title={absenceDetail(absence)}
-              >
-                {absenceLabel(absence)}
-              </span>
-            {/if}
-          </div>
-          {#if absence && !compactView}
-            <div class="mt-1.5 flex">
-              <span
-                class="px-2 py-0.5 rounded-m3-sm text-label-small border border-amber-500/40 text-amber-300 bg-amber-500/10"
-                title={absenceDetail(absence)}
-              >
-                Afwezig · {absenceLabel(absence)}
-              </span>
-            </div>
-          {/if}
-          {#if !compactView}
-            {#if app.Status === 4 || app.Status === 5}
-              <div class="mt-1.5 flex">
-                <span
-                  class="px-2 py-0.5 rounded-m3-sm text-label-small border border-red-500/40 text-red-400 bg-red-500/10"
-                >
-                  Uitgevallen
-                </span>
-              </div>
-            {:else if app.InfoType && app.InfoType !== 0}
-              <div class="mt-1.5 flex">
-                <span
-                  class="px-2 py-0.5 rounded-m3-sm text-label-small border {getInfoColor(
-                    app.InfoType,
-                    !!app.Afgerond,
-                  )}"
-                >
-                  {getInfoLabel(app.InfoType)}
-                </span>
-              </div>
-            {/if}
-          {/if}
-        </div>
-      </button>
+      <AgendaLessonCard
+        {app}
+        {writesEnabled}
+        onOpen={onOpenLesson}
+        {onToggleDone}
+      />
     {:else if row.kind === "break"}
-      <div class="flex items-center gap-3 px-4 py-0.5 opacity-60">
-        <div class="w-8 flex justify-center">
-          <div class="h-4 w-px bg-surface-600"></div>
+      <div
+        class="flex items-center gap-3 px-4 py-1 opacity-40 group hover:opacity-100 transition-opacity"
+      >
+        <div class="w-8 flex flex-col items-center">
+          <div class="h-3 w-0.5 bg-surface-700"></div>
         </div>
-        <span class="text-label-small text-gray-500">
-          Pauze · {row.minutes} min
-        </span>
+        <div class="flex-1 flex items-center gap-2">
+          <div
+            class="h-[1px] flex-1 bg-gradient-to-r from-surface-700 to-transparent"
+          ></div>
+          <span class="text-label-small text-gray-500 whitespace-nowrap">
+            {row.minutes} min pauze
+          </span>
+          <div
+            class="h-[1px] flex-1 bg-gradient-to-l from-surface-700 to-transparent"
+          ></div>
+        </div>
       </div>
     {:else}
       {@const item = row.item}
@@ -537,16 +413,13 @@
         <div
           role="button"
           tabindex="0"
-          aria-label="{item.title} — tik om te bewerken, sleep om te verplaatsen"
+          aria-label="{item.title} — tik om te bewerken"
           data-plan-item-id={item.id}
-          onpointerdown={(e) => startDrag(e, item, "move")}
-          onpointermove={onDragMove}
-          onpointerup={onDragEnd}
-          onpointercancel={cancelDrag}
+          onclick={() => onOpenItem(item)}
           onkeydown={(e) => onCardKeydown(e, item)}
           class="w-full text-left rounded-m3-md {compactView
             ? 'p-2 flex gap-2'
-            : 'p-3 md:p-4 flex gap-3 md:gap-4'} border relative overflow-hidden touch-none select-none cursor-grab active:cursor-grabbing {aiCardStyle(
+            : 'p-3 md:p-4 flex gap-3 md:gap-4'} border relative overflow-hidden cursor-pointer active:scale-[0.995] {aiCardStyle(
             item,
           )} {dragging ? 'z-20 shadow-xl' : ''} {dragging &&
           dragConflicts.length > 0
@@ -558,6 +431,27 @@
             ? `transform: translateY(${drag?.deltaMin ?? 0}px);`
             : ""}
         >
+          <div
+            data-drag-handle
+            role="button"
+            tabindex="-1"
+            aria-label="Sleep om te verplaatsen"
+            title="Sleep om te verplaatsen"
+            onpointerdown={(e) => startDrag(e, item, "move")}
+            onpointermove={onDragMove}
+            onpointerup={onDragEnd}
+            onpointercancel={cancelDrag}
+            onclick={(e) => e.stopPropagation()}
+            onkeydown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onOpenItem(item);
+              }
+            }}
+            class="absolute top-1 right-1 z-10 p-1.5 rounded-m3-sm text-gray-500 hover:text-white hover:bg-white/10 cursor-grab touch-none select-none"
+          >
+            <GripVertical size={16} />
+          </div>
           <div
             class="flex flex-col items-center justify-center min-w-[36px] md:min-w-[42px] gap-0.5"
           >
@@ -624,6 +518,8 @@
                 dragging ? drag!.endIso : item.end,
               )}{item.related_subject
                 ? ` · ${item.related_subject}`
+                : ""}{item.location
+                ? ` · ${item.location}`
                 : ""}{item.estimated_minutes
                 ? ` · ${item.estimated_minutes} min`
                 : ""}
@@ -659,7 +555,7 @@
                 }}
                 class="px-3 py-1.5 rounded-m3-xs bg-red-500/10 border border-red-500/20 text-red-400 text-label-small hover:bg-red-500/20"
               >
-                Wis
+                Verwijder
               </button>
             </div>
           </div>
@@ -672,6 +568,9 @@
             tabindex="-1"
             class="absolute inset-x-10 bottom-0 h-3 cursor-ns-resize touch-none flex items-end justify-center"
             onpointerdown={(e) => startDrag(e, item, "resize")}
+            onpointermove={onDragMove}
+            onpointerup={onDragEnd}
+            onpointercancel={cancelDrag}
           >
             <span class="w-10 h-1 rounded-full bg-white/15"></span>
           </div>

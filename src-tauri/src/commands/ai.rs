@@ -2674,6 +2674,7 @@ async fn confirm_plan_add_batch(
             id,
             title,
             description: None,
+            location: None,
             item_type,
             start,
             end,
@@ -3007,6 +3008,7 @@ async fn handle_schedule_tool(
                     .get("description")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                location: None,
                 item_type,
                 start: start.clone(),
                 end: end.clone(),
@@ -3474,6 +3476,7 @@ async fn handle_schedule_tool(
                 id: format!("work-{}-manual", assignment_id),
                 title: format!("Huiswerk {}", assignment_id),
                 description: Some("Duur ingesteld via AI".to_string()),
+                location: None,
                 item_type: AiScheduleItemType::AssignmentWork,
                 start: now.clone(),
                 end: {

@@ -286,6 +286,7 @@ export interface QuickAddItemInput {
   durationMinutes: number;
   nowIso: string;
   description?: string | null;
+  location?: string | null;
   urgency?: number;
 }
 
@@ -306,12 +307,14 @@ export function buildQuickAddItem(input: QuickAddItemInput): AiScheduleItem {
   const subject = input.subject?.trim() || null;
   const title = input.title?.trim() || autoQuickAddTitle(input.kind, subject);
   const description = input.description?.trim() || null;
+  const location = input.location?.trim() || null;
   const urgency =
     input.urgency ?? (input.kind === "game" || input.kind === "break" ? 1 : 3);
   return {
     id: "",
     title,
     description,
+    location,
     item_type: def.itemType,
     start: input.startIso,
     end: endIso,

@@ -46,6 +46,8 @@ pub struct AiScheduleItem {
     pub id: String, // uuid
     pub title: String,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     #[serde(rename = "item_type")]
     pub item_type: AiScheduleItemType,
     pub start: String, // ISO 8601, Europe/Amsterdam
