@@ -72,9 +72,24 @@ const SENSITIVE_KV_RE = new RegExp(
 const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 const JWT_RE =
   /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,})?\b/g;
-// Do not include `/` here: otherwise long URL paths such as
-// `/api/somtoday/probe/available` collapse into a single `[token]`.
-const TOKEN_LIKE_RE = /\b[A-Za-z0-9_+=-]{24,}\b/g;
+// Long opaque base64url/hex tokens. Do not include `/` or `=` in the token
+// body: `external_redirect=accounts.google.com/...` must keep its host/path
+// detail instead of matching `external_redirect=accounts`. Base64 padding is
+// consumed separately.
+const TOKEN_LIKE_RE = /\b[A-Za-z0-9_+-]{24,}={0,2}(?![A-Za-z0-9_+-])/g;
+
+/** Plain code identifiers/values (slugs, camelCase) are diagnostic detail, not tokens. */
+function isPlainIdentifier(value: string): boolean {
+  if (/^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+$/.test(value)) {
+    return value.split(/[-_]/).every((part) => part.length <= 16);
+  }
+  if (/^[a-z]{24,}$/.test(value)) return true;
+  if (/^[A-Za-z][A-Za-z0-9]*$/.test(value) && value.length <= 32) {
+    const humps = value.split(/(?=[A-Z])/).filter(Boolean);
+    return humps.length >= 2 && humps.every((part) => part.length <= 14);
+  }
+  return false;
+}
 
 function truncate(value: string, max: number): string {
   if (value.length <= max) return value;
@@ -128,7 +143,9 @@ export function redactText(input: unknown): string {
     text = text.replace(SENSITIVE_KV_RE, "$1[verwijderd]");
     text = text.replace(EMAIL_RE, "[email]");
     text = text.replace(JWT_RE, "[jwt]");
-    text = text.replace(TOKEN_LIKE_RE, "[token]");
+    text = text.replace(TOKEN_LIKE_RE, (match) =>
+      isPlainIdentifier(match) ? match : "[token]",
+    );
     return text;
   } catch {
     return "[inhoud weggelaten]";

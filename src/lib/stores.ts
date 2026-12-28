@@ -183,6 +183,7 @@ export const DEFAULT_SETTINGS = {
   zoomGraph: false,
   showWeekend: true,
   weekView: "auto",
+  weekViewStyle: "grid",
   themeColor: "violet",
   // "normal" | "amoled" | "light" | "system" (system follows the OS setting).
   backgroundMode: "normal" as BackgroundMode,

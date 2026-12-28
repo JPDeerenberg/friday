@@ -69,6 +69,29 @@ test("conversation round-trip with auto-title", async () => {
   assert.strictEqual(msgs[1].text, "Veel succes!");
 });
 
+test("messages appended in the same millisecond keep insertion order", async () => {
+  await reset();
+  const conv = await createConversation();
+  const realNow = Date.now;
+  const fixed = 1_700_000_000_000;
+  Date.now = () => fixed;
+  try {
+    const user = await appendMessage(conv.id, { role: "user", text: "vraag" });
+    const assistant = await appendMessage(conv.id, {
+      role: "assistant",
+      text: "antwoord",
+    });
+    assert.ok(user.created_at < assistant.created_at);
+    const msgs = await getMessages(conv.id);
+    assert.deepStrictEqual(
+      msgs.map((m) => m.role),
+      ["user", "assistant"],
+    );
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test("rename, delete one, clear all", async () => {
   await reset();
   const a = await createConversation("A");

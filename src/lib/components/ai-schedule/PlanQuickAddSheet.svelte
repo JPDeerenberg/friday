@@ -50,6 +50,7 @@
   let selectedStart = $state<string | null>(null);
   let title = $state("");
   let titleEdited = $state(false);
+  let location = $state("");
   let saving = $state(false);
   let error = $state<string | null>(null);
   let nowMs = $state(0);
@@ -115,6 +116,7 @@
     selectedStart = null;
     titleEdited = false;
     title = autoQuickAddTitle("study", null);
+    location = "";
     error = null;
     nowMs = wallNow();
   });
@@ -173,6 +175,7 @@
         kind,
         subject: selectedSubject,
         title: title.trim(),
+        location: location.trim() || null,
         startIso: choice.startIso,
         durationMinutes: duration,
         nowIso: localIsoNoTz(new Date()),
@@ -351,6 +354,19 @@
             oninput={() => (titleEdited = true)}
             class="w-full px-3 py-2.5 rounded-m3-xs bg-surface-800 border border-surface-700 text-white focus:outline-none focus:border-primary-500"
             placeholder="Bijv. Leren: Wiskunde"
+          />
+        </div>
+
+        <div class="space-y-2">
+          <label for="quickAddLocation" class="text-label-medium text-gray-500">
+            Lokaal / ruimte (optioneel)
+          </label>
+          <input
+            id="quickAddLocation"
+            type="text"
+            bind:value={location}
+            class="w-full px-3 py-2.5 rounded-m3-xs bg-surface-800 border border-surface-700 text-white focus:outline-none focus:border-primary-500"
+            placeholder="bv. B2.14 of thuis"
           />
         </div>
 

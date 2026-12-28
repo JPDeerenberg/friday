@@ -474,6 +474,105 @@ pub fn generate_action_id() -> String {
     format!("act-{:016x}-{:016x}", nanos, random)
 }
 
+/// Hard cap per staged plan batch (one plan write). Mirrors TS.
+pub const MAX_PLAN_BATCH_ITEMS: usize = 25;
+
+/// Validate + normalize `plan_toevoegen` items for the >3 batch path.
+/// Mirrors TS `normalizePlanBatchItems` (same Dutch messages/order).
+pub fn normalize_plan_batch_items(args: &Value) -> Result<Vec<Value>, Value> {
+    let Some(items) = args.get("items").and_then(Value::as_array) else {
+        return Err(serde_json::json!({
+            "error": "plan_toevoegen: items moet een lijst zijn."
+        }));
+    };
+    if items.len() > MAX_PLAN_BATCH_ITEMS {
+        return Err(serde_json::json!({
+            "error": format!(
+                "plan_toevoegen: maximaal {} items per keer (kreeg {}).",
+                MAX_PLAN_BATCH_ITEMS,
+                items.len()
+            )
+        }));
+    }
+    let mut normalized: Vec<Value> = Vec::new();
+    let mut invalid: Vec<Value> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let Some(rec) = item.as_object() else {
+            invalid.push(serde_json::json!({ "index": i + 1, "error": "moet een object zijn." }));
+            continue;
+        };
+        let title = rec
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            invalid.push(serde_json::json!({ "index": i + 1, "error": "Titel is verplicht." }));
+            continue;
+        }
+        let start_raw = rec.get("start").and_then(Value::as_str).unwrap_or("");
+        let end_raw = rec.get("end").and_then(Value::as_str).unwrap_or("");
+        let (start, end) = match (
+            crate::ai::time::to_amsterdam_wall(start_raw),
+            crate::ai::time::to_amsterdam_wall(end_raw),
+        ) {
+            (Ok(s), Ok(e)) => (s, e),
+            _ => {
+                invalid.push(serde_json::json!({
+                    "index": i + 1,
+                    "error": "Ongeldige start/eind datum."
+                }));
+                continue;
+            }
+        };
+        if end <= start {
+            invalid.push(serde_json::json!({
+                "index": i + 1,
+                "error": "Eind moet na start liggen."
+            }));
+            continue;
+        }
+        let raw_type = rec
+            .get("item_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let item_type = if raw_type.is_empty() {
+            "study_block"
+        } else {
+            match raw_type {
+                "assignment_work" | "study_block" | "homework_review" | "custom" | "break"
+                | "free_time" | "sleep" => raw_type,
+                _ => "custom",
+            }
+        };
+        normalized.push(serde_json::json!({
+            "title": title,
+            "start": start,
+            "end": end,
+            "item_type": item_type,
+        }));
+    }
+    if !invalid.is_empty() {
+        let details: Vec<String> = invalid
+            .iter()
+            .map(|entry| {
+                format!(
+                    "item {}: {}",
+                    entry.get("index").and_then(Value::as_u64).unwrap_or(0),
+                    entry.get("error").and_then(Value::as_str).unwrap_or("")
+                )
+            })
+            .collect();
+        return Err(serde_json::json!({
+            "error": format!("plan_toevoegen: ongeldige items: {}.", details.join("; ")),
+            "invalid_items": invalid,
+        }));
+    }
+    Ok(normalized)
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

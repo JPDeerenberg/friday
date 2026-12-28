@@ -1038,6 +1038,7 @@ pub async fn set_homework_duration(
         id: format!("work-{}-manual", assignment_id),
         title: format!("Huiswerk {}", assignment_id),
         description: Some("Duur ingesteld via UI".to_string()),
+        location: None,
         item_type: crate::models::ai_schedule::AiScheduleItemType::AssignmentWork,
         start: now.clone(),
         end: {
@@ -1081,6 +1082,7 @@ mod tests {
             id: id.to_string(),
             title: "Test".to_string(),
             description: None,
+            location: None,
             item_type,
             start: "2026-09-14T16:00:00".to_string(),
             end: "2026-09-14T16:30:00".to_string(),

@@ -27,6 +27,8 @@ export interface AiScheduleItem {
   id: string;
   title: string;
   description: string | null;
+  /** Optional room/location for this block (e.g. "B2.14" or "Thuis"). */
+  location?: string | null;
   item_type: AiScheduleItemType;
   start: string; // ISO 8601, Europe/Amsterdam
   end: string;

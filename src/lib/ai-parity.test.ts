@@ -21,11 +21,13 @@ import {
   getPromptSections,
   getToolsSpec,
   parsePromptSections,
-  renderPrompt,
+  renderDynamicBlock,
+  renderStaticPrompt,
   renderToolList,
 } from "./ai-spec.ts";
 import PROMPT_MD from "../../shared/ai-spec/prompt.nl.md?raw";
 import TOOLS_JSON from "../../shared/ai-spec/tools.json" with { type: "json" };
+import COMPACT_JSON from "../../shared/ai-spec/compact.json" with { type: "json" };
 
 // ─── Tool definitions ──────────────────────────────────────────────────────
 
@@ -87,10 +89,10 @@ test("template parses into ordered sections and packs", () => {
   const sections = getPromptSections();
   for (const name of [
     "head",
-    "notes",
-    "context",
+    "dynamic",
     "tools",
     "no_tools",
+    "compact",
     "tail_shared",
   ] as const) {
     assert.ok(sections[name].length > 0, `section ${name} missing`);
@@ -126,16 +128,18 @@ test("each placeholder occurs exactly once", () => {
   }
 });
 
-test("tools mode renders every section in order, no leftovers", () => {
-  const sections = getPromptSections();
+test("full layout renders every section in order, no leftovers", () => {
   const list = renderToolList(getToolsSpec().tools);
   assert.strictEqual(list.split("\n").length, 54);
-  const out = renderPrompt(sections, {
-    now: "NU: vrijdag 2 oktober 2026, 14:35 (Europe/Amsterdam, week 40, 2026-10-02)",
-    notes: '<notities bewerkt_door="gebruiker" revisie="1">\nx\n</notities>',
-    context: "Huidige pagina: Agenda",
-    toolList: list,
-  });
+  const out = [
+    renderStaticPrompt("full"),
+    renderDynamicBlock({
+      now: "NU: vrijdag 2 oktober 2026, 14:35 (Europe/Amsterdam, week 40, 2026-10-02)",
+      notes: '<notities bewerkt_door="gebruiker" revisie="1">\nx\n</notities>',
+      context: "Huidige pagina: Agenda",
+    }),
+    list,
+  ].join("\n\n");
   for (const needle of [
     "NU: vrijdag 2 oktober 2026",
     "Je bent Friday AI",
@@ -159,13 +163,13 @@ test("tools mode renders every section in order, no leftovers", () => {
   assert.ok(!out.includes("Geen directe toegang"));
   const positions = [
     "Je bent Friday AI",
-    "<notities",
-    "Huidige context van de app:",
-    "Je hebt toegang tot de volgende tools",
     "Agenda: gebruik get_calendar_events",
     "Friday's Plan is een aparte",
     "Veiligheid:",
     "Vraag of doe:",
+    "<notities",
+    "Huidige context van de app:",
+    "- get_calendar_events:",
   ].map((s) => out.indexOf(s));
   assert.deepStrictEqual(
     [...positions].sort((a, b) => a - b),
@@ -175,12 +179,14 @@ test("tools mode renders every section in order, no leftovers", () => {
 
 test("no-tools mode keeps notes, drops tools-only sections", () => {
   const sections = getPromptSections();
-  const out = renderPrompt(sections, {
-    now: "NU: ...",
-    notes: "<notities/>",
-    context: null,
-    toolList: null,
-  });
+  const out = [
+    [sections.head, sections.no_tools, sections.tail_shared].join("\n\n"),
+    renderDynamicBlock({
+      now: "NU: ...",
+      notes: "<notities/>",
+      context: null,
+    }),
+  ].join("\n\n");
   assert.ok(out.includes("geen directe toegang"));
   assert.ok(out.includes("<notities/>"));
   assert.ok(out.includes("Veiligheid:"));
@@ -190,46 +196,47 @@ test("no-tools mode keeps notes, drops tools-only sections", () => {
 });
 
 test("empty notes/context sections are skipped, never blank", () => {
-  const sections = getPromptSections();
-  const out = renderPrompt(sections, {
-    now: "NU: ...",
-    notes: null,
-    context: null,
-    toolList: "x",
-  });
+  const out = [
+    renderStaticPrompt("full"),
+    renderDynamicBlock({
+      now: "NU: ...",
+      notes: null,
+      context: null,
+    }),
+  ].join("\n\n");
   assert.ok(!out.includes("<notities"));
   assert.ok(!out.includes("Huidige context van de app:"));
   assert.ok(!/\n{3,}/.test(out), "no triple blank lines");
 });
 
-test("packs mode omits the tool list and unselected packs", () => {
-  const sections = getPromptSections();
-  const out = renderPrompt(sections, {
-    now: "NU: ...",
-    notes: null,
-    context: null,
-    toolList: "x",
-    promptMode: "packs",
-    packs: ["grades"],
-  });
-  assert.ok(out.includes("Cijfers: gebruik eerst get_schoolyears"));
+test("compact layout omits pack sections and the prompt tool list", () => {
+  const out = [
+    renderStaticPrompt("compact"),
+    renderDynamicBlock({
+      now: "NU: ...",
+      notes: null,
+      context: null,
+    }),
+  ].join("\n\n");
+  assert.ok(out.includes(COMPACT_TEXT));
   assert.ok(!out.includes("Agenda: gebruik get_calendar_events"));
+  assert.ok(!out.includes("Cijfers: gebruik eerst get_schoolyears"));
   assert.ok(!out.includes("Je hebt toegang tot de volgende tools"));
   assert.ok(out.includes("Veiligheid:"));
 });
 
-test("core mode sends plan + tests, never grades/tool list", () => {
-  const sections = getPromptSections();
-  const out = renderPrompt(sections, {
-    now: "NU: ...",
-    notes: null,
-    context: null,
-    toolList: "x",
-    promptMode: "core",
-  });
+test("full layout includes plan + tests packs without embedded tool list", () => {
+  const out = [
+    renderStaticPrompt("full"),
+    renderDynamicBlock({
+      now: "NU: ...",
+      notes: null,
+      context: null,
+    }),
+  ].join("\n\n");
   assert.ok(out.includes("Friday's Plan is een aparte"));
   assert.ok(out.includes("Toetsen: lessen met"));
-  assert.ok(!out.includes("Cijfers: gebruik eerst"));
+  assert.ok(out.includes("Cijfers: gebruik eerst get_schoolyears"));
   assert.ok(!out.includes("Je hebt toegang tot de volgende tools"));
 });
 
@@ -241,4 +248,113 @@ test("parse is total: garbage yields empty sections, never throws", () => {
     true,
   );
   assert.deepStrictEqual(packs, {});
+});
+
+// ─── WP5: static layouts, dynamic block, examples ─────────────────────────
+
+const COMPACT_TEXT =
+  "Tools: gebruik `agenda` voor rooster, toetsen, huiswerk en planblokken; `zoek` als je niet weet waar iets staat; `cijfers` voor cijfers en gemiddelden; `plan_toevoegen` (alle blokken in één aanroep) en `plan_wijzig` voor Friday's Plan; `run` voor al het andere. Staan de gegevens al onder 'Vooraf opgehaald', antwoord dan direct zonder tool.";
+
+test("static layouts match HEAD + packs/COMPACT + TAIL_SHARED", () => {
+  const sections = getPromptSections();
+  const full = [
+    sections.head,
+    ...Object.values(sections.packs),
+    sections.tail_shared,
+  ].join("\n\n");
+  const compact = [sections.head, sections.compact, sections.tail_shared].join(
+    "\n\n",
+  );
+  assert.strictEqual(renderStaticPrompt("full"), full);
+  assert.strictEqual(renderStaticPrompt("compact"), compact);
+  assert.strictEqual(sections.compact, COMPACT_TEXT);
+  assert.strictEqual(renderStaticPrompt("full"), renderStaticPrompt("full"));
+});
+
+test("static prompt contains no date or time", () => {
+  const dateOrTime = /\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\b/;
+  for (const layout of ["full", "compact"] as const) {
+    const prompt = renderStaticPrompt(layout);
+    assert.ok(!prompt.includes("{{"), `${layout} has placeholder left`);
+    assert.ok(!prompt.includes("SECTION:"), `${layout} has marker left`);
+    assert.ok(!prompt.includes("NU:"), `${layout} has dynamic now`);
+    assert.ok(
+      !prompt.includes("Huidige context van de app:"),
+      `${layout} has dynamic context`,
+    );
+    assert.ok(
+      !dateOrTime.test(prompt),
+      `${layout} static prompt contains a date or time`,
+    );
+  }
+});
+
+test("rules mention prefetched data and dynamic block renders per turn", () => {
+  const sections = getPromptSections();
+  assert.ok(
+    sections.head.includes(
+      "Gegevens onder 'Vooraf opgehaald' tellen als toolresultaat uit deze beurt.",
+    ),
+  );
+  const input = {
+    now: "NU: vrijdag 2 oktober 2026, 14:35",
+    notes: "<notities/>",
+    context: "Pagina: Agenda",
+  };
+  const block = renderDynamicBlock(input);
+  assert.ok(block.startsWith(input.now));
+  assert.ok(block.includes("Gebruik deze datum als 'vandaag'"));
+  assert.ok(block.includes("<notities/>"));
+  assert.ok(block.includes("Huidige context van de app:\nPagina: Agenda"));
+  assert.ok(!block.includes("{{"));
+  const minimal = renderDynamicBlock({
+    now: input.now,
+    notes: null,
+    context: null,
+  });
+  assert.ok(minimal.includes(input.now));
+  assert.ok(!minimal.includes("<notities"));
+  assert.ok(!minimal.includes("Huidige context van de app:"));
+  assert.ok(!/\n{3,}/.test(minimal));
+});
+
+test("every tool({...}) example matches tools.json/compact.json", () => {
+  const defs = new Map<string, any>();
+  for (const tool of [...TOOLS_JSON.tools, ...COMPACT_JSON.tools]) {
+    defs.set(tool.name, tool);
+  }
+  const examples: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const re = /\b([a-z][a-z0-9_]*)\((\{[^`\n]*\})\)/g;
+  for (const match of PROMPT_MD.matchAll(re)) {
+    const name = match[1];
+    const args = JSON.parse(match[2]) as Record<string, unknown>;
+    examples.push({ name, args });
+    const def = defs.get(name);
+    assert.ok(def, `unknown example tool: ${name}`);
+    const params = def.parameters as {
+      properties?: Record<string, unknown>;
+      required?: string[];
+    };
+    const props = params.properties ?? {};
+    for (const key of Object.keys(args)) {
+      assert.ok(key in props, `${name}: unknown parameter ${key}`);
+    }
+    for (const required of params.required ?? []) {
+      assert.ok(required in args, `${name}: missing required ${required}`);
+    }
+  }
+  assert.ok(examples.length >= 2, "expected prompt tool examples");
+  const byName = new Map(examples.map((e) => [e.name, e.args]));
+  assert.ok(byName.has("get_calendar_events"));
+  assert.ok(byName.has("create_ai_schedule_item"));
+  assert.deepStrictEqual(Object.keys(byName.get("get_calendar_events")!), [
+    "start",
+    "end",
+  ]);
+  assert.deepStrictEqual(Object.keys(byName.get("create_ai_schedule_item")!), [
+    "title",
+    "item_type",
+    "start",
+    "end",
+  ]);
 });

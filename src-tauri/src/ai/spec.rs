@@ -1,13 +1,12 @@
 //! Shared AI spec: single source of truth for tools + system prompt.
 //!
 //! `shared/ai-spec/tools.json` holds every tool definition;
-//! `shared/ai-spec/prompt.nl.md` holds the Dutch system prompt as sections
-//! with `{{NOW}}`, `{{NOTES}}`, `{{CONTEXT}}` and `{{TOOL_LIST}}`
-//! placeholders. The web build consumes the same files
-//! (`src/lib/ai-spec.ts`); the parity test fails CI on drift.
-//!
-//! Because definitions render straight from the spec, the desktop side
-//! cannot drift by construction.
+//! `shared/ai-spec/prompt.nl.md` holds the Dutch system prompt as sections.
+//! Static layouts: `full` = HEAD + all PACK sections + TAIL_SHARED;
+//! `compact` = HEAD + COMPACT + TAIL_SHARED. Volatile input (NOW sentence,
+//! NOTES, CONTEXT) lives in DYNAMIC and renders per turn. The web build
+//! consumes the same files (`src/lib/ai-spec.ts`); the parity test fails CI
+//! on drift.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -26,10 +25,10 @@ pub struct ToolSpec {
 #[derive(Debug, Clone, Default)]
 pub struct PromptSections {
     pub head: String,
-    pub notes: String,
-    pub context: String,
+    pub dynamic: String,
     pub tools: String,
     pub no_tools: String,
+    pub compact: String,
     pub tail_shared: String,
     /// PACK_<NAME> sections in template order, keyed by lowercase name.
     pub packs: Vec<(String, String)>,
@@ -48,9 +47,6 @@ const PACK_SECTIONS: &[(&str, &str)] = &[
     ("info", "PACK_INFO"),
     ("search", "PACK_SEARCH"),
 ];
-
-/// Lite/core profiles send only these packs.
-pub const CORE_PACKS: &[&str] = &["plan", "tests"];
 
 fn tool_specs_static() -> &'static Vec<ToolSpec> {
     static SPECS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
@@ -135,10 +131,10 @@ fn prompt_sections_static() -> &'static PromptSections {
             .collect();
         PromptSections {
             head: get("HEAD"),
-            notes: get("NOTES"),
-            context: get("CONTEXT"),
+            dynamic: get("DYNAMIC"),
             tools: get("TOOLS"),
             no_tools: get("NO_TOOLS"),
+            compact: get("COMPACT"),
             tail_shared: get("TAIL_SHARED"),
             packs,
         }
@@ -164,63 +160,32 @@ pub fn render_tool_list(tools: &[(&str, &str)]) -> String {
         .join("\n")
 }
 
-pub struct PromptInput<'a> {
+pub struct DynamicPromptInput<'a> {
     pub now: &'a str,
     /// Formatted notes block, or None when disabled/unavailable.
     pub notes: Option<&'a str>,
     /// Page context text, or None when absent.
     pub context: Option<&'a str>,
-    /// Rendered tool list, or None for the no-tools prompt.
-    pub tool_list: Option<&'a str>,
-    /// `core` | `packs` | `full`; None keeps the legacy full behavior.
-    pub prompt_mode: Option<&'a str>,
-    /// Pack keys for `packs` mode; None means all packs.
-    pub packs: Option<&'a [&'a str]>,
 }
 
-/// Assemble the system prompt from template + inputs.
-pub fn render_prompt(sections: &PromptSections, input: &PromptInput) -> String {
-    let fill = |template: &str| -> String {
-        template
-            .replacen("{{NOW}}", input.now, 1)
-            .replacen("{{NOTES}}", input.notes.unwrap_or(""), 1)
-            .replacen("{{CONTEXT}}", input.context.unwrap_or(""), 1)
-            .replacen("{{TOOL_LIST}}", input.tool_list.unwrap_or(""), 1)
-    };
-    let mut parts: Vec<String> = vec![fill(&sections.head)];
-    if input.notes.is_some() {
-        parts.push(fill(&sections.notes));
-    }
-    if input.context.is_some() {
-        parts.push(fill(&sections.context));
-    }
-    let mode = input.prompt_mode.unwrap_or(if input.tool_list.is_some() {
-        "full"
-    } else {
-        "core"
-    });
-    if let Some(list) = input.tool_list {
-        let _ = list;
-        if mode == "full" {
-            parts.push(fill(&sections.tools));
+fn present(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.is_empty())
+}
+
+/// Static prompt for a layout; contains no date, time or per-turn input.
+pub fn render_static_prompt(layout: &str) -> String {
+    let sections = prompt_sections();
+    let mut parts: Vec<String> = vec![sections.head.clone()];
+    if layout == "compact" {
+        if !sections.compact.is_empty() {
+            parts.push(sections.compact.clone());
         }
-        let selected: Vec<String> = if mode == "core" {
-            CORE_PACKS.iter().map(|p| p.to_string()).collect()
-        } else if mode == "packs" {
-            input
-                .packs
-                .map(|p| p.iter().map(|s| s.to_string()).collect())
-                .unwrap_or_else(|| sections.packs.iter().map(|(k, _)| k.clone()).collect())
-        } else {
-            sections.packs.iter().map(|(k, _)| k.clone()).collect()
-        };
-        for pack in selected {
-            if let Some((_, body)) = sections.packs.iter().find(|(k, _)| *k == pack) {
-                parts.push(fill(body));
+    } else {
+        for (_, body) in &sections.packs {
+            if !body.is_empty() {
+                parts.push(body.clone());
             }
         }
-    } else {
-        parts.push(sections.no_tools.clone());
     }
     parts.push(sections.tail_shared.clone());
     parts
@@ -228,6 +193,38 @@ pub fn render_prompt(sections: &PromptSections, input: &PromptInput) -> String {
         .filter(|p| !p.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+fn render_dynamic_with(sections: &PromptSections, input: &DynamicPromptInput) -> String {
+    sections
+        .dynamic
+        .split("\n\n")
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            if p.contains("{{NOW}}") && input.now.is_empty() {
+                return false;
+            }
+            if p.contains("{{NOTES}}") && !present(input.notes) {
+                return false;
+            }
+            if p.contains("{{CONTEXT}}") && !present(input.context) {
+                return false;
+            }
+            true
+        })
+        .map(|p| {
+            p.replacen("{{NOW}}", input.now, 1)
+                .replacen("{{NOTES}}", input.notes.unwrap_or(""), 1)
+                .replacen("{{CONTEXT}}", input.context.unwrap_or(""), 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Per-turn block: NOW sentence, notes and screen context (empty parts skipped).
+pub fn render_dynamic_block(input: &DynamicPromptInput) -> String {
+    render_dynamic_with(prompt_sections(), input)
 }
 
 #[cfg(test)]
@@ -250,24 +247,28 @@ mod tests {
         let s = prompt_sections();
         for (name, body) in [
             ("HEAD", &s.head),
-            ("NOTES", &s.notes),
-            ("CONTEXT", &s.context),
+            ("DYNAMIC", &s.dynamic),
             ("TOOLS", &s.tools),
             ("NO_TOOLS", &s.no_tools),
+            ("COMPACT", &s.compact),
             ("TAIL_SHARED", &s.tail_shared),
         ] {
             assert!(!body.is_empty(), "section {} missing", name);
         }
-        assert!(s.head.contains("{{NOW}}"));
+        assert!(!s.head.contains("{{NOW}}"));
+        assert!(s.dynamic.contains("{{NOW}}"));
+        assert!(s.dynamic.contains("{{NOTES}}"));
+        assert!(s.dynamic.contains("{{CONTEXT}}"));
         assert!(s.tools.contains("{{TOOL_LIST}}"));
         assert_eq!(s.packs.len(), PACK_SECTIONS.len());
         assert!(s.packs.iter().any(|(k, _)| k == "plan"));
         assert!(s.packs.iter().any(|(k, _)| k == "tests"));
+        assert!(s.packs.iter().any(|(k, _)| k == "search"));
     }
 
     #[test]
     fn render_modes_have_no_leftovers() {
-        let s = prompt_sections();
+        let sections = prompt_sections();
         let specs = tool_specs();
         let pairs: Vec<(&str, &str)> = specs
             .iter()
@@ -278,32 +279,79 @@ mod tests {
         for line in list.lines() {
             assert!(line.starts_with("- "));
         }
-        let full = render_prompt(
-            s,
-            &PromptInput {
+        let full = [
+            render_static_prompt("full"),
+            render_dynamic_block(&DynamicPromptInput {
                 now: "NU: ...",
                 notes: Some("<notities/>"),
                 context: Some("ctx"),
-                tool_list: Some(&list),
-                prompt_mode: None,
-                packs: None,
-            },
-        );
+            }),
+            list,
+        ]
+        .join("\n\n");
         assert!(!full.contains("{{"));
         assert!(!full.contains("SECTION:"));
-        let plain = render_prompt(
-            s,
-            &PromptInput {
+        let plain = [
+            sections.head.clone(),
+            render_dynamic_block(&DynamicPromptInput {
                 now: "NU: ...",
                 notes: None,
                 context: None,
-                tool_list: None,
-                prompt_mode: None,
-                packs: None,
-            },
-        );
+            }),
+            sections.no_tools.clone(),
+            sections.tail_shared.clone(),
+        ]
+        .join("\n\n");
         assert!(!plain.contains("{{"));
         assert!(plain.contains("geen directe toegang"));
+    }
+
+    #[test]
+    fn static_layouts_are_deterministic_and_dateless() {
+        let full = render_static_prompt("full");
+        let compact = render_static_prompt("compact");
+        for prompt in [&full, &compact] {
+            assert!(!prompt.contains("{{"));
+            assert!(!prompt.contains("SECTION:"));
+            assert!(!prompt.contains("NU:"));
+            assert!(!prompt.contains("Huidige context van de app:"));
+            assert!(prompt.contains("Je bent Friday AI"));
+            assert!(prompt.contains("Vooraf opgehaald"));
+            assert!(prompt.contains("Veiligheid:"));
+            let re = regex::Regex::new(r"\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}").unwrap();
+            assert!(!re.is_match(prompt), "date/time leaked into static prompt");
+        }
+        assert!(full.contains("Agenda: gebruik get_calendar_events"));
+        assert!(full.contains("Friday's Plan is een aparte"));
+        assert!(!full.contains("Tools: gebruik `agenda`"));
+        assert!(compact.contains("Tools: gebruik `agenda`"));
+        assert!(compact.contains("Vooraf opgehaald"));
+        assert!(!compact.contains("Agenda: gebruik get_calendar_events"));
+        assert!(!compact.contains("Cijfers: gebruik eerst"));
+    }
+
+    #[test]
+    fn dynamic_block_skips_empty_parts() {
+        let with = render_dynamic_block(&DynamicPromptInput {
+            now: "NU: vrijdag 2 oktober 2026, 14:35",
+            notes: Some("<notities/>"),
+            context: Some("Pagina: Agenda"),
+        });
+        assert!(with.contains("NU: vrijdag 2 oktober 2026, 14:35"));
+        assert!(with.contains("Gebruik deze datum als 'vandaag'"));
+        assert!(with.contains("<notities/>"));
+        assert!(with.contains("Huidige context van de app:\nPagina: Agenda"));
+        assert!(!with.contains("{{"));
+
+        let minimal = render_dynamic_block(&DynamicPromptInput {
+            now: "NU: ...",
+            notes: None,
+            context: None,
+        });
+        assert!(minimal.contains("NU: ..."));
+        assert!(!minimal.contains("<notities"));
+        assert!(!minimal.contains("Huidige context van de app:"));
+        assert!(!minimal.contains("\n\n\n"));
     }
 
     #[test]

@@ -113,6 +113,107 @@ test("redacts secrets, tokens, OAuth codes, e-mail, queries, URLs and HTML", () 
   );
 });
 
+test("redaction preserves diagnostic hosts/paths/identifiers and still removes secret markers", () => {
+  const safeDetails = [
+    "external_redirect=accounts.google.com/o/oauth2/v2/auth after=post:accounts.google.com/oauth2/auth",
+    "external_redirect=login.example.test/oauth2",
+    "page=leerling.somtoday.nl/login has_user=true has_pass=true sso_providers=1 fields=username|password",
+    "clientId=somtoday-leerling-native",
+    "op=grades class=transient reason=upstream_http_status upstream=503",
+    "GET /api/somtoday/probe/available -> 404",
+    "SomtodayAppShellComponent",
+  ];
+  for (const detail of safeDetails) {
+    assert.equal(redactText(detail), detail);
+  }
+
+  const secretCases: Array<[string, string]> = [
+    ["password=MARKER_SECRET_PASSWORD", "MARKER_SECRET_PASSWORD"],
+    ["wachtwoord: MARKER_SECRET_WACHTWOORD", "MARKER_SECRET_WACHTWOORD"],
+    [
+      "access_token=MARKER_SECRET_ACCESS&refresh_token=MARKER_SECRET_REFRESH",
+      "MARKER_SECRET_ACCESS",
+    ],
+    [
+      "access_token=MARKER_SECRET_ACCESS&refresh_token=MARKER_SECRET_REFRESH",
+      "MARKER_SECRET_REFRESH",
+    ],
+    ["id_token=MARKER_SECRET_IDTOKEN", "MARKER_SECRET_IDTOKEN"],
+    [
+      "code=MARKER_SECRET_CODE&state=MARKER_SECRET_STATE&code_verifier=MARKER_SECRET_VERIFIER",
+      "MARKER_SECRET_CODE",
+    ],
+    [
+      "code=MARKER_SECRET_CODE&state=MARKER_SECRET_STATE&code_verifier=MARKER_SECRET_VERIFIER",
+      "MARKER_SECRET_STATE",
+    ],
+    [
+      "code=MARKER_SECRET_CODE&state=MARKER_SECRET_STATE&code_verifier=MARKER_SECRET_VERIFIER",
+      "MARKER_SECRET_VERIFIER",
+    ],
+    ["Authorization: Bearer MARKER_SECRET_BEARER", "MARKER_SECRET_BEARER"],
+    ["Cookie: session=MARKER_SECRET_COOKIE", "MARKER_SECRET_COOKIE"],
+    ["email=MARKER_SECRET_EMAIL@example.test", "MARKER_SECRET_EMAIL"],
+    [
+      "https://user:MARKER_SECRET_USERINFO@host.test/rest?access_token=MARKER_SECRET_QUERY",
+      "MARKER_SECRET_USERINFO",
+    ],
+    [
+      "https://user:MARKER_SECRET_USERINFO@host.test/rest?access_token=MARKER_SECRET_QUERY",
+      "MARKER_SECRET_QUERY",
+    ],
+    [
+      "JWT eyJhbGciOiJIUzI1NiJ9.MARKER_SECRET_JWT.abcdefghijklmnopqrstuvwxyz012345",
+      "MARKER_SECRET_JWT",
+    ],
+    [
+      `unlabeled ${"MARKER_SECRET_OPAQUE"}${"x".repeat(40)}`,
+      "MARKER_SECRET_OPAQUE",
+    ],
+    ["client_secret=MARKER_SECRET_CLIENTSECRET", "MARKER_SECRET_CLIENTSECRET"],
+    ["api_key=MARKER_SECRET_APIKEY", "MARKER_SECRET_APIKEY"],
+    ["pasted=MARKER_SECRET_PASTED", "MARKER_SECRET_PASTED"],
+    ["<html><body>MARKER_SECRET_HTML</body></html>", "MARKER_SECRET_HTML"],
+    [
+      `payload=${"MARKER_SECRET_PAYLOAD_"}${"AbCdEf0123456789".repeat(3)}`,
+      "MARKER_SECRET_PAYLOAD_",
+    ],
+  ];
+  for (const [input, marker] of secretCases) {
+    const output = redactText(input);
+    assert.ok(
+      !output.includes(marker),
+      `redaction leaked ${marker}: ${output}`,
+    );
+  }
+
+  clearErrorLogEntries();
+  recordErrorLog(
+    "error",
+    "somtoday",
+    "login failed external_redirect=accounts.google.com/o/oauth2/v2/auth password=MARKER_SECRET_REPORT token=MARKER_SECRET_REPORT_TOKEN",
+    {
+      source: "unit-test",
+      error:
+        "external_redirect=accounts.google.com/o/oauth2/v2/auth after=post:accounts.google.com/oauth2/auth",
+    },
+  );
+  const report = buildErrorLogReport({
+    provider: "somtoday",
+    pathname: "/login",
+    userAgent: "NodeTest",
+    online: true,
+    mode: "test",
+  });
+  assert.ok(
+    report.includes("external_redirect=accounts.google.com/o/oauth2/v2/auth"),
+  );
+  assertNoMarkers(report, [
+    "MARKER_SECRET_REPORT",
+    "MARKER_SECRET_REPORT_TOKEN",
+  ]);
+});
+
 test("ring buffer keeps the newest entries up to the limit and truncates long text", () => {
   clearErrorLogEntries();
   for (let i = 0; i < ERROR_LOG_LIMIT + 25; i++) {

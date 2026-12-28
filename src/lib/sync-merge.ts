@@ -267,6 +267,7 @@ export function sanitizePlanSyncItem(raw: unknown): AiScheduleItem | null {
     id: r.id,
     title: r.title,
     description: nullableString(r.description),
+    location: nullableString(r.location),
     item_type: r.item_type as AiScheduleItem["item_type"],
     start,
     end,

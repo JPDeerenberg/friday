@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "friday"
-version = "2.29.0"
+version = "2.30.0"
 dependencies = [
  "apple-native-keyring-store",
  "async-trait",

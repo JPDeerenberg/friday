@@ -23,8 +23,12 @@
     saveNotes,
     type NotesSnapshot,
   } from "#lib/ai-notes.ts";
-  import { pickProfile, type AiProfile } from "#lib/ai-profile.ts";
-  import { formatNowBlock } from "#lib/ai-time.ts";
+  import {
+    pickProfile,
+    profileForLayout,
+    toolLayout,
+    type AiProfile,
+  } from "#lib/ai-profile.ts";
   import {
     appendMessage,
     createConversation,
@@ -142,7 +146,6 @@
       pageContext?.page === page ? describeAiPageContext(pageContext) : null;
     return [
       `Huidige gebruiker: ${name}`,
-      formatNowBlock(),
       `Huidige pagina: ${pageNames[page] || page}`,
       screen,
     ]
@@ -168,7 +171,9 @@
       isConfigured = config.enabled && config.has_api_key;
       useDataAccess = config.use_data_access;
       aiModelLabel = config.model;
-      aiProfile = pickProfile(config.provider, config.model, config.ai_mode);
+      const chosen = pickProfile(config.provider, config.model, config.ai_mode);
+      const layout = toolLayout(config.provider, config.base_url, chosen.name);
+      aiProfile = profileForLayout(chosen, layout);
       if (isConfigured) preloadMarkdown();
     } catch {
       isConfigured = false;
@@ -181,15 +186,41 @@
   const TOOL_SOURCE_LABELS: Record<string, string> = {
     get_grades: "Cijfers",
     get_full_grade_overview: "Cijfers",
+    get_schoolyears: "Cijfers",
     get_calendar_events: "Agenda",
     get_calendar_event_detail: "Agenda",
     get_assignments: "Opdrachten",
     get_assignment_detail: "Opdrachten",
     get_ai_schedule: "Plan",
+    create_ai_schedule_item: "Plan",
+    update_ai_schedule_item: "Plan",
+    complete_ai_schedule_item: "Plan",
+    delete_ai_schedule_item: "Plan",
+    move_ai_schedule_item: "Plan",
+    run_update_ai_schedule: "Plan",
     get_messages: "Berichten",
     get_message_content: "Berichten",
+    send_message: "Berichten",
+    mark_messages_read: "Berichten",
     get_today_summary: "Dagoverzicht",
+    get_day_overview: "Dagoverzicht",
+    get_week_overview: "Weekoverzicht",
+    find_upcoming_tests: "Toetsen",
+    get_unfinished_homework: "Huiswerk",
+    search_everything: "Zoeken",
+    list_subjects: "Vakken",
+    list_teachers: "Docenten",
+    read_notes: "Geheugen",
+    append_note: "Geheugen",
+    edit_note: "Geheugen",
+    replace_notes: "Geheugen",
     read_attachment_text: "Bijlage",
+    // Compact names (kept for legacy persisted traces).
+    agenda: "Agenda",
+    zoek: "Zoeken",
+    cijfers: "Cijfers",
+    plan_toevoegen: "Plan",
+    plan_wijzig: "Plan",
   };
 
   /** Bron-chips uit de tool-trace: gelabeld, gededupliceerd, max 6. */
@@ -716,7 +747,19 @@
           }
         }
       }
+      // Older history first, then the system blocks (rolling summary +
+      // recent facts; the loop inserts the dynamic NOW/context block as the
+      // last system message), and finally the newest user message.
+      const newest =
+        messagePayload.length > 0 &&
+        messagePayload[messagePayload.length - 1].role === "user"
+          ? messagePayload.slice(-1)
+          : [];
+      const older = newest.length
+        ? messagePayload.slice(0, -1)
+        : messagePayload;
       const payloadWithSummary = [
+        ...older,
         ...(convSummary
           ? [
               {
@@ -726,7 +769,7 @@
             ]
           : []),
         ...factMessage,
-        ...messagePayload,
+        ...newest,
       ];
 
       // Use aiChatWithTools when data access is enabled AND we have a personId
@@ -916,9 +959,12 @@
       const done =
         action.action_type === "send_message"
           ? "Bericht verzonden."
-          : action.action_type.includes("calendar")
-            ? "Agendawijziging bevestigd en uitgevoerd."
-            : "Actie bevestigd en uitgevoerd.";
+          : action.action_type === "plan_add_batch"
+            ? `Planblokken toegevoegd aan Friday's Plan (${action.count ?? action.items?.length ?? 0}).`
+            : action.action_type.includes("calendar")
+              ? "Agendawijziging bevestigd en uitgevoerd."
+              : "Actie bevestigd en uitgevoerd.";
+      if (action.action_type === "plan_add_batch") planChip = true;
       messages = [...messages, { role: "assistant", content: done }];
     } catch (e) {
       messages = [...messages, { role: "assistant", content: String(e) }];
@@ -942,7 +988,9 @@
         content:
           action.action_type === "send_message"
             ? "Actie geannuleerd — er is niets verzonden."
-            : "Actie geannuleerd — er is niets gewijzigd.",
+            : action.action_type === "plan_add_batch"
+              ? "Actie geannuleerd — er zijn geen planblokken toegevoegd."
+              : "Actie geannuleerd — er is niets gewijzigd.",
       },
     ];
   }
@@ -983,6 +1031,8 @@
         return "meerdere agenda-afspraken verwijderen";
       case "undo_last_calendar_change":
         return "de laatste agendawijziging ongedaan maken";
+      case "plan_add_batch":
+        return "meerdere planblokken toevoegen aan Friday's Plan";
       default:
         return "een actie uitvoeren";
     }
@@ -1503,6 +1553,22 @@
                             : "laatste wijziging terugzetten"}
                         </p>
                       </div>
+                    {:else if action.action_type === "plan_add_batch"}
+                      <div class="space-y-1 text-[13px]">
+                        <p class="font-bold text-white">
+                          {action.count ?? action.items?.length ?? 0} planblokken:
+                        </p>
+                        {#each action.items ?? [] as item}
+                          <p class="break-words">
+                            <span class="font-bold text-white">
+                              {item.title}
+                            </span>
+                            — {item.start?.slice(0, 10) ?? "?"}
+                            {item.start?.slice(11, 16) ??
+                              ""}{#if item.end}–{item.end.slice(11, 16)}{/if}
+                          </p>
+                        {/each}
+                      </div>
                     {/if}
                     <div class="flex gap-2 mt-3">
                       <button
@@ -1514,7 +1580,9 @@
                           ? "Bezig..."
                           : action.action_type === "send_message"
                             ? "Bevestig en verzend"
-                            : "Bevestigen"}
+                            : action.action_type === "plan_add_batch"
+                              ? "Alles toevoegen"
+                              : "Bevestigen"}
                       </button>
                       <button
                         onclick={() => dismissAction(action)}

@@ -1786,6 +1786,17 @@
           ],
         },
         {
+          id: "weekViewStyle",
+          label: "Weekweergave-stijl",
+          description:
+            "Tijdlijn toont de week in kolommen met tijdas. Lijst toont per dag de lessen onder elkaar (handig op mobiel).",
+          type: "select",
+          options: [
+            { value: "grid", label: "Tijdlijn" },
+            { value: "list", label: "Lijst per dag" },
+          ],
+        },
+        {
           id: "hideCancelled",
           label: "Uitgevallen lessen verbergen",
           description: "Verberg lessen die als uitgevallen zijn gemarkeerd.",

@@ -1,0 +1,142 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "name": "agenda",
+      "description": "Rooster, toetsen, huiswerk en Friday's Plan voor een datumbereik (start en end yyyy-MM-dd).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "start": {
+            "type": "string",
+            "description": "Startdatum yyyy-MM-dd"
+          },
+          "end": {
+            "type": "string",
+            "description": "Einddatum yyyy-MM-dd"
+          }
+        },
+        "required": ["start", "end"]
+      }
+    },
+    {
+      "name": "zoek",
+      "description": "Zoek door agenda, huiswerk, cijfers, berichten, notities, studiewijzers, bronnen en leermiddelen.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Zoekterm(en)"
+          },
+          "start": {
+            "type": "string",
+            "description": "Optionele startdatum yyyy-MM-dd"
+          },
+          "end": {
+            "type": "string",
+            "description": "Optionele einddatum yyyy-MM-dd"
+          }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "cijfers",
+      "description": "Cijferoverzicht van dit schooljaar met gemiddelden per vak, optioneel gefilterd op vak.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "vak": {
+            "type": "string",
+            "description": "Optionele vaknaam of afkorting"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "plan_toevoegen",
+      "description": "Voeg een of meer items toe aan Friday's Plan. Elk item heeft title, start en end; item_type is optioneel (standaard study_block).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "Lijst van plan-items",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string",
+                  "description": "Titel van het item"
+                },
+                "start": {
+                  "type": "string",
+                  "description": "Start ISO 8601 (Europe/Amsterdam)"
+                },
+                "end": {
+                  "type": "string",
+                  "description": "Einde ISO 8601 (Europe/Amsterdam)"
+                },
+                "item_type": {
+                  "type": "string",
+                  "description": "Type item (standaard study_block)"
+                }
+              },
+              "required": ["title", "start", "end"]
+            }
+          }
+        },
+        "required": ["items"]
+      }
+    },
+    {
+      "name": "plan_wijzig",
+      "description": "Wijzig een item in Friday's Plan: actie klaar (voltooien), verwijder (verwijderen), alleen start (verplaatsen), of anders titel/start/end bijwerken.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "ID van het plan-item"
+          },
+          "start": {
+            "type": "string",
+            "description": "Nieuwe start ISO 8601 (Europe/Amsterdam)"
+          },
+          "end": {
+            "type": "string",
+            "description": "Nieuw einde ISO 8601 (Europe/Amsterdam)"
+          },
+          "title": {
+            "type": "string",
+            "description": "Nieuwe titel"
+          },
+          "actie": {
+            "type": "string",
+            "description": "klaar (voltooien) of verwijder (verwijderen)"
+          }
+        },
+        "required": ["id"]
+      }
+    },
+    {
+      "name": "run",
+      "description": "Alle andere acties. Kies `tool` uit deze lijst (? = optioneel):",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tool": {
+            "type": "string",
+            "description": "Naam van de echte tool"
+          },
+          "args": {
+            "description": "Argumenten voor de tool (object of JSON-string)"
+          }
+        },
+        "required": ["tool"]
+      }
+    }
+  ]
+}

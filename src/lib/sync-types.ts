@@ -70,6 +70,7 @@ export const SYNCED_SETTING_KEYS = [
   "zoomGraph",
   "showWeekend",
   "weekView",
+  "weekViewStyle",
   "themeColor",
   "backgroundMode",
   "motionStyle",

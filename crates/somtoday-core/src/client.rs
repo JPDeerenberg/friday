@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use rand::RngExt;
 use serde_json::Value;
 
 use crate::constants::{user_agent, ACCEPT, ACCEPT_JSON, API_PREFIX};
@@ -29,6 +30,9 @@ use crate::constants::{user_agent, ACCEPT, ACCEPT_JSON, API_PREFIX};
 pub const PAGE_SIZE: usize = 100;
 /// Safety cap on pages fetched by [`ApiClient::get_all`].
 pub const MAX_PAGES: usize = 100;
+/// Bounded retries for transient GET failures (5xx / network).
+const MAX_TRANSIENT_RETRIES: u32 = 2;
+const TRANSIENT_RETRY_BASE: Duration = Duration::from_millis(100);
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -434,6 +438,7 @@ pub struct ApiClient {
     lock: Arc<tokio::sync::Mutex<()>>,
     consecutive_rejections: Arc<AtomicU32>,
     max_retry_after_wait: Duration,
+    transient_retry_base: Duration,
     max_pages: usize,
 }
 
@@ -456,6 +461,7 @@ impl ApiClient {
             lock: Arc::new(tokio::sync::Mutex::new(())),
             consecutive_rejections: Arc::new(AtomicU32::new(0)),
             max_retry_after_wait: Duration::from_secs(60),
+            transient_retry_base: TRANSIENT_RETRY_BASE,
             max_pages: MAX_PAGES,
         }
     }
@@ -500,6 +506,23 @@ impl ApiClient {
 
     fn reset_consecutive(&self) {
         self.consecutive_rejections.store(0, Ordering::SeqCst);
+    }
+
+    /// Small jittered backoff for transient failures; returns false once the
+    /// bounded attempt budget is spent. Never triggers token refresh.
+    async fn retry_transient(&self, retries: &mut u32) -> bool {
+        if *retries >= MAX_TRANSIENT_RETRIES {
+            return false;
+        }
+        *retries += 1;
+        let base_ms = self.transient_retry_base.as_millis() as u64;
+        if base_ms == 0 {
+            return true;
+        }
+        let exponential = base_ms.saturating_mul(1u64 << (*retries - 1).min(8));
+        let jitter = rand::rng().random_range(0..=base_ms);
+        tokio::time::sleep(Duration::from_millis(exponential.saturating_add(jitter))).await;
+        true
     }
 
     async fn prepare_url(
@@ -554,8 +577,17 @@ impl ApiClient {
     ) -> Result<ApiResponse, ClientError> {
         let mut refreshed = false;
         let mut retried_429 = false;
+        let mut transient_retries = 0u32;
         loop {
-            let response = self.send_get(url, &token, options, range).await?;
+            let response = match self.send_get(url, &token, options, range).await {
+                Ok(response) => response,
+                Err(error) => {
+                    if self.retry_transient(&mut transient_retries).await {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
             let status = response.status().as_u16();
             match status {
                 401 => {
@@ -568,7 +600,15 @@ impl ApiClient {
                     return Err(ClientError::TokenRejected { status: 401 });
                 }
                 403 => {
-                    let body = response.text().await.map_err(|_| ClientError::Network)?;
+                    let body = match response.text().await {
+                        Ok(body) => body,
+                        Err(_) => {
+                            if self.retry_transient(&mut transient_retries).await {
+                                continue;
+                            }
+                            return Err(ClientError::Network);
+                        }
+                    };
                     self.reset_consecutive();
                     if body.trim().is_empty() {
                         if !refreshed {
@@ -617,7 +657,15 @@ impl ApiClient {
                         .get(reqwest::header::CONTENT_RANGE)
                         .and_then(|value| value.to_str().ok())
                         .map(ToString::to_string);
-                    let text = response.text().await.map_err(|_| ClientError::Network)?;
+                    let text = match response.text().await {
+                        Ok(text) => text,
+                        Err(_) => {
+                            if self.retry_transient(&mut transient_retries).await {
+                                continue;
+                            }
+                            return Err(ClientError::Network);
+                        }
+                    };
                     let body = if text.trim().is_empty() {
                         serde_json::json!({ "items": [] })
                     } else {
@@ -639,6 +687,9 @@ impl ApiClient {
                 }
                 500..=599 => {
                     self.reset_consecutive();
+                    if self.retry_transient(&mut transient_retries).await {
+                        continue;
+                    }
                     return Err(ClientError::ServerError { status });
                 }
                 _ => {
@@ -829,6 +880,18 @@ mod tests {
         let unavailable = ClientError::ApiNotAvailable { status: 403 };
         assert!(!unavailable.is_rejected());
         assert!(!unavailable.is_transient());
+    }
+
+    #[tokio::test]
+    async fn transient_retry_budget_is_two_attempts() {
+        let source = Arc::new(StaticTokenSource::new("secret", "https://api.somtoday.nl"));
+        let mut client = ApiClient::new(source);
+        client.transient_retry_base = Duration::ZERO;
+        let mut retries = 0u32;
+        assert!(client.retry_transient(&mut retries).await);
+        assert!(client.retry_transient(&mut retries).await);
+        assert!(!client.retry_transient(&mut retries).await);
+        assert_eq!(retries, MAX_TRANSIENT_RETRIES);
     }
 
     #[test]
