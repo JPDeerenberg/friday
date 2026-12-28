@@ -629,16 +629,31 @@ test("offline wrappers bypass storage for Somtoday and never write files", async
 
 test("logout performs a full local wipe, clears web session and resets provider", async () => {
   const storage = new MemoryStorage();
+  const originalSessionStorageDescriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "sessionStorage",
+  );
+  const sessionStorage = new MemoryStorage();
   Object.defineProperty(globalThis, "localStorage", {
     configurable: true,
     writable: true,
     value: storage,
+  });
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    writable: true,
+    value: sessionStorage,
   });
   await useSomtodayWebSession();
   storage.setItem("user_settings", JSON.stringify({ themeColor: "pink" }));
   storage.setItem("friday_todos_v1", "[]");
   storage.setItem("friday_trusted_highwater_v1", "123");
   storage.setItem("unrelated_key", "keep");
+  sessionStorage.setItem(
+    "friday-somtoday-sso-attempt",
+    JSON.stringify({ state: "marker-state" }),
+  );
+  sessionStorage.setItem("unrelated_session", "keep");
   let fetchCalls = 0;
   try {
     globalThis.fetch = (async () => {
@@ -653,9 +668,20 @@ test("logout performs a full local wipe, clears web session and resets provider"
     assert.equal(storage.getItem("friday_todos_v1"), null);
     assert.equal(storage.getItem("friday_trusted_highwater_v1"), null);
     assert.equal(storage.getItem("unrelated_key"), "keep");
+    assert.equal(sessionStorage.getItem("friday-somtoday-sso-attempt"), null);
+    assert.equal(sessionStorage.getItem("unrelated_session"), "keep");
   } finally {
     await cleanupSession();
     restoreGlobals();
+    if (originalSessionStorageDescriptor) {
+      Object.defineProperty(
+        globalThis,
+        "sessionStorage",
+        originalSessionStorageDescriptor,
+      );
+    } else {
+      delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
+    }
   }
 });
 

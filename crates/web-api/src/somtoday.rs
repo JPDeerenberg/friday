@@ -518,6 +518,60 @@ fn classify_auth_error(error: &AuthError) -> LoginFailure {
     }
 }
 
+fn sanitize_stage_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(32)
+        .collect()
+}
+
+fn login_failure_stage(trace: &LoginTrace) -> String {
+    let Some(event) = trace.events.last() else {
+        return "unknown".to_string();
+    };
+    let kind = sanitize_stage_token(&event.kind);
+    let kind = if kind.is_empty() {
+        "unknown".to_string()
+    } else {
+        kind
+    };
+    match event
+        .note
+        .as_deref()
+        .map(sanitize_stage_token)
+        .filter(|note| !note.is_empty())
+    {
+        Some(note) => format!("{kind}:{note}"),
+        None => kind,
+    }
+}
+
+fn login_error_upstream_status(error: &PasswordLoginError) -> Option<u16> {
+    match error {
+        PasswordLoginError::HttpStatus(status) => Some(*status),
+        PasswordLoginError::Auth(AuthError::Token(TokenError::Rejected { status, .. })) => {
+            Some(*status)
+        }
+        PasswordLoginError::Auth(AuthError::Token(TokenError::Transient { status, .. })) => *status,
+        _ => None,
+    }
+}
+
+/// Secret-free diagnostic detail: fixed reason/stage tokens plus numeric
+/// upstream status only (never URLs, queries, passwords, tokens or HTML).
+fn login_failure_detail(
+    error: &PasswordLoginError,
+    failure: &LoginFailure,
+    trace: &LoginTrace,
+) -> String {
+    let mut detail = format!("reason={}", failure.reason);
+    if let Some(status) = login_error_upstream_status(error) {
+        detail.push_str(&format!(" upstream={status}"));
+    }
+    detail.push_str(&format!(" stage={}", login_failure_stage(trace)));
+    detail
+}
+
 fn classify_login_error(error: &PasswordLoginError) -> LoginFailure {
     match error {
         PasswordLoginError::SsoRequired => LoginFailure {
@@ -693,7 +747,8 @@ async fn login(
             }
             Err(message) => {
                 let cref = new_ref();
-                eprintln!("[{cref}] somtoday login failed (HTTP 502, student_id)");
+                let detail = "reason=student_id_unavailable stage=account_me";
+                eprintln!("[{cref}] somtoday login failed (HTTP 502, {detail})");
                 #[cfg(feature = "somtoday-probe")]
                 if probe_requested {
                     let mut trace = login_trace.clone();
@@ -706,7 +761,7 @@ async fn login(
                         "student_id_unavailable",
                     );
                 }
-                error_json(StatusCode::BAD_GATEWAY, &message, &cref)
+                error_json_with_detail(StatusCode::BAD_GATEWAY, &message, &cref, detail)
             }
         },
         Err(error) => {
@@ -720,10 +775,14 @@ async fn login(
                     .record_failure(&fail_key);
             }
             let cref = new_ref();
+            let detail = if matches!(error, PasswordLoginError::SsoRequired) {
+                sso_diagnostic(&login_trace)
+            } else {
+                login_failure_detail(&error, &failure, &login_trace)
+            };
             eprintln!(
-                "[{cref}] somtoday login failed (HTTP {}, {})",
-                failure.status.as_u16(),
-                failure.reason
+                "[{cref}] somtoday login failed (HTTP {}, {detail})",
+                failure.status.as_u16()
             );
             #[cfg(feature = "somtoday-probe")]
             if probe_requested {
@@ -735,15 +794,7 @@ async fn login(
                     &password::password_error_class(&error),
                 );
             }
-            if matches!(error, PasswordLoginError::SsoRequired) {
-                return error_json_with_detail(
-                    failure.status,
-                    failure.message,
-                    &cref,
-                    &sso_diagnostic(&login_trace),
-                );
-            }
-            error_json(failure.status, failure.message, &cref)
+            error_json_with_detail(failure.status, failure.message, &cref, &detail)
         }
     }
 }
@@ -1636,6 +1687,99 @@ mod tests {
             "wrong_credentials"
         );
         assert!(!value.to_string().contains("secret-marker"));
+    }
+
+    #[test]
+    fn login_failure_detail_includes_safe_reason_upstream_and_stage() {
+        let mut trace = LoginTrace::default();
+        trace.record_url_event(
+            "post",
+            "https://inloggen.somtoday.nl/login/submit?password=MARKER_PASSWORD&token=MARKER_TOKEN",
+            Some(502),
+            Some("password_form"),
+        );
+        let error = PasswordLoginError::HttpStatus(502);
+        let failure = classify_login_error(&error);
+        let detail = login_failure_detail(&error, &failure, &trace);
+        assert_eq!(
+            detail,
+            "reason=upstream_5xx upstream=502 stage=post:password_form"
+        );
+        assert!(!detail.contains("MARKER_PASSWORD"));
+        assert!(!detail.contains("MARKER_TOKEN"));
+        assert!(!detail.contains("http"));
+        assert!(!detail.contains('/'));
+        assert!(!detail.contains('?'));
+
+        let mut token_trace = LoginTrace::default();
+        token_trace.record_url_event(
+            "token_request",
+            "https://inloggen.somtoday.nl/oauth2/token?code=MARKER_CODE",
+            Some(503),
+            Some("server_error"),
+        );
+        let token_error = PasswordLoginError::Auth(AuthError::Token(TokenError::Transient {
+            status: Some(503),
+            reason: somtoday_core::auth::TransientReason::ServerError,
+        }));
+        let token_failure = classify_login_error(&token_error);
+        let token_detail = login_failure_detail(&token_error, &token_failure, &token_trace);
+        assert_eq!(
+            token_detail,
+            "reason=token_transient upstream=503 stage=token_request:server_error"
+        );
+        assert!(!token_detail.contains("MARKER_CODE"));
+
+        let mut network_trace = LoginTrace::default();
+        network_trace.record_url_event(
+            "get",
+            "https://inloggen.somtoday.nl/oauth2/authorize?state=MARKER_STATE",
+            None,
+            Some("network"),
+        );
+        let network_error = PasswordLoginError::Network;
+        let network_failure = classify_login_error(&network_error);
+        let network_detail = login_failure_detail(&network_error, &network_failure, &network_trace);
+        assert_eq!(network_detail, "reason=network stage=get:network");
+        assert!(!network_detail.contains("MARKER_STATE"));
+        assert!(!network_detail.contains("oauth2"));
+    }
+
+    #[tokio::test]
+    async fn login_failure_response_has_detail_and_upstream_header_without_secrets() {
+        let mut trace = LoginTrace::default();
+        trace.record_url_event(
+            "post",
+            "https://inloggen.somtoday.nl/login/submit?password=MARKER_PASSWORD",
+            Some(502),
+            Some("password_form"),
+        );
+        let error = PasswordLoginError::HttpStatus(502);
+        let failure = classify_login_error(&error);
+        let detail = login_failure_detail(&error, &failure, &trace);
+        let response =
+            error_json_with_detail(failure.status, failure.message, "ref-upstream", &detail);
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-friday-upstream")
+                .and_then(|value| value.to_str().ok()),
+            Some("somtoday")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"], TEMPORARY_MESSAGE);
+        assert_eq!(value["ref"], "ref-upstream");
+        assert_eq!(
+            value["detail"],
+            "reason=upstream_5xx upstream=502 stage=post:password_form"
+        );
+        let rendered = value.to_string();
+        assert!(!rendered.contains("MARKER_PASSWORD"));
+        assert!(!rendered.contains("inloggen.somtoday.nl"));
     }
 
     #[test]

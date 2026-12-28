@@ -722,11 +722,12 @@ async fn unknown_op_invalid_args_and_error_mapping_are_secret_free() {
     // Initial request + one retry after refresh, nothing more.
     assert_eq!(server.state().requests().len(), 2);
 
-    // 500 = transient 502, safe.
+    // 500 = transient 502 after bounded retries, safe.
     server.state().set_fixture(
         "/rest/v1/account/me",
         MockFixture::json(500, json!({"x": "MARKER_500"})),
     );
+    server.state().clear_requests();
     let transient = dispatch(&client, STUDENT, "account", &json!({}))
         .await
         .expect_err("transient");
@@ -738,5 +739,6 @@ async fn unknown_op_invalid_args_and_error_mapping_are_secret_free() {
         transient.diagnostic(),
         "class=transient reason=upstream_server_error upstream=500"
     );
+    assert_eq!(server.state().requests().len(), 3);
     assert!(!format!("{transient:?} {transient}").contains("MARKER_500"));
 }

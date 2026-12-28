@@ -449,7 +449,7 @@ async fn api_429_respects_max_retry_after_wait_without_sleeping() {
 }
 
 #[tokio::test]
-async fn api_500_is_transient_and_keeps_working_afterwards() {
+async fn api_500_retries_transient_bounded_then_recovers() {
     let server = MockServer::start().await;
     let token = server.state().mint_access_token();
     let source = Arc::new(StaticTokenSource::new(token, server.base_url()));
@@ -465,14 +465,21 @@ async fn api_500_is_transient_and_keeps_working_afterwards() {
     assert_eq!(error, ClientError::ServerError { status: 500 });
     assert!(error.is_transient());
     assert!(!error.is_rejected());
-    assert_eq!(server.state().counters().api_requests, 1);
+    // Initial attempt + two bounded transient retries; no refresh/token POST.
+    assert_eq!(server.state().counters().api_requests, 3);
 
+    // A single transient 5xx is retried and then succeeds with the same token.
     server.state().set_api_failure(None);
+    server.state().reset_counters();
+    server
+        .state()
+        .queue_api_failure(MockApiFailure::ServerError);
     let response = client
         .get("account/me", None, &GetOptions::platinum())
         .await
         .unwrap();
     assert_eq!(response.status, 200);
+    assert_eq!(server.state().counters().api_requests, 2);
     server.shutdown().await;
 }
 

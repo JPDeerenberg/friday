@@ -299,6 +299,40 @@ test("web SSO callback parser accepts fragment URLs and enforces host/state", ()
   }
 });
 
+test("web SSO callback parser rejects non-https links and never echoes OAuth details", () => {
+  assert.throws(
+    () =>
+      parseSomtodaySsoCallback(
+        "http://leerling.somtoday.nl/oauth/callback#code=auth-code-marker&state=state-marker",
+      ),
+    /geen Somtoday-loginlink/,
+  );
+  assert.throws(
+    () =>
+      parseSomtodaySsoCallback(
+        "javascript:alert(1)//leerling.somtoday.nl/oauth/callback#code=auth-code-marker&state=state-marker",
+      ),
+    /geen Somtoday-loginlink/,
+  );
+  assert.deepEqual(
+    parseSomtodaySsoCallback(
+      "https://leerling.somtoday.nl/oauth/callback/#code=auth-code-marker&state=state-marker",
+      "state-marker",
+    ),
+    { code: "auth-code-marker", state: "state-marker" },
+  );
+  try {
+    parseSomtodaySsoCallback(
+      "https://leerling.somtoday.nl/oauth/callback#error=access_denied&error_description=MARKER_SECRET_DESCRIPTION&state=state-marker",
+    );
+    assert.fail("OAuth error must throw");
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    assert.match(message, /geweigerd \(access_denied\)/);
+    assert.ok(!message.includes("MARKER_SECRET_DESCRIPTION"));
+  }
+});
+
 test("web SSO attempt is session-stored with expiry and cleared on demand", () => {
   const original = Object.getOwnPropertyDescriptor(
     globalThis,

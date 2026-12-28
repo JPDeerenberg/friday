@@ -1139,3 +1139,38 @@ endpoint is added later, it belongs in `beforeWipe` next to the existing hooks.
 - Browser mock rehearsal covered: Somtoday web login (one-step, two-step, wrong password, SSO-page refusal exact Dutch message), normal app entry vs probe test-mode entry, dashboard/calendar/grades/messages/absence fixture rendering, restricted nav/widget/settings capability map, read-only UI notices, probe report with homework endpoints, refresh-test rotation, failure report with no password leak, logout wipe.
 - Fixes from rehearsal: normal Somtoday login no longer requires probe consent (consent/checked = test mode only); `Messages.svelte` renders missing `verzondenOp` as `—`; wipe closes cached IndexedDB connections (`closeFridayDb` in all DB-holding modules) before deletion; probe computes mapper health automatically from observed responses when no injected mapper health is supplied.
 - Desktop release build completed with `--ignore-version-mismatches`; that flag is required because the repo pins frontend Tauri packages at 2.13.0 against Rust `tauri` 2.12.2 in `Cargo.lock` (pre-existing mismatch).
+
+---
+
+# Current status and remaining open points (2026-12-28)
+
+## Browser SSO live verification
+
+- The web browser SSO login flow was live-verified by the tester using a Fioretti Google account: the browser uses the public `somtoday-leerling-web` client with PKCE S256, `redirect_uri=https://leerling.somtoday.nl/oauth/callback`, `response_mode=fragment` (`crates/somtoday-core/src/auth.rs:345-380`, `src/lib/somtoday-web.ts`), the tester pastes the returned callback URL/fragment, state is verified locally, and the code is exchanged server-side via `POST /api/somtoday/sso/exchange` (`crates/web-api/src/somtoday.rs:858-921`, `src/lib/backend.ts:1024-1050`). Mock/unit coverage exists in `crates/somtoday-core/tests/mock_flow.rs` and `src/lib/somtoday-web.test.ts`/`somtoday-backend.test.ts`.
+- The Magister login module-bundle authcode fix (commit `8f1a6c9`) is unrelated to Somtoday.
+- Web password login (form-parsing flow) remains mock-verified only; it was not exercised by the live account.
+
+## Cancellation mapping audit
+
+- References support two sources for cancelled lessons: new `status` / `statusNotifications[].status` `"4007"` (`somtoday-login/docs/somtoday-api/shapes.md:72`, `somtoday-mcp/src/api/schedule.ts:55-56,121-124`, `lessons.ts:49-52`, `cyfer-plugins/types/api.ts:293-326`) and legacy `afspraakStatus` text (`ha-somtoday/custom_components/somtoday/const.py:148-159`; observed values `ACTIEF`/`NORMAAL`, `GEANNULEERD`/`VERVALLEN`/`UITVAL`, `VERPLAATST`/`GEWIJZIGD`). Plan v5 §7 Stage 5 maps `"4007"` to `Status 5` and §8 keeps legacy `afspraakStatus` as the backup.
+- `crates/somtoday-core/src/map.rs` maps either `"4007"` source to `Status 5`, legacy cancelled text (`GEANNULEERD`/`VERVALLEN`/`UITVAL`, case/whitespace tolerant) to `Status 4`, and scheduled/moved/unknown/malformed values to `Status 1` without dropping the record. Focused unit test `calendar_status_handles_4007_and_legacy_cancelled_values` covers both paths and malformed/unknown fields. Whether student accounts actually emit `"4007"` vs only legacy text still needs a real STOP C report.
+
+## Refresh-token lifetime audit (plan §8 open point)
+
+- The token response's required `expires_in` is the **access-token** lifetime (~3600 s per `somtoday-mcp/ouder-portal.openapi.yaml:18-24,1732-1756`); Friday parses it into `TokenSet.expires_at` (`crates/somtoday-core/src/auth.rs:854-864,959`) and records numeric `expires_in` in the safe login trace (`crates/somtoday-core/src/trace.rs:58-75,255-281`).
+- No reference or observed token response schema exposes a refresh-token lifetime/expiry field: `somtoday-mcp`'s observed `TokenResponse` schema lists only `access_token`, `refresh_token`, `id_token`, `token_type`, `expires_in`, `scope`, `somtoday_api_url`, `somtoday_oop_url`, `somtoday_organisatie_afkorting`, `somtoday_tenant` and notes "No live refresh POST was captured" (`ouder-portal.openapi.yaml:1729-1760`). `ha-somtoday` only notes that refresh tokens are JWT-shaped and decodes the unverified `client_id` claim for routing (`ha-somtoday/custom_components/somtoday/auth.py:251-318`); no reference relies on an `exp` or lifetime claim.
+- Therefore Friday does not derive or hardcode a refresh-token lifetime. Storage keeps the rotating refresh token until a single refresh grant is rejected upstream (rejection clears the session; transient failures keep it; `crates/friday-auth` lock/staleness invariants). Recording the real refresh-token lifetime (e.g. observing first rejection after idle, or safely inspecting metadata returned by the real token endpoint/refresh JWT payload without logging tokens) requires a real STOP C session and is not implemented.
+
+## Remaining blockers
+
+- **Somtoday upstream API 502s:** live data reads can fail with upstream 502s after login; Friday surfaces upstream call detail separately from Render cold-start retries (commit `4487674`), but full mapper validation against a live account is still blocked.
+- **STOP C real-session comparison needed:** one real student session must still compare a week timetable (including cancellations, tests), grades/averages, homework, a message and absences with the official app, and test refresh.
+- **Web password flow only mock-verified:** live login worked via SSO; the password form flow still needs a real password-account session (or explicit experimental labeling).
+- **Probe/test mode still dev-only:** `somtoday-probe` and `somtoday-mock` remain opt-in features (`SOMTODAY_PROBE=1` runtime gate on web probe routes), not enabled in release builds; Stage 7 removal/cleanup after STOP C is still pending.
+- **No verified revoke endpoint:** logout/wipe clears local tokens and evidence (desktop keyring/web IndexedDB) but sends no invented revoke POST; the rotated refresh token is left to expire/be rejected upstream.
+- **Stage 7 cleanup pending:** remove test/probe mode and fix fixtures from the real-session report; desktop release currently compiles no Somtoday features, web release builds `web-api --features somtoday` only.
+
+## Release build guard audit (2026-12-28)
+
+- `crates/somtoday-core/Cargo.toml`, `crates/web-api/Cargo.toml` and `src-tauri/Cargo.toml` all have no default feature enabling Somtoday (`default = []` for core/web-api; `src-tauri` has `somtoday`/`somtoday-probe`/`somtoday-mock` opt-in only). `somtoday-core`'s `mock` feature is reachable only through `somtoday-mock`; the `somtoday-mock` binary has `required-features = ["mock"]`.
+- `crates/web-api/Dockerfile` builds `cargo build --release --features somtoday` (no `somtoday-probe`/`somtoday-mock`); Render uses that Dockerfile. `.github/workflows/release.yml` desktop (`tauri-action`) and Android (`pnpm tauri android build --apk --target aarch64 --split-per-abi`) use default features (no Somtoday feature enabled at all in desktop/Android releases); `.github/workflows/deploy-web.yml` sets only the frontend `VITE_SOMTODAY=1` build flag and uses the same web-api service. `somtoday-probe` additionally requires runtime `SOMTODAY_PROBE=1` on web. No release config change was needed; keep release builds feature-explicit and never add `somtoday-probe`/`somtoday-mock` to defaults or Docker/workflow commands.

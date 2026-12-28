@@ -1030,16 +1030,26 @@ fn status_is_4007(value: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Legacy `afspraakStatus` cancellation fallback. Observed values in
+/// `ha-somtoday/custom_components/somtoday/const.py:148-159`:
+/// `ACTIEF|NORMAAL` scheduled, `GEANNULEERD|VERVALLEN|UITVAL` cancelled,
+/// `VERPLAATST|GEWIJZIGD` moved. Only the clearly evidenced cancelled values
+/// map to Status 4; moved/unknown values stay scheduled (Status 1).
 fn legacy_cancelled(raw: &Value) -> bool {
-    let status = get_any(raw, &["afspraakStatus", "status"]);
-    let Some(status) = status else { return false };
-    let Some(text) = value_text(status) else {
+    let Some(obj) = raw.as_object() else {
         return false;
     };
-    matches!(
-        text.trim().to_ascii_uppercase().as_str(),
-        "GEANNULEERD" | "VERVALLEN" | "UITVAL"
-    )
+    ["afspraakStatus", "status"].iter().any(|key| {
+        obj.get(*key)
+            .and_then(value_text)
+            .map(|text| {
+                matches!(
+                    text.trim().to_ascii_uppercase().as_str(),
+                    "GEANNULEERD" | "VERVALLEN" | "UITVAL"
+                )
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn map_calendar_status(raw: &Value) -> i32 {
@@ -4171,6 +4181,87 @@ mod tests {
             &mut health,
         );
         assert_eq!(exam["InfoType"], 3);
+    }
+
+    #[test]
+    fn calendar_status_handles_4007_and_legacy_cancelled_values() {
+        let mut health = MapperHealth::new("test");
+        let status = |raw: Value, health: &mut MapperHealth| item(raw, health)["Status"].clone();
+        let base = |extra: Value| {
+            let mut raw = json!({
+                "uniqueIdentifier": "uid-status",
+                "beginDatumTijd": "2026-09-07T08:30:00",
+                "eindDatumTijd": "2026-09-07T09:20:00",
+                "titel": "Les"
+            });
+            if let (Some(target), Some(fields)) = (raw.as_object_mut(), extra.as_object()) {
+                for (key, value) in fields {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            raw
+        };
+
+        // New API: item status or any statusNotifications[].status "4007".
+        assert_eq!(
+            status(base(json!({"status": "4007"})), &mut health),
+            json!(5)
+        );
+        assert_eq!(
+            status(
+                base(
+                    json!({"statusNotifications": [{"status": "4007", "message": "Uitgevallen"}]})
+                ),
+                &mut health
+            ),
+            json!(5)
+        );
+        // 4007 wins over a legacy cancelled label.
+        assert_eq!(
+            status(
+                base(json!({
+                    "afspraakStatus": "GEANNULEERD",
+                    "statusNotifications": [{"status": "4007"}]
+                })),
+                &mut health
+            ),
+            json!(5)
+        );
+        // Legacy fallback values observed in the portal references.
+        for value in ["GEANNULEERD", "VERVALLEN", "UITVAL", " geannuleerd "] {
+            assert_eq!(
+                status(base(json!({"afspraakStatus": value})), &mut health),
+                json!(4),
+                "afspraakStatus {value}"
+            );
+        }
+        assert_eq!(
+            status(
+                base(json!({"afspraakStatus": "ACTIEF", "status": "VERVALLEN"})),
+                &mut health
+            ),
+            json!(4)
+        );
+        // Scheduled/moved and unknown values stay scheduled, and malformed
+        // status fields never panic.
+        for value in ["ACTIEF", "NORMAAL", "VERPLAATST", "GEWIJZIGD", "ONBEKEND"] {
+            assert_eq!(
+                status(base(json!({"afspraakStatus": value})), &mut health),
+                json!(1),
+                "afspraakStatus {value}"
+            );
+        }
+        assert_eq!(
+            status(
+                base(json!({
+                    "status": {"nested": "4007"},
+                    "afspraakStatus": [1, 2],
+                    "statusNotifications": [null, 42, {"status": {"n": 1}}, {"status": "2002"}]
+                })),
+                &mut health
+            ),
+            json!(1)
+        );
     }
 
     #[test]

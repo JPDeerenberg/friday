@@ -557,9 +557,23 @@
       somtodayWebStatus = "Somtoday-login geslaagd";
       somtodayWebSsoStatus = "Somtoday-login geslaagd";
       somtodayWebError = "";
-      await enterSomtodayApp();
+      somtodayWebPassword = "";
+      if (somtodayProbeMode()) {
+        signalSomtodayProbeAuth({ kind: "success" });
+      } else {
+        await enterSomtodayApp();
+      }
     } catch (e) {
       somtodayWebSsoError = formatSomtodayWebError(e);
+      if (somtodayProbeMode()) {
+        const failure = extractWebProbeFailure(e);
+        signalSomtodayProbeAuth({
+          kind: "error",
+          message: somtodayWebSsoError,
+          failureReport: failure.report ?? undefined,
+          loginTrace: failure.loginTrace,
+        });
+      }
     } finally {
       somtodayWebSsoExchanging = false;
     }
