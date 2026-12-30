@@ -63,6 +63,7 @@ export const FRIDAY_KNOWN_STORAGE_KEYS: readonly string[] = Object.freeze([
   "friday_xp_pending_v1", // quests-store.ts
   "friday_sync_settings_v1", // sync-types.ts / quests-store.ts
   "friday_sync_meta_v1", // sync-types.ts / sync-service.ts
+  "friday_sync_backup_v1", // sync-service.ts (replaced local values)
   "friday_sync_lease_v1", // sync-service.ts
   "friday_casino_v1", // casino-store.ts
   "friday_blackjack_hand_v1", // casino-store.ts

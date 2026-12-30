@@ -1,6 +1,81 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { SyncHarness } from "./sync-e2e-harness.ts";
+import { MICRO_PER_EURO, MICRO_PER_SHARE } from "./stocks.ts";
+
+const A_SETTINGS = {
+  startPage: "grades",
+  compactView: true,
+  showSummary: false,
+};
+
+async function assertNewDeviceReceivesA(
+  bDeviceId: string,
+  failFirstSync: boolean,
+): Promise<void> {
+  const sim = new SyncHarness();
+  try {
+    sim.createDevice({
+      id: "a",
+      syncDeviceId: "mmmm-a",
+      xpDeviceId: "mmmm-a",
+      settings: A_SETTINGS,
+    });
+    sim.createDevice({
+      id: "b",
+      syncDeviceId: bDeviceId,
+      xpDeviceId: bDeviceId,
+    });
+
+    let run = sim.sync("a");
+    assert.equal(run.ok, true, run.error);
+    assert.ok((run.result?.pushed ?? 0) > 0);
+
+    if (failFirstSync) {
+      const failed = sim.sync("b", { failCalendar: ["get"] });
+      assert.equal(failed.ok, false);
+      assert.match(failed.error ?? "", /network|verbinding|mislukt/i);
+      const afterFail = sim.snapshot("b", [
+        "startPage",
+        "compactView",
+        "showSummary",
+      ]);
+      assert.deepEqual(afterFail.settings, {
+        startPage: "dashboard",
+        compactView: false,
+        showSummary: true,
+      });
+    }
+
+    run = sim.sync("b");
+    assert.equal(run.ok, true, run.error);
+    const snapB = sim.snapshot("b", [
+      "startPage",
+      "compactView",
+      "showSummary",
+    ]);
+    assert.deepEqual(snapB.settings, A_SETTINGS);
+    assert.ok(snapB.backup, "replaced local values must be backed up");
+
+    run = sim.sync("a");
+    assert.equal(run.ok, true, run.error);
+    const snapA = sim.snapshot("a", [
+      "startPage",
+      "compactView",
+      "showSummary",
+    ]);
+    assert.deepEqual(snapA.settings, A_SETTINGS);
+
+    const remote = await sim.readRemoteDoc();
+    assert.ok(remote);
+    const byKey = new Map(remote.entries.map((e) => [e.key, e]));
+    assert.equal(byKey.get("settings.startPage")?.value, "grades");
+    assert.equal(byKey.get("settings.compactView")?.value, true);
+    assert.equal(byKey.get("settings.showSummary")?.value, false);
+  } finally {
+    sim.cleanup();
+  }
+}
 
 describe("sync e2e harness (Phase 0)", () => {
   it("runs a device step per process and finds the pushed remote document", async () => {
@@ -26,6 +101,93 @@ describe("sync e2e harness (Phase 0)", () => {
       assert.equal(snap.settings.startPage, "calendar");
       assert.equal(snap.settings.compactView, true);
       assert.equal(snap.syncSettings?.deviceId, "ffff-alpha");
+    } finally {
+      sim.cleanup();
+    }
+  });
+});
+
+describe("sync 1.1: new device must not overwrite existing data", () => {
+  it("new device B with a higher device id receives A's settings; A keeps them", async () => {
+    await assertNewDeviceReceivesA("zzzz-b", false);
+  });
+
+  it("new device B with a lower device id receives A's settings; A keeps them", async () => {
+    await assertNewDeviceReceivesA("aaaa-b", false);
+  });
+
+  it("failed first sync followed by retry (higher B id) still lets A's settings win", async () => {
+    await assertNewDeviceReceivesA("zzzz-b", true);
+  });
+
+  it("failed first sync followed by retry (lower B id) still lets A's settings win", async () => {
+    await assertNewDeviceReceivesA("aaaa-b", true);
+  });
+
+  it("saves replaced local values to friday_sync_backup_v1 before the first remote-wins apply", async () => {
+    const sim = new SyncHarness();
+    try {
+      sim.createDevice({
+        id: "a",
+        syncDeviceId: "mmmm-a",
+        settings: A_SETTINGS,
+      });
+      sim.createDevice({ id: "b", syncDeviceId: "zzzz-b" });
+      assert.equal(sim.sync("a").ok, true);
+      assert.equal(sim.sync("b").ok, true);
+      const snap = sim.snapshot("b", ["startPage"]);
+      const backup = snap.backup as {
+        values?: Record<string, unknown>;
+      } | null;
+      assert.ok(backup && backup.values);
+      assert.equal(backup.values["settings.startPage"], "dashboard");
+      assert.equal(backup.values["settings.compactView"], false);
+    } finally {
+      sim.cleanup();
+    }
+  });
+
+  it("union data (xp.ledger.*, stocks.trades.*) ends up as the union on both sides after two syncs", async () => {
+    const sim = new SyncHarness();
+    try {
+      sim.createDevice({ id: "a", syncDeviceId: "mmmm-a" });
+      sim.createDevice({ id: "b", syncDeviceId: "mmmm-b" });
+      for (const [device, id] of [
+        ["a", "a-xp"],
+        ["b", "b-xp"],
+      ] as const) {
+        const awarded = sim.awardXp(device, 1000, { id, kind: "mission" });
+        assert.equal(awarded.ok, true);
+        const bought = sim.buyStock(device, {
+          ticker: "KPN",
+          priceMicro: 1 * MICRO_PER_EURO,
+          qtyMicro: 60 * MICRO_PER_SHARE,
+          date: "2026-12-10",
+          id: `trade:${device}-kpn`,
+          t: Date.UTC(2026, 11, 10, 10, 0, 0),
+          device,
+          allowStale: true,
+        });
+        assert.equal(bought.ok, true, JSON.stringify(bought));
+      }
+
+      assert.equal(sim.sync("a").ok, true);
+      assert.equal(sim.sync("b").ok, true);
+      assert.equal(sim.sync("a").ok, true);
+      assert.equal(sim.sync("b").ok, true);
+
+      const snapA = sim.snapshot("a", ["startPage"]);
+      const snapB = sim.snapshot("b", ["startPage"]);
+      const ledgerIds = (snap: typeof snapA) =>
+        (snap.ledger as Array<{ id: string }>).map((e) => e.id).sort();
+      const tradeIds = (snap: typeof snapA) =>
+        (snap.trades as Array<{ id: string }>).map((t) => t.id).sort();
+      assert.ok(ledgerIds(snapA).includes("a-xp"));
+      assert.ok(ledgerIds(snapA).includes("b-xp"));
+      assert.deepEqual(ledgerIds(snapA), ledgerIds(snapB));
+      assert.equal(tradeIds(snapA).length, 2);
+      assert.deepEqual(tradeIds(snapA), tradeIds(snapB));
+      assert.equal(snapA.xp, snapB.xp);
     } finally {
       sim.cleanup();
     }

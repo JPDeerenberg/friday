@@ -50,6 +50,7 @@ export function maxLogicalClock(
 export function mergeEntries(
   local: SyncEntry[],
   remote: SyncEntry[],
+  unseen: ReadonlySet<string> = new Set(),
 ): { merged: SyncEntry[]; fromRemote: SyncEntry[]; conflicts: number } {
   const map = new Map<string, SyncEntry>();
   for (const entry of local) map.set(entry.key, entry);
@@ -58,6 +59,13 @@ export function mergeEntries(
   for (const entry of remote) {
     const current = map.get(entry.key);
     if (!current) {
+      map.set(entry.key, entry);
+      fromRemote.push(entry);
+      continue;
+    }
+    // A local key with no meta entry is a fresh default (or a newly added
+    // setting), not a user edit: an existing remote value always wins.
+    if (unseen.has(entry.key)) {
       map.set(entry.key, entry);
       fromRemote.push(entry);
       continue;

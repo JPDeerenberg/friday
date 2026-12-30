@@ -105,6 +105,7 @@ import {
   filterSyncedSettingsPatch,
   isSyncedSettingKey,
   mergeSyncCategories,
+  SYNC_BACKUP_KEY,
   SYNC_DB_KEY,
   SYNC_DESCRIPTION,
   SYNC_LOCATION,
@@ -490,11 +491,13 @@ async function collectLocal(
 ): Promise<{
   entries: SyncEntry[];
   meta: SyncMeta;
+  unseen: Set<string>;
   droppedPlanIds: string[];
   pruneTodosRequested: boolean;
 }> {
   const nextMeta: SyncMeta = { ...meta };
   const entries: SyncEntry[] = [];
+  const unseen = new Set<string>();
   const device = settings.deviceId;
   let clockFloor = maxLogicalClock(Object.values(nextMeta));
   const allocateClock = (): number => {
@@ -506,6 +509,7 @@ async function collectLocal(
     if (!settings.categories[category].enabled) return;
     const hash = stableHash(value);
     const prev = nextMeta[key];
+    if (!prev) unseen.add(key);
     let rev = prev?.rev ?? 0;
     let updatedAt = prev?.updatedAt ?? 0;
     let clock = prev?.clock;
@@ -704,6 +708,7 @@ async function collectLocal(
       if (firstSync && !nextMeta[entry.key]) entry.updatedAt = 0;
       const hash = entry.deleted ? "" : stableHash(entry.value);
       const prev = nextMeta[entry.key];
+      if (!prev) unseen.add(entry.key);
       let clock = prev?.clock;
       if (
         !prev ||
@@ -730,9 +735,24 @@ async function collectLocal(
   return {
     entries,
     meta: nextMeta,
+    unseen,
     droppedPlanIds,
     pruneTodosRequested,
   };
+}
+
+/** Keep the first set of local values a remote sync is about to replace. */
+function saveSyncBackupIfMissing(
+  replaced: Record<string, unknown>,
+  now: number,
+): void {
+  if (Object.keys(replaced).length === 0) return;
+  try {
+    if (localStorage.getItem(SYNC_BACKUP_KEY)) return;
+    writeJson(SYNC_BACKUP_KEY, { savedAt: now, values: replaced });
+  } catch {
+    // Backup is a safety net; a blocked storage must not stop the sync.
+  }
 }
 
 async function applyEntries(entries: SyncEntry[]): Promise<{
@@ -1469,7 +1489,11 @@ async function executeSync(
       }
       // Push direction merges too: remote-only entries from other devices must
       // never be dropped by "Alleen versturen".
-      const result = mergeEntries(local.entries, normalizedRemoteEntries);
+      const result = mergeEntries(
+        local.entries,
+        normalizedRemoteEntries,
+        local.unseen,
+      );
       merged = result.merged;
       fromRemote = result.fromRemote;
       conflicts = result.conflicts;
@@ -1483,18 +1507,6 @@ async function executeSync(
       fromRemote = fromRemote.filter(
         (entry) => !pruned.prunedKeys.has(entry.key),
       );
-    }
-
-    const nextMeta: SyncMeta = { ...local.meta };
-    for (const key of pruned.prunedKeys) delete nextMeta[key];
-    for (const entry of merged) {
-      nextMeta[entry.key] = {
-        rev: entry.rev,
-        updatedAt: entry.updatedAt,
-        hash: entry.deleted ? "" : stableHash(entry.value),
-        ...(entry.clock != null ? { clock: entry.clock } : {}),
-        ...(entry.deleted ? { deleted: true } : {}),
-      };
     }
 
     let pushed = 0;
@@ -1533,17 +1545,49 @@ async function executeSync(
     let ledgerConflicts = 0;
     let stockConflicts = 0;
     let skippedPlan = 0;
-    if (fromRemote.length > 0) {
-      const applied = await applyEntries(
-        fromRemote.filter(
-          (entry) => settings.categories[entry.category]?.enabled !== false,
-        ),
-      );
+    const entriesToApply = fromRemote.filter(
+      (entry) => settings.categories[entry.category]?.enabled !== false,
+    );
+    if (entriesToApply.length > 0) {
+      // Before the first remote-wins apply, keep the local values that are
+      // about to be replaced so nothing is silently lost.
+      const localByKey = new Map(local.entries.map((e) => [e.key, e]));
+      const replaced: Record<string, unknown> = {};
+      for (const entry of entriesToApply) {
+        const previous = localByKey.get(entry.key);
+        if (!previous) continue;
+        replaced[entry.key] = previous.deleted ? null : previous.value;
+      }
+      saveSyncBackupIfMissing(replaced, now);
+      const applied = await applyEntries(entriesToApply);
       ledgerConflicts = applied.ledgerConflicts;
       stockConflicts = applied.stockConflicts;
       skippedPlan = applied.skippedPlan;
       conflicts += ledgerConflicts + stockConflicts;
     }
+
+    // Save meta only for values that are really in local state. A remote entry
+    // that was not applied (disabled category or failed step) must not make
+    // the local value look like a user edit on the next run.
+    const fromRemoteKeys = new Set(fromRemote.map((entry) => entry.key));
+    const appliedRemoteKeys = new Set(entriesToApply.map((entry) => entry.key));
+    const nextMeta: SyncMeta = { ...local.meta };
+    for (const key of pruned.prunedKeys) delete nextMeta[key];
+    for (const entry of merged) {
+      if (fromRemoteKeys.has(entry.key) && !appliedRemoteKeys.has(entry.key)) {
+        if (meta[entry.key]) nextMeta[entry.key] = meta[entry.key];
+        else delete nextMeta[entry.key];
+        continue;
+      }
+      nextMeta[entry.key] = {
+        rev: entry.rev,
+        updatedAt: entry.updatedAt,
+        hash: entry.deleted ? "" : stableHash(entry.value),
+        ...(entry.clock != null ? { clock: entry.clock } : {}),
+        ...(entry.deleted ? { deleted: true } : {}),
+      };
+    }
+
     // Deferred local compaction only after the sync round succeeded.
     if (local.droppedPlanIds.length > 0) {
       try {

@@ -304,6 +304,7 @@ test("documented name lists and pure predicates cover all discovered Friday keys
     "friday_xp_pending_v1",
     "friday_sync_settings_v1",
     "friday_sync_meta_v1",
+    "friday_sync_backup_v1",
     "friday_sync_lease_v1",
     "friday_casino_v1",
     "friday_blackjack_hand_v1",
