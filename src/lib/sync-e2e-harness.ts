@@ -224,6 +224,31 @@ export class SyncHarness {
     return events.reduce((max, e) => Math.max(max, e.Id), 0) + 1;
   }
 
+  /** Replace the remote chunk events with raw chunks (no index event). */
+  setRawSyncChunkEvents(chunks: string[], date: string = E2E_SYNC_DATE): void {
+    const events = this.readCalendar().filter(
+      (event) => event.Omschrijving !== SYNC_DESCRIPTION,
+    );
+    let id = this.nextEventId(events);
+    const base = new Date(`${date}T04:00:00`);
+    const iso = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:00`;
+    for (let i = 0; i < chunks.length; i++) {
+      const start = new Date(base.getTime() + i * 60_000);
+      const end = new Date(start.getTime() + 60_000);
+      events.push({
+        Id: id,
+        Start: iso(start),
+        Einde: iso(end),
+        Omschrijving: SYNC_DESCRIPTION,
+        Inhoud: chunks[i],
+        Links: [{ Rel: "Self", Href: `/api/personen/1/afspraken/${id}` }],
+      });
+      id += 1;
+    }
+    writeFileSync(this.calendarFile, JSON.stringify(events));
+  }
+
   /** Replace the remote chunk events with a document (used to seed tests). */
   async setRemoteDoc(
     entries: SyncEntry[],

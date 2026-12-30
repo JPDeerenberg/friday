@@ -1,7 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { SyncHarness } from "./sync-e2e-harness.ts";
+import { SyncHarness, E2E_SYNC_DATE } from "./sync-e2e-harness.ts";
 import { MICRO_PER_EURO, MICRO_PER_SHARE } from "./stocks.ts";
+import { encodeSyncDoc } from "./sync-codec.ts";
+import type { SyncDoc } from "./sync-types.ts";
 
 const A_SETTINGS = {
   startPage: "grades",
@@ -223,6 +225,71 @@ describe("sync 1.1: new device must not overwrite existing data", () => {
       assert.equal(snapB.meta["notes.state"], undefined);
     } finally {
       sim.cleanup();
+    }
+  });
+
+  it("1.5: aborts without deleting or overwriting undecodable remote chunks", async () => {
+    const baseDoc: SyncDoc = {
+      version: 2,
+      docId: "friday-1-123-seed",
+      schoolYear: E2E_SYNC_DATE.slice(0, 4),
+      device: "seed",
+      updatedAt: 123,
+      entries: [
+        {
+          key: "settings.startPage",
+          category: "settings",
+          rev: 1,
+          updatedAt: 123,
+          device: "seed",
+          value: "grades",
+        },
+      ],
+    };
+    const multiChunk = await encodeSyncDoc(baseDoc, null, 20);
+    assert.ok(multiChunk.length > 1);
+    const damaged = [...multiChunk];
+    const parts = damaged[0].split("|");
+    const data = parts[5];
+    parts[5] = (data[0] === "A" ? "B" : "A") + data.slice(1);
+    damaged[0] = parts.join("|");
+    const unknownVersion = await encodeSyncDoc(
+      { ...baseDoc, version: 3 } as unknown as SyncDoc,
+      null,
+      1200,
+    );
+    const cases: Array<{ name: string; chunks: string[] }> = [
+      { name: "truncated", chunks: multiChunk.slice(0, -1) },
+      { name: "damaged", chunks: damaged },
+      { name: "unknown version", chunks: unknownVersion },
+    ];
+
+    for (const testCase of cases) {
+      const sim = new SyncHarness();
+      try {
+        sim.createDevice({
+          id: "a",
+          syncDeviceId: "mmmm-a",
+          settings: A_SETTINGS,
+        });
+        sim.setRawSyncChunkEvents(testCase.chunks, E2E_SYNC_DATE);
+        const before = JSON.stringify(sim.readCalendar());
+        const run = sim.sync("a");
+        assert.equal(run.ok, false, `${testCase.name}: sync must abort`);
+        assert.match(
+          `${run.error} ${run.status.message}`,
+          /onleesbaar|onvolledig|niets overschreven/i,
+          testCase.name,
+        );
+        assert.equal(
+          JSON.stringify(sim.readCalendar()),
+          before,
+          `${testCase.name}: calendar must stay untouched`,
+        );
+        assert.deepEqual(run.meta, {});
+      } finally {
+        sim.cleanup();
+      }
     }
   });
 

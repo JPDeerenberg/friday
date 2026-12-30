@@ -1225,9 +1225,16 @@ async function decodeRemoteEventSet(events: CalendarEvent[]): Promise<{
   doc: SyncDoc | null;
   syncEvents: CalendarEvent[];
   failedEncrypted: boolean;
+  unreadable: boolean;
 }> {
   const syncEvents = events.filter(
     (event) => isSyncEvent(event) && !!parseSyncChunk(event.Inhoud ?? ""),
+  );
+  const hasSyncData = events.some(
+    (event) =>
+      isSyncEvent(event) &&
+      !parseSyncIndex(event.Inhoud) &&
+      (event.Inhoud ?? "").trim().length > 0,
   );
   const byDoc = new Map<string, ReturnType<typeof parseSyncChunk>[]>();
   for (const event of syncEvents) {
@@ -1254,11 +1261,18 @@ async function decodeRemoteEventSet(events: CalendarEvent[]): Promise<{
     if (!doc && complete && chunks.some((c) => c?.encrypted))
       failedEncrypted = true;
   }
-  return { doc: best, syncEvents, failedEncrypted };
+  return {
+    doc: best,
+    syncEvents,
+    failedEncrypted,
+    unreadable: !best && hasSyncData,
+  };
 }
 
 const WRONG_PASSWORD_ERROR =
   "Sync-wachtwoord onjuist of het versleutelde document is onvolledig. Er is niets overschreven.";
+const UNREADABLE_REMOTE_ERROR =
+  "Het sync-document op de agenda is onleesbaar of onvolledig. Er is niets overschreven; controleer de Friday Sync-afspraken op de gekozen datum.";
 
 async function readRemoteDoc(
   personId: number,
@@ -1283,6 +1297,7 @@ async function readRemoteDoc(
   );
   const decoded = await decodeRemoteEventSet(events);
   if (decoded.failedEncrypted) throw new Error(WRONG_PASSWORD_ERROR);
+  if (decoded.unreadable) throw new Error(UNREADABLE_REMOTE_ERROR);
   return { doc: decoded.doc, events: decoded.syncEvents };
 }
 

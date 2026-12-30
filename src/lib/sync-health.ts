@@ -304,6 +304,9 @@ export function classifySyncError(err: unknown): SyncErrorInfo {
   if (raw.startsWith("Sync-data is te groot")) {
     return { kind: "too_large", message: raw, retryable: false };
   }
+  if (raw.startsWith("Het sync-document op de agenda")) {
+    return { kind: "other", message: raw, retryable: false };
+  }
   if (
     raw.startsWith("Sync-wachtwoord") ||
     raw.startsWith("Het bestaande sync-document is versleuteld") ||
