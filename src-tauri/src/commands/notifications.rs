@@ -506,6 +506,15 @@ fn run_notifier_sidecar(args: &[&str], data_dir: &std::path::Path) -> Result<Str
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn refresh_installed_notifier_sidecar(data_dir: &std::path::Path) -> Result<(), String> {
+    let _ = run_notifier_sidecar(
+        &["--install", "--app-version", env!("CARGO_PKG_VERSION")],
+        data_dir,
+    )?;
+    Ok(())
+}
+
 /// Desktop notifier status for Settings (N-8): installed/active heartbeat,
 /// last check/success/error and auth-required flag.
 #[tauri::command]

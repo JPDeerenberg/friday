@@ -52,6 +52,23 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
     // startup or starve the tick — the tray is best-effort below.
     let ticker = app.handle().clone();
     let notifier_data_dir = app.handle().path().app_data_dir().ok();
+
+    // After an AppImage upgrade, refresh the copied sidecar and autostart
+    // entry in the background, but only when the user already installed the
+    // service. Never opt in a service the user did not ask for.
+    if should_refresh_installed_notifier(
+        std::env::var("APPIMAGE")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false),
+        desktop_notifier_installed(),
+    ) {
+        if let Some(dir) = notifier_data_dir.clone() {
+            std::thread::spawn(move || {
+                let _ = crate::commands::notifications::refresh_installed_notifier_sidecar(&dir);
+            });
+        }
+    }
+
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -114,6 +131,20 @@ pub(crate) fn notifier_heartbeat_fresh(data_dir: &std::path::Path, now_ms: i64) 
     (-60_000..180_000).contains(&age)
 }
 
+/// Only refresh an already-installed service from an AppImage startup.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn should_refresh_installed_notifier(appimage_present: bool, installed: bool) -> bool {
+    appimage_present && installed
+}
+
+/// Linux autostart-entry check with an explicit config base (test seam).
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub(crate) fn desktop_notifier_installed_at(config_base: &std::path::Path) -> bool {
+    config_base
+        .join("autostart/friday-notifier.desktop")
+        .exists()
+}
+
 /// Detect the per-user autostart entry without admin rights (mirrors
 /// `crates/friday-notifier/src/autostart.rs`).
 pub(crate) fn desktop_notifier_installed() -> bool {
@@ -151,7 +182,7 @@ pub(crate) fn desktop_notifier_installed() -> bool {
                 None => return false,
             },
         };
-        base.join("autostart/friday-notifier.desktop").exists()
+        desktop_notifier_installed_at(&base)
     }
 }
 
@@ -213,5 +244,39 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn refresh_only_when_appimage_and_installed() {
+        assert!(should_refresh_installed_notifier(true, true));
+        assert!(!should_refresh_installed_notifier(true, false));
+        assert!(!should_refresh_installed_notifier(false, true));
+        assert!(!should_refresh_installed_notifier(false, false));
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn installed_seam_detects_desktop_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "friday-desktop-notifier-installed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!desktop_notifier_installed_at(&dir));
+        let autostart = dir.join("autostart");
+        std::fs::create_dir_all(&autostart).unwrap();
+        std::fs::write(
+            autostart.join("friday-notifier.desktop"),
+            "[Desktop Entry]\n",
+        )
+        .unwrap();
+        assert!(desktop_notifier_installed_at(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
