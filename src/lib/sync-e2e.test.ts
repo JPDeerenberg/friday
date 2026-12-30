@@ -4,6 +4,7 @@ import { SyncHarness, E2E_SYNC_DATE } from "./sync-e2e-harness.ts";
 import { MICRO_PER_EURO, MICRO_PER_SHARE } from "./stocks.ts";
 import { encodeSyncDoc } from "./sync-codec.ts";
 import type { SyncDoc } from "./sync-types.ts";
+import { stockEntryId } from "./xp-ledger.ts";
 
 const A_SETTINGS = {
   startPage: "grades",
@@ -291,6 +292,173 @@ describe("sync 1.1: new device must not overwrite existing data", () => {
         sim.cleanup();
       }
     }
+  });
+
+  async function assertTradeSyncRoundTrip(bDeviceId: string): Promise<void> {
+    const sim = new SyncHarness();
+    try {
+      sim.createDevice({
+        id: "a",
+        syncDeviceId: "mmmm-a",
+        xpDeviceId: "mmmm-a",
+      });
+      sim.createDevice({
+        id: "b",
+        syncDeviceId: bDeviceId,
+        xpDeviceId: bDeviceId,
+      });
+
+      const START_XP = 1000;
+      assert.equal(
+        sim.awardXp("a", START_XP, { id: "a-xp", kind: "mission" }).ok,
+        true,
+      );
+      const bought = sim.buyStock("a", {
+        ticker: "KPN",
+        priceMicro: 1 * MICRO_PER_EURO,
+        qtyMicro: 60 * MICRO_PER_SHARE,
+        date: "2026-12-10",
+        t: Date.UTC(2026, 11, 10, 10, 0, 0),
+        allowStale: true,
+      });
+      assert.equal(bought.ok, true, JSON.stringify(bought));
+      const buyTrade = bought.trade as { id: string; amountMicro: number };
+      const buyCostXp = Math.ceil(buyTrade.amountMicro / MICRO_PER_EURO);
+      const xpAfterBuy = START_XP - buyCostXp;
+
+      const snapA0 = sim.snapshot("a", ["startPage"]);
+      assert.equal(snapA0.xp, xpAfterBuy);
+      const ledgerIdsA0 = (snapA0.ledger as Array<{ id: string }>).map(
+        (e) => e.id,
+      );
+      assert.ok(ledgerIdsA0.includes(stockEntryId(buyTrade.id)));
+
+      assert.equal(sim.sync("a").ok, true);
+      assert.equal(sim.sync("b").ok, true);
+
+      const snapB1 = sim.snapshot("b", ["startPage"]);
+      const tradesB1 = snapB1.trades as Array<{ id: string; kind: string }>;
+      assert.ok(
+        tradesB1.some((t) => t.id === buyTrade.id && t.kind === "buy"),
+        "B must receive the buy trade",
+      );
+      const ledgerB1 = snapB1.ledger as Array<{ id: string; delta: number }>;
+      assert.ok(
+        ledgerB1.some((e) => e.id === stockEntryId(buyTrade.id)),
+        "B must receive the stock ledger entry",
+      );
+      assert.equal(snapB1.xp, xpAfterBuy);
+      assert.ok(snapB1.xp < START_XP, "B must have the lower XP");
+
+      const sold = sim.sellStock("b", {
+        ticker: "KPN",
+        priceMicro: 2 * MICRO_PER_EURO,
+        qtyMicro: 60 * MICRO_PER_SHARE,
+        date: "2026-12-11",
+        t: Date.UTC(2026, 11, 11, 10, 0, 0),
+        allowStale: true,
+      });
+      assert.equal(sold.ok, true, JSON.stringify(sold));
+      const sellTrade = sold.trade as { id: string; amountMicro: number };
+      const sellProceedsXp = Math.floor(sellTrade.amountMicro / MICRO_PER_EURO);
+      const xpAfterSell = xpAfterBuy + sellProceedsXp;
+      const expectedTradeIds = [buyTrade.id, sellTrade.id].sort();
+
+      const snapB2 = sim.snapshot("b", ["startPage"]);
+      assert.equal(snapB2.xp, xpAfterSell);
+      assert.ok(
+        (snapB2.ledger as Array<{ id: string }>).some(
+          (e) => e.id === stockEntryId(sellTrade.id),
+        ),
+        "B must record the sell's XP ledger entry",
+      );
+      assert.deepEqual(
+        (snapB2.trades as Array<{ id: string }>).map((t) => t.id).sort(),
+        expectedTradeIds,
+      );
+
+      assert.equal(sim.sync("b").ok, true);
+      const syncA = sim.sync("a");
+      assert.equal(syncA.ok, true, syncA.error);
+
+      const snapA1 = sim.snapshot("a", ["startPage"]);
+      assert.equal(snapA1.xp, xpAfterSell);
+      assert.equal(snapA1.xp, snapB2.xp);
+      assert.deepEqual(
+        (snapA1.trades as Array<{ id: string }>).map((t) => t.id).sort(),
+        expectedTradeIds,
+      );
+      assert.deepEqual(
+        (snapA1.ledger as Array<{ id: string }>).map((e) => e.id).sort(),
+        (snapB2.ledger as Array<{ id: string }>).map((e) => e.id).sort(),
+      );
+
+      // Repeated syncs without changes must not duplicate trades or XP.
+      for (const device of ["a", "b", "a", "b"]) {
+        const run = sim.sync(device);
+        assert.equal(run.ok, true, run.error);
+      }
+      for (const device of ["a", "b"]) {
+        const snap = sim.snapshot(device, ["startPage"]);
+        const tradeIds = (snap.trades as Array<{ id: string }>)
+          .map((t) => t.id)
+          .sort();
+        const ledgerIds = (snap.ledger as Array<{ id: string }>)
+          .map((e) => e.id)
+          .sort();
+        assert.deepEqual(tradeIds, expectedTradeIds);
+        assert.equal(new Set(tradeIds).size, tradeIds.length);
+        assert.equal(new Set(ledgerIds).size, ledgerIds.length);
+        assert.deepEqual(
+          ledgerIds,
+          (snapB2.ledger as Array<{ id: string }>).map((e) => e.id).sort(),
+        );
+        assert.equal(snap.xp, xpAfterSell);
+      }
+
+      const remote = await sim.readRemoteDoc();
+      assert.ok(remote);
+      const remoteTradeIds: string[] = [];
+      const remoteLedgerIds: string[] = [];
+      for (const entry of remote.entries) {
+        if (
+          entry.key.startsWith("stocks.trades.") &&
+          Array.isArray(entry.value)
+        ) {
+          for (const trade of entry.value as Array<{ id: string }>) {
+            remoteTradeIds.push(trade.id);
+          }
+        }
+        if (entry.key.startsWith("xp.ledger.") && Array.isArray(entry.value)) {
+          for (const ledgerEntry of entry.value as Array<{ id: string }>) {
+            remoteLedgerIds.push(ledgerEntry.id);
+          }
+        }
+      }
+      assert.deepEqual(remoteTradeIds.sort(), expectedTradeIds);
+      assert.equal(
+        new Set(remoteTradeIds).size,
+        remoteTradeIds.length,
+        "remote stock segments must not duplicate trades",
+      );
+      assert.equal(
+        new Set(remoteLedgerIds).size,
+        remoteLedgerIds.length,
+        "remote ledger segments must not duplicate XP entries",
+      );
+      assert.ok(remoteLedgerIds.includes(stockEntryId(buyTrade.id)));
+      assert.ok(remoteLedgerIds.includes(stockEntryId(sellTrade.id)));
+    } finally {
+      sim.cleanup();
+    }
+  }
+
+  it("1.7: A buys, B has the trade/ledger/lower XP and sells, A matches (B id higher)", async () => {
+    await assertTradeSyncRoundTrip("zzzz-b");
+  });
+
+  it("1.7: A buys, B has the trade/ledger/lower XP and sells, A matches (B id lower)", async () => {
+    await assertTradeSyncRoundTrip("aaaa-b");
   });
 
   it("union data (xp.ledger.*, stocks.trades.*) ends up as the union on both sides after two syncs", async () => {

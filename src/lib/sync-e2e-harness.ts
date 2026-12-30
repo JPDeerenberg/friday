@@ -202,6 +202,10 @@ export class SyncHarness {
     return this.run(device, "buyStock", args);
   }
 
+  sellStock(device: string, args: Record<string, unknown>): any {
+    return this.run(device, "sellStock", args);
+  }
+
   snapshot(device: string, settingsKeys?: string[]): SnapshotResult {
     return this.run(device, "snapshot", { settingsKeys });
   }

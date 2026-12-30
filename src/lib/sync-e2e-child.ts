@@ -357,6 +357,28 @@ async function runAction(): Promise<unknown> {
       );
       return outcome;
     }
+    case "sellStock": {
+      const store = await import("./stocks-store.ts");
+      const outcome = store.sellShares(
+        {
+          ticker: args.ticker,
+          priceMicro: args.priceMicro,
+          date: args.date,
+          fetchedAtMs: args.fetchedAtMs,
+        },
+        args.qtyMicro,
+        {
+          ...(args.id !== undefined ? { id: args.id } : {}),
+          ...(args.t !== undefined ? { t: args.t } : {}),
+          ...(args.device !== undefined ? { device: args.device } : {}),
+          ...(args.allowStale !== undefined
+            ? { allowStale: args.allowStale }
+            : {}),
+          ...(args.nowMs !== undefined ? { nowMs: args.nowMs } : {}),
+        },
+      );
+      return outcome;
+    }
     case "snapshot": {
       const { userSettings } = await import("./stores.ts");
       const { get } = await import("svelte/store");
