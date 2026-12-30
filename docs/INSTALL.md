@@ -36,7 +36,7 @@ The redirect page opens Obtainium when it is installed and offers a download lin
 
 Download the latest APK from [GitHub Releases](https://github.com/JPDeerenberg/friday/releases/latest). The asset is named `friday_<versionCode>.apk`. Android may ask you to allow installation from your browser or file manager.
 
-**Verify the signature (optional).** Official release APKs are signed with certificate SHA-256 `a78c487208a97ffb2dadf9a69bdec2a6c0050b2f99ef528ed43a01dd5c5687a3` . Check with `apksigner verify --print-certs friday_<versionCode>.apk`; only install a build whose fingerprint matches.
+**Verify the signature (optional).** Official release APKs are signed with certificate SHA-256 `a78c487208a97ffb2dadf9a69bdec2a6c0050b2f99ef528ed43a01dd5c5687a3`. Check with `apksigner verify --print-certs friday_<versionCode>.apk`; only install a build whose fingerprint matches.
 
 **arm64 only.** Friday is built for 64-bit ARM phones (`arm64-v8a`). 32-bit ARM (`armeabi-v7a`) and x86 devices cannot install this APK. Most phones from the last several years are arm64; check the architecture if you are unsure.
 
