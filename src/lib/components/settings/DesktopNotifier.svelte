@@ -43,12 +43,27 @@
   const installed = $derived(status?.installed === true);
   const active = $derived(status?.active === true);
   const notificationsEnabled = $derived($userSettings.notifyEnabled !== false);
+  const paused = $derived(
+    installed &&
+      active &&
+      (!notificationsEnabled || status?.skipped === "disabled"),
+  );
 
   const statusLabel = $derived(
-    !installed ? "Niet geïnstalleerd" : active ? "Actief" : "Draait niet",
+    !installed
+      ? "Niet geïnstalleerd"
+      : paused
+        ? "Gepauzeerd"
+        : active
+          ? "Actief"
+          : "Draait niet",
   );
   const statusDotClass = $derived(
-    !installed ? "bg-gray-500" : active ? "bg-emerald-400" : "bg-amber-400",
+    !installed
+      ? "bg-gray-500"
+      : active && !paused
+        ? "bg-emerald-400"
+        : "bg-amber-400",
   );
 
   function formatTime(ms: number | null | undefined): string {
@@ -78,7 +93,7 @@
     }
   }
 
-  async function install() {
+  async function installService(mode: "install" | "start") {
     if (!supported) return;
     actionError = null;
     testResult = null;
@@ -92,7 +107,7 @@
       await new Promise((resolve) => setTimeout(resolve, 400));
       await refresh();
     } catch (e) {
-      actionError = `Installeren mislukt: ${String(e)}`;
+      actionError = `${mode === "start" ? "Starten" : "Installeren"} mislukt: ${String(e)}`;
     } finally {
       busy = null;
     }
@@ -162,13 +177,19 @@
       <div class="min-w-0">
         <p class="text-title-small text-gray-100">Achtergrondmeldingen</p>
         <p class="text-label-small text-gray-500 mt-0.5 leading-relaxed">
-          {#if supported && notificationsEnabled}
+          {#if supported && paused}
+            {#if notificationsEnabled}
+              De achtergrondservice draait, maar pauzeert op dit moment.
+            {:else}
+              Meldingen staan uit. De achtergrondservice draait nog, maar
+              pauzeert zolang meldingen uit staan.
+            {/if}
+          {:else if supported && notificationsEnabled}
             Optioneel: een kleine achtergronddienst controleert Magister ook
             wanneer Friday gesloten is. Als de dienst actief is, neemt de app
             zelf geen meldingen meer over.
           {:else if supported}
-            Meldingen staan uit. De achtergrondservice draait niet zolang
-            meldingen uit staan; je kunt hem hieronder verwijderen.
+            Meldingen staan uit en de achtergrondservice draait niet.
           {:else}
             De achtergronddienst is alleen beschikbaar in de desktop-app.
           {/if}
@@ -219,12 +240,22 @@
           >
             {busy === "uninstall" ? "Bezig..." : "Verwijder achtergrondservice"}
           </Button>
+          {#if !active}
+            <Button
+              variant="filled"
+              size="sm"
+              disabled={busy !== null || loading}
+              onclick={() => installService("start")}
+            >
+              {busy === "install" ? "Bezig..." : "Start achtergrondservice"}
+            </Button>
+          {/if}
         {:else if notificationsEnabled}
           <Button
             variant="filled"
             size="sm"
             disabled={busy !== null || loading}
-            onclick={install}
+            onclick={() => installService("install")}
           >
             {busy === "install" ? "Bezig..." : "Installeer achtergrondservice"}
           </Button>
