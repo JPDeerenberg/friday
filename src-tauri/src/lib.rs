@@ -73,17 +73,21 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init());
 
-    // Desktop: OS notifications + optional start-at-login (`--hidden` keeps the
-    // window in the tray). Android keeps its native Kotlin notifier.
+    // Desktop + iOS: OS notifications (iOS schedules local reminders for known
+    // deadlines/tests). Android keeps its native Kotlin notifier.
+    #[cfg(not(target_os = "android"))]
+    {
+        builder = builder.plugin(tauri_plugin_notification::init());
+    }
+
+    // Desktop-only: optional start-at-login (`--hidden` keeps the window in
+    // the tray).
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        builder =
-            builder
-                .plugin(tauri_plugin_notification::init())
-                .plugin(tauri_plugin_autostart::init(
-                    tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-                    Some(vec!["--hidden"]),
-                ));
+        builder = builder.plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ));
     }
 
     // Dev-only automation bridge (agent tooling). Enabled with
@@ -274,6 +278,11 @@ pub fn run() {
             commands::notifications::get_sync_health,
             commands::notifications::open_exact_alarm_settings,
             commands::notifications::open_battery_optimization_settings,
+            commands::notifications::set_grade_reveal,
+            commands::notifications::set_dnd_config,
+            commands::notifications::get_dnd_status,
+            commands::notifications::request_notification_permission,
+            commands::notifications::schedule_background_check_in_two_minutes,
             // Desktop background notification service (N-4/N-8)
             commands::notifications::write_desktop_notify_prefs,
             commands::notifications::get_desktop_notifier_status,

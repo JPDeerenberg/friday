@@ -303,10 +303,10 @@ internal fun writeJsonAtomically(file: File, content: String) {
 object SyncStateManager {
     
     private const val STATE_FILE = "sync_state.json"
-    /** Tracks which deadline IDs we have already sent notifications for, with a timestamp. */
+    /** Legacy separate deadline file; migrated into sync_state.json on first read. */
     private const val NOTIFIED_DEADLINES_FILE = "notified_deadlines.json"
-    /** Keep deadline notification records for 7 days so they don't repeat. */
-    private const val DEADLINE_TTL_MS = 7 * 24 * 60 * 60 * 1000L
+    /** State schema version. 2 adds grade identity fallback keys + missingGrades. */
+    private const val STATE_VERSION = 2
     
     private var cachedState: JSONObject? = null
     
@@ -317,7 +317,9 @@ object SyncStateManager {
         val calendarChanges: List<CalendarChangeInfo>,
         val relevanceScore: Int = 50, // default medium relevance
         /** Detailed agenda changes (see CalendarChanges) for the popup. */
-        val calendarChangeEntries: JSONArray = JSONArray()
+        val calendarChangeEntries: JSONArray = JSONArray(),
+        /** Next baseline; saved by commitChanges() after notifications are posted. */
+        val newState: JSONObject = JSONObject(),
     )
     
     data class MessageInfo(
@@ -329,6 +331,7 @@ object SyncStateManager {
     
     data class GradeInfo(
         val id: Long,
+        val key: String,
         val description: String,
         val grade: String,
         val courseName: String
@@ -381,10 +384,27 @@ object SyncStateManager {
         }
     }
 
-    // ── Notified-deadline tracking ────────────────────────────────────────────
+    // ── State helpers ─────────────────────────────────────────────────────────
 
-    /** Load the map of deadline-id → timestamp when we notified the user. */
-    private fun loadNotifiedDeadlines(context: Context): JSONObject {
+    private fun jsonMap(json: JSONObject?): Map<String, Long> {
+        val out = LinkedHashMap<String, Long>()
+        if (json == null) return out
+        val keys = json.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val ts = json.optLong(key, 0L)
+            if (ts > 0L) out[key] = ts
+        }
+        return out
+    }
+
+    private fun mapToJson(map: Map<String, Long>): JSONObject {
+        val out = JSONObject()
+        for ((key, value) in map) out.put(key, value)
+        return out
+    }
+
+    private fun loadLegacyNotifiedDeadlines(context: Context): JSONObject {
         return try {
             val file = File(context.filesDir, NOTIFIED_DEADLINES_FILE)
             if (file.exists()) JSONObject(file.readText()) else JSONObject()
@@ -393,31 +413,27 @@ object SyncStateManager {
         }
     }
 
-    /** Persist the notified-deadline map and also prune entries older than TTL. */
-    private fun saveNotifiedDeadlines(context: Context, map: JSONObject) {
-        try {
-            val now = System.currentTimeMillis()
-            val pruned = JSONObject()
-            map.keys().forEach { key ->
-                val ts = map.optLong(key, 0L)
-                if (now - ts < DEADLINE_TTL_MS) pruned.put(key, ts)
+    /** Grades in state are identity keys (strings) since version 2; accept v1 raw objects too. */
+    private fun gradeKeysFromState(grades: JSONArray?): List<String> {
+        if (grades == null) return emptyList()
+        val out = LinkedHashSet<String>()
+        for (i in 0 until grades.length()) {
+            when (val item = grades.opt(i)) {
+                is String -> if (item.isNotEmpty()) out.add(item)
+                is JSONObject -> out.add(gradeKeyFor(item))
             }
-            writeJsonAtomically(File(context.filesDir, NOTIFIED_DEADLINES_FILE), pruned.toString())
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
+        return out.toList()
     }
+
+    private fun gradeKeyFor(grade: JSONObject): String = NotifyCore.gradeKeyFromJson(grade)
 
     // ── detectChanges ─────────────────────────────────────────────────────────
 
     /**
-     * Detect changes between current data and previous state.
-     * Returns a SyncChanges object with all detected changes.
-     *
-     * Synchronized: the whole read → diff → write sequence is one critical section so two
-     * overlapping sync runs can never both read the same baseline and then duplicate
-     * (or lose) notifications. Reentrant, so the @Synchronized load/saveState calls
-     * inside it are safe.
+     * Detect changes between current data and previous state. Does NOT persist
+     * the new baseline: the caller posts notifications and then calls
+     * commitChanges() so a failed post never loses a change as "seen".
      */
     @Synchronized
     fun detectChanges(
@@ -429,22 +445,69 @@ object SyncStateManager {
     ): SyncChanges {
         val previousState = loadState(context) ?: JSONObject()
         val hasPreviousState = previousState.length() > 0
-
-        Log.d("SyncStateManager", "detectChanges: hasPreviousState=$hasPreviousState, currentMessages=${currentMessages?.length() ?: "failed"}")
+        val previousVersion = previousState.optInt("version", 1)
+        // Version bump seeds one baseline silently so existing grades without
+        // CijferId don't all show up as "new" after the upgrade.
+        val seedSilently = hasPreviousState && previousVersion < STATE_VERSION
+        val now = System.currentTimeMillis()
 
         val prevMessages = previousState.optJSONArray("messages")
         val prevGrades = previousState.optJSONArray("grades")
         val prevAssignments = previousState.optJSONArray("assignments")
         val prevCalendar = previousState.optJSONArray("calendar")
 
-        Log.d("SyncStateManager", "detectChanges: prevMessages=${prevMessages?.length() ?: "null"}, prevGrades=${prevGrades?.length() ?: "null"}")
+        Log.d("SyncStateManager", "detectChanges: hasPreviousState=$hasPreviousState version=$previousVersion currentMessages=${currentMessages?.length() ?: "failed"}")
 
         // A null section means that fetch failed (rate-limited / network).
-        // Produce no notifications for it and keep its previous baseline so a
-        // failed run can never look like "everything is new" next time.
         val newMessages = if (currentMessages == null) emptyList() else detectNewMessages(prevMessages, currentMessages)
-        val newGrades = if (currentGrades == null) emptyList() else detectNewGrades(prevGrades, currentGrades)
-        val upcomingDeadlines = if (currentAssignments == null) emptyList() else detectAssignmentChanges(context, prevAssignments, currentAssignments)
+
+        val prevGradeKeys = gradeKeysFromState(prevGrades)
+        val currentGradeKeys = if (currentGrades == null) emptyList() else {
+            (0 until currentGrades.length()).mapNotNull { i ->
+                currentGrades.optJSONObject(i)?.let { gradeKeyFor(it) }
+            }.distinct()
+        }
+        val previousMissing = jsonMap(previousState.optJSONObject("missingGrades"))
+        val validMissing = NotifyCore.pruneMissingGrades(previousMissing, now)
+        var nextMissing: Map<String, Long> = emptyMap()
+        var newGrades: List<GradeInfo> = emptyList()
+        if (currentGrades != null) {
+            nextMissing = NotifyCore.reconcileMissingGrades(prevGradeKeys, validMissing, currentGradeKeys, now)
+            if (prevGrades != null) {
+                val newKeys = NotifyCore.detectNewGradeKeys(prevGradeKeys, validMissing, currentGradeKeys)
+                if (newKeys.isNotEmpty()) {
+                    val byKey = HashMap<String, GradeInfo>()
+                    for (i in 0 until currentGrades.length()) {
+                        val grade = currentGrades.optJSONObject(i) ?: continue
+                        val key = gradeKeyFor(grade)
+                        if (key in newKeys && key !in byKey) {
+                            val id = grade.optLong("CijferId", 0L)
+                            byKey[key] = GradeInfo(
+                                id = id,
+                                key = key,
+                                description = grade.optJSONObject("CijferKolom")?.optString("KolomOmschrijving") ?: grade.optString("omschrijving", ""),
+                                grade = grade.optString("CijferStr", ""),
+                                courseName = extractCourseName(grade),
+                            )
+                        }
+                    }
+                    newGrades = newKeys.mapNotNull { byKey[it] }
+                }
+            }
+        }
+
+        val legacyNotified = if (previousState.has("notifiedDeadlines")) {
+            JSONObject()
+        } else {
+            loadLegacyNotifiedDeadlines(context)
+        }
+        val prevNotifiedJson = previousState.optJSONObject("notifiedDeadlines") ?: legacyNotified
+        val notifiedPruned = NotifyCore.pruneNotifiedDeadlines(jsonMap(prevNotifiedJson), now)
+
+        val upcomingDeadlines = if (currentAssignments == null) emptyList() else {
+            detectAssignmentChanges(prevAssignments, currentAssignments, notifiedPruned, now)
+        }
+
         val calendarChangeEntries = detectCalendarChanges(
             prevCalendar,
             currentCalendar,
@@ -460,17 +523,21 @@ object SyncStateManager {
             }
         }
 
-        // Calculate overall relevance score based on detected changes
+        val finalMessages = if (seedSilently) emptyList() else newMessages
+        val finalGrades = if (seedSilently) emptyList() else newGrades
+        val finalDeadlines = if (seedSilently) emptyList() else upcomingDeadlines
+        val finalCalendarEntries = if (seedSilently) JSONArray() else calendarChangeEntries
+        val finalCalendarChanges = if (seedSilently) emptyList() else calendarChanges
+
         val relevanceScore = calculateOverallRelevanceScore(
-            newMessages.size,
-            newGrades.size,
-            upcomingDeadlines.size,
-            calendarChanges.size
+            finalMessages.size,
+            finalGrades.size,
+            finalDeadlines.size,
+            finalCalendarChanges.size
         )
 
-        // Save new state. Start from the previous state so sections that
-        // failed this run keep their old baseline; only successful sections
-        // are overwritten.
+        // Build next baseline. Start from previous state so failed sections keep
+        // their old baseline; successful sections are overwritten.
         val newState = JSONObject().apply {
             val prevKeys = previousState.keys()
             while (prevKeys.hasNext()) {
@@ -481,53 +548,66 @@ object SyncStateManager {
                     Log.w("SyncStateManager", "detectChanges: could not copy '$key' from previous state", e)
                 }
             }
+            put("version", STATE_VERSION)
+            if (currentMessages != null) put("messages", currentMessages)
+            if (currentGrades != null) {
+                put("grades", JSONArray(currentGradeKeys))
+                if (nextMissing.isNotEmpty()) put("missingGrades", mapToJson(nextMissing)) else remove("missingGrades")
+            } else if (prevGrades != null) {
+                // Never keep raw grade values from a v1 state (hidden values
+                // must not live in state); keep only identity keys.
+                put("grades", JSONArray(prevGradeKeys))
+            }
+            if (currentAssignments != null) put("assignments", currentAssignments)
+            if (currentCalendar != null) {
+                put("calendar", currentCalendar)
+                // When this baseline was fetched: it defines which days it covers,
+                // and can be older than "lastSync" if a calendar fetch failed.
+                put("calendarSyncedAt", now)
+            }
+            put("notifiedDeadlines", mapToJson(notifiedPruned))
+            put("lastSync", now)
         }
-        if (currentMessages != null) newState.put("messages", currentMessages)
-        if (currentGrades != null) newState.put("grades", currentGrades)
-        if (currentAssignments != null) newState.put("assignments", currentAssignments)
-        if (currentCalendar != null) {
-            newState.put("calendar", currentCalendar)
-            // When this baseline was fetched: it defines which days it covers,
-            // and can be older than "lastSync" if a calendar fetch failed.
-            newState.put("calendarSyncedAt", System.currentTimeMillis())
-        }
-        newState.put("lastSync", System.currentTimeMillis())
-        saveState(context, newState)
 
         return SyncChanges(
-            newMessages = newMessages,
-            newGrades = newGrades,
-            upcomingDeadlines = upcomingDeadlines,
-            calendarChanges = calendarChanges,
+            newMessages = finalMessages,
+            newGrades = finalGrades,
+            upcomingDeadlines = finalDeadlines,
+            calendarChanges = finalCalendarChanges,
             relevanceScore = relevanceScore,
-            calendarChangeEntries = calendarChangeEntries
+            calendarChangeEntries = finalCalendarEntries,
+            newState = newState,
         )
+    }
+
+    /** Save the baseline after notifications were posted; record only shown deadlines. */
+    @Synchronized
+    fun commitChanges(context: Context, newState: JSONObject, shownDeadlineIds: Collection<Long>) {
+        if (shownDeadlineIds.isNotEmpty()) {
+            val notified = newState.optJSONObject("notifiedDeadlines") ?: JSONObject()
+            val now = System.currentTimeMillis()
+            for (id in shownDeadlineIds) {
+                if (id > 0L) notified.put(id.toString(), now)
+            }
+            newState.put("notifiedDeadlines", notified)
+        }
+        saveState(context, newState)
     }
     
     private fun detectNewMessages(previous: JSONArray?, current: JSONArray): List<MessageInfo> {
         if (current.length() == 0) return emptyList()
-        // When previous is null (first sync), save state but don't fire notifications
-        // so we don't spam the user on first run. Return empty for first sync.
         if (previous == null) {
             Log.d("SyncStateManager", "detectNewMessages: first sync, no previous state - skipping notifications")
             return emptyList()
         }
-        
         val previousIds = mutableSetOf<Long>()
         for (i in 0 until previous.length()) {
             previous.getJSONObject(i).optLong("id").takeIf { id -> id > 0 }?.let { id -> previousIds.add(id) }
         }
-        
-        Log.d("SyncStateManager", "detectNewMessages: previousIds count=${previousIds.size}, current count=${current.length()}")
-        if (previousIds.isNotEmpty()) {
-            Log.d("SyncStateManager", "detectNewMessages: previousIds sample=${previousIds.take(3)}")
-        }
-        
         val newMessages = mutableListOf<MessageInfo>()
         for (i in 0 until current.length()) {
             val msg = current.getJSONObject(i)
             val id = msg.optLong("id")
-            Log.d("SyncStateManager", "detectNewMessages: checking msg id=$id, inPrevious=${id in previousIds}")
             if (id > 0 && id !in previousIds) {
                 newMessages.add(MessageInfo(
                     id = id,
@@ -537,12 +617,10 @@ object SyncStateManager {
                 ))
             }
         }
-        Log.d("SyncStateManager", "detectNewMessages: found ${newMessages.size} new messages")
         return newMessages
     }
     
     private fun extractSenderName(message: JSONObject): String {
-        // Try to extract sender from "van" field or nested "afzender"
         val van = message.optJSONObject("van")
         if (van != null) {
             return van.optString("achternaam", "").let { lastName ->
@@ -554,39 +632,11 @@ object SyncStateManager {
                 }
             }
         }
-        
         val afzender = message.optJSONObject("afzender")
         if (afzender != null) {
             return afzender.optString("naam", "Onbekend")
         }
-        
         return message.optString("afzenderNaam", "Onbekend")
-    }
-    
-    private fun detectNewGrades(previous: JSONArray?, current: JSONArray): List<GradeInfo> {
-        if (current.length() == 0) return emptyList()
-        // When previous is null (first sync), save state but don't fire notifications
-        if (previous == null) return emptyList()
-        
-        val previousIds = mutableSetOf<Long>()
-        for (i in 0 until previous.length()) {
-            previous.getJSONObject(i).optLong("CijferId").takeIf { id -> id > 0 }?.let { id -> previousIds.add(id) }
-        }
-        
-        val newGrades = mutableListOf<GradeInfo>()
-        for (i in 0 until current.length()) {
-            val grade = current.getJSONObject(i)
-            val id = grade.optLong("CijferId")
-            if (id > 0 && id !in previousIds) {
-                newGrades.add(GradeInfo(
-                    id = id,
-                    description = grade.optJSONObject("CijferKolom")?.optString("KolomOmschrijving") ?: grade.optString("omschrijving", ""),
-                    grade = grade.optString("CijferStr", ""),
-                    courseName = extractCourseName(grade)
-                ))
-            }
-        }
-        return newGrades
     }
     
     private fun extractCourseName(grade: JSONObject): String {
@@ -608,26 +658,20 @@ object SyncStateManager {
      *     so it won't re-fire on every subsequent sync.
      */
     private fun detectAssignmentChanges(
-        context: Context,
         previous: JSONArray?,
-        current: JSONArray
+        current: JSONArray,
+        notified: Map<String, Long>,
+        now: Long,
     ): List<DeadlineInfo> {
         if (current.length() == 0) return emptyList()
-        // When previous is null (first sync), save state but don't fire notifications
         if (previous == null) return emptyList()
 
         val changes = mutableListOf<DeadlineInfo>()
-        val now = System.currentTimeMillis()
         val oneDayMs = 24 * 60 * 60 * 1000L
-
         val previousIds = mutableSetOf<Long>()
         for (i in 0 until previous.length()) {
             previous.getJSONObject(i).optLong("Id").takeIf { id -> id > 0 }?.let { id -> previousIds.add(id) }
         }
-
-        // Load (and later update) the set of deadline IDs we've already notified the user about.
-        val notifiedDeadlines = loadNotifiedDeadlines(context)
-        var notifiedDirty = false
 
         for (i in 0 until current.length()) {
             val assignment = current.getJSONObject(i)
@@ -641,10 +685,6 @@ object SyncStateManager {
                     title = "Nieuwe opdracht: " + assignment.optString("Titel", "Opdracht"),
                     deadline = deadline
                 ))
-                // Also immediately record it so we don't re-fire the 24h-deadline alarm
-                // if it happens to have a near deadline as well.
-                notifiedDeadlines.put(id.toString(), now)
-                notifiedDirty = true
                 continue // Don't add twice
             }
 
@@ -652,17 +692,14 @@ object SyncStateManager {
             if (id > 0 && deadline.isNotEmpty()) {
                 try {
                     val deadlineMs = parseMagisterDate(deadline) ?: continue
-
                     if (deadlineMs > now && deadlineMs <= now + oneDayMs) {
                         val key = id.toString()
-                        if (!notifiedDeadlines.has(key)) {
+                        if (!notified.containsKey(key)) {
                             changes.add(DeadlineInfo(
                                 id = id,
                                 title = "Deadline nabij: " + assignment.optString("Titel", "Opdracht"),
                                 deadline = deadline
                             ))
-                            notifiedDeadlines.put(key, now)
-                            notifiedDirty = true
                         }
                     }
                 } catch (e: Exception) {
@@ -670,11 +707,6 @@ object SyncStateManager {
                 }
             }
         }
-
-        if (notifiedDirty) {
-            saveNotifiedDeadlines(context, notifiedDeadlines)
-        }
-
         return changes
     }
     
@@ -790,10 +822,8 @@ object SyncStateManager {
     @Synchronized
     fun clearState(context: Context) {
         cachedState = null
-        val file = File(context.filesDir, STATE_FILE)
-        if (file.exists()) {
-            file.delete()
-        }
+        File(context.filesDir, STATE_FILE).delete()
+        File(context.filesDir, NOTIFIED_DEADLINES_FILE).delete()
     }
     
     /**
@@ -821,6 +851,7 @@ object SyncStateManager {
         val key = "notify${type.replaceFirstChar { it.uppercase() }}"
         SyncPrefs.merge(context, JSONObject().put(key, enabled))
         SyncPrefs.mirror(context, key, enabled)
+        if (type == "autoDnd") DndController.reconcile(context)
     }
     
     /**
@@ -868,5 +899,6 @@ object SyncStateManager {
             .putBoolean("notifyCalendar", notifyCalendar)
             .putBoolean("notifyAutoDnd", notifyAutoDnd)
             .apply()
+        DndController.reconcile(context)
     }
 }

@@ -4,6 +4,9 @@
     getSyncHealth,
     openBatteryOptimizationSettings,
     openExactAlarmSettings,
+    openNotificationPolicySettings,
+    requestNotificationPermission,
+    scheduleBackgroundCheckInTwoMinutes,
   } from "#lib/api.ts";
   import {
     EMPTY_SYNC_HEALTH,
@@ -27,6 +30,7 @@
   let loading = $state(true);
   let refreshedAt = $state(0);
   let manualBusy = $state(false);
+  let checkScheduled = $state(false);
 
   async function refresh(): Promise<void> {
     loading = true;
@@ -65,6 +69,41 @@
   function relative(ms: number | null): string {
     if (ms == null) return "nog nooit";
     return `${formatSyncAge(ms)} geleden`;
+  }
+
+  function fullTimeLabel(ms: number | null): string {
+    if (ms == null) return "nog nooit";
+    try {
+      return new Date(ms).toLocaleString("nl-NL", {
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch {
+      return "onbekend";
+    }
+  }
+
+  async function repair(kind: "permission" | "alarm" | "battery" | "dnd") {
+    try {
+      if (kind === "permission") await requestNotificationPermission();
+      else if (kind === "alarm") await openExactAlarmSettings();
+      else if (kind === "battery") await openBatteryOptimizationSettings();
+      else await openNotificationPolicySettings();
+    } catch (e) {
+      console.warn("Herstel openen mislukt", e);
+    }
+  }
+
+  async function checkInTwoMinutes() {
+    try {
+      await scheduleBackgroundCheckInTwoMinutes();
+      checkScheduled = true;
+      setTimeout(() => (checkScheduled = false), 6000);
+    } catch (e) {
+      console.warn("Controle inplannen mislukt", e);
+    }
   }
 
   function timeLabel(ms: number | null): string {
@@ -119,57 +158,113 @@
 
     <div class="space-y-2">
       <div class="flex items-center justify-between gap-3">
+        <span class="text-body-small text-gray-300">Meldingen</span>
+        <div class="flex items-center gap-2">
+          <span
+            class="text-label-medium {health.postNotificationsGranted === false
+              ? 'text-red-400'
+              : 'text-emerald-400'}"
+          >
+            {health.postNotificationsGranted === false
+              ? "Geblokkeerd"
+              : "Toegestaan"}
+          </span>
+          {#if health.postNotificationsGranted === false}
+            <Button
+              variant="tonal"
+              size="sm"
+              onclick={() => repair("permission")}
+              class="text-label-small!"
+            >
+              Herstel
+            </Button>
+          {/if}
+        </div>
+      </div>
+      <div class="flex items-center justify-between gap-3">
         <span class="text-body-small text-gray-300">Exacte alarms</span>
-        <span
-          class="text-label-medium {health.canScheduleExactAlarms === false
-            ? 'text-red-400'
-            : 'text-emerald-400'}"
-        >
-          {health.canScheduleExactAlarms === false
-            ? "Uit — Android mag uitstellen"
-            : "Toegestaan"}
-        </span>
+        <div class="flex items-center gap-2">
+          <span
+            class="text-label-medium {health.canScheduleExactAlarms === false
+              ? 'text-red-400'
+              : 'text-emerald-400'}"
+          >
+            {health.canScheduleExactAlarms === false
+              ? "Uit — Android mag uitstellen"
+              : "Toegestaan"}
+          </span>
+          {#if health.canScheduleExactAlarms === false}
+            <Button
+              variant="tonal"
+              size="sm"
+              onclick={() => repair("alarm")}
+              class="text-label-small!"
+            >
+              Herstel
+            </Button>
+          {/if}
+        </div>
       </div>
       <div class="flex items-center justify-between gap-3">
         <span class="text-body-small text-gray-300">
-          Batterij-optimalisatie
+          Batterij (onbeperkt)
         </span>
-        <span
-          class="text-label-medium {health.ignoringBatteryOptimizations ===
-          false
-            ? 'text-amber-400'
-            : 'text-emerald-400'}"
-        >
-          {health.ignoringBatteryOptimizations === false
-            ? "Aan — kan vertragen"
-            : "Uit — goed"}
-        </span>
-      </div>
-      <div class="flex items-center justify-between gap-3">
-        <span class="text-body-small text-gray-300">Meldingen</span>
-        <span
-          class="text-label-medium {health.postNotificationsGranted === false
-            ? 'text-red-400'
-            : 'text-emerald-400'}"
-        >
-          {health.postNotificationsGranted === false
-            ? "Geblokkeerd"
-            : "Toegestaan"}
-        </span>
+        <div class="flex items-center gap-2">
+          <span
+            class="text-label-medium {health.ignoringBatteryOptimizations ===
+            false
+              ? 'text-amber-400'
+              : 'text-emerald-400'}"
+          >
+            {health.ignoringBatteryOptimizations === false
+              ? "Beperkt — kan vertragen"
+              : "Onbeperkt"}
+          </span>
+          {#if health.ignoringBatteryOptimizations === false}
+            <Button
+              variant="tonal"
+              size="sm"
+              onclick={() => repair("battery")}
+              class="text-label-small!"
+            >
+              Herstel
+            </Button>
+          {/if}
+        </div>
       </div>
       <div class="flex items-center justify-between gap-3">
         <span class="text-body-small text-gray-300">
           Automatisch Niet Storen
         </span>
-        <span
-          class="text-label-medium {health.dndAccessGranted === false
-            ? 'text-amber-400'
-            : 'text-emerald-400'}"
-        >
-          {health.dndAccessGranted === false ? "Geen toegang" : "Toegestaan"}
-        </span>
+        <div class="flex items-center gap-2">
+          <span
+            class="text-label-medium {health.dndAccessGranted === false
+              ? 'text-amber-400'
+              : 'text-emerald-400'}"
+          >
+            {health.dndAccessGranted === false ? "Geen toegang" : "Toegestaan"}
+          </span>
+          {#if health.dndAccessGranted === false}
+            <Button
+              variant="tonal"
+              size="sm"
+              onclick={() => repair("dnd")}
+              class="text-label-small!"
+            >
+              Herstel
+            </Button>
+          {/if}
+        </div>
       </div>
       <div class="h-[1px] bg-white/5"></div>
+      <div class="flex items-center justify-between gap-3">
+        <span class="text-body-small text-gray-300">
+          Laatste achtergrondcontrole:
+        </span>
+        <span class="text-label-medium text-gray-400">
+          {fullTimeLabel(health.lastAttemptAt ?? health.lastSuccessAt)}
+        </span>
+      </div>
       <div class="flex items-center justify-between gap-3">
         <span class="text-body-small text-gray-300">
           Laatste geslaagde sync
@@ -232,24 +327,13 @@
     {/if}
 
     <div class="flex flex-wrap gap-2">
-      {#if health.canScheduleExactAlarms === false}
-        <Button
-          variant="tonal"
-          onclick={() => openExactAlarmSettings().catch(() => {})}
-          class="text-label-small!"
-        >
-          Exacte alarms instellen
-        </Button>
-      {/if}
-      {#if health.ignoringBatteryOptimizations === false}
-        <Button
-          variant="tonal"
-          onclick={() => openBatteryOptimizationSettings().catch(() => {})}
-          class="text-label-small!"
-        >
-          Batterij-optimalisatie
-        </Button>
-      {/if}
+      <Button
+        variant="tonal"
+        onclick={() => checkInTwoMinutes()}
+        class="text-label-small!"
+      >
+        {checkScheduled ? "Controle ingepland" : "Controle over 2 minuten"}
+      </Button>
       <Button
         variant="text"
         onclick={() => openExternal("https://dontkillmyapp.com/")}

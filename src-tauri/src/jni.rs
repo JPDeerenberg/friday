@@ -695,7 +695,9 @@ async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64, drift_ms:
     // lockstep; a 300-800 ms jittered pause between sections keeps us under
     // the limit. Latency does not matter in the background.
     let today = today_string();
-    let tomorrow = tomorrow_string();
+    // DND needs a week of lessons cached; notification diffing still only
+    // compares today + tomorrow (see CalendarChanges.detectCalendarChanges).
+    let calendar_to = crate::ai::time::add_days(&today, 7);
     let order = ["calendar", "grades", "messages", "assignments"];
     // (section, result); sections never attempted after a rate-limit stop are
     // recorded separately as cascaded failures below.
@@ -705,7 +707,7 @@ async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64, drift_ms:
         if i > 0 {
             polite_inter_section_delay().await;
         }
-        let r = fetch_section(section, &ctx, person_id, &today, &tomorrow).await;
+        let r = fetch_section(section, &ctx, person_id, &today, &calendar_to).await;
         if matches!(r, Err(ClientError::RateLimited)) {
             log::warn!(
                 "FridaySync (Rust): section '{}' rate-limited — stopping, remaining sections marked failed (they would be limited too)",
@@ -747,7 +749,7 @@ async fn do_sync(data_dir: &str, trigger: &str, next_alarm_at_ms: i64, drift_ms:
                 Ok(new_ctx) => {
                     for (section, r) in results.iter_mut() {
                         if matches!(r, Err(ClientError::TokenExpiredRetryable(_))) {
-                            *r = fetch_section(*section, &new_ctx, person_id, &today, &tomorrow)
+                            *r = fetch_section(*section, &new_ctx, person_id, &today, &calendar_to)
                                 .await;
                         }
                     }
@@ -946,18 +948,83 @@ fn today_string() -> String {
     crate::ai::time::today_amsterdam()
 }
 
-fn tomorrow_string() -> String {
-    crate::ai::time::add_days(&today_string(), 1)
+/// Pick the inbox messages link from the `berichten/mappen/alle` answer.
+/// Prefers "Postvak IN"/"Inbox" by name, then folder id 1, then the first
+/// folder with an id/link; falls back to the old hardcoded folder 1 path.
+fn pick_inbox_link(folders: &serde_json::Value) -> String {
+    let items = folders
+        .get("Items")
+        .and_then(|v| v.as_array())
+        .or_else(|| folders.get("items").and_then(|v| v.as_array()))
+        .or_else(|| folders.as_array());
+    let Some(items) = items else {
+        return "berichten/mappen/1/berichten".to_string();
+    };
+    let id_of = |f: &serde_json::Value| {
+        f.get("id").or_else(|| f.get("Id")).and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+    };
+    let name_of = |f: &serde_json::Value| {
+        f.get("naam")
+            .or_else(|| f.get("Naam"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase()
+    };
+    let href_of = |f: &serde_json::Value| -> Option<String> {
+        if let Some(href) = f
+            .get("links")
+            .and_then(|l| l.get("berichten"))
+            .and_then(|b| b.get("href"))
+            .and_then(|h| h.as_str())
+        {
+            return Some(href.to_string());
+        }
+        if let Some(arr) = f
+            .get("Links")
+            .or_else(|| f.get("links"))
+            .and_then(|l| l.as_array())
+        {
+            for link in arr {
+                let rel = link
+                    .get("Rel")
+                    .or_else(|| link.get("rel"))
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("");
+                let href = link
+                    .get("Href")
+                    .or_else(|| link.get("href"))
+                    .and_then(|h| h.as_str())?;
+                if rel.eq_ignore_ascii_case("berichten") || href.contains("/berichten") {
+                    return Some(href.to_string());
+                }
+            }
+        }
+        id_of(f).map(|id| format!("berichten/mappen/{}/berichten", id))
+    };
+    let chosen = items
+        .iter()
+        .find(|f| matches!(name_of(f).as_str(), "postvak in" | "inbox"))
+        .or_else(|| items.iter().find(|f| id_of(f) == Some(1)))
+        .or_else(|| items.iter().find(|f| href_of(f).is_some()));
+    let raw = chosen
+        .and_then(href_of)
+        .unwrap_or_else(|| "berichten/mappen/1/berichten".to_string());
+    raw.trim_start_matches('/')
+        .trim_start_matches("api/")
+        .trim_start_matches("/api/")
+        .to_string()
 }
 
 async fn fetch_messages(ctx: &RequestContext) -> Result<serde_json::Value, ClientError> {
-    match get_with_context_with_policy(
-        ctx,
-        "berichten/mappen/1/berichten?top=50&skip=0",
-        RetryPolicy::BACKGROUND,
-    )
-    .await
-    {
+    let folders =
+        get_with_context_with_policy(ctx, "berichten/mappen/alle", RetryPolicy::BACKGROUND).await?;
+    let link = pick_inbox_link(&folders);
+    let url = format!("{}?top=50&skip=0", link);
+    match get_with_context_with_policy(ctx, &url, RetryPolicy::BACKGROUND).await {
         Ok(data) => {
             if let Some(items) = data
                 .get("items")
@@ -1135,6 +1202,24 @@ mod tests {
         assert_eq!(
             section_status(&Err(ClientError::TokenExpiredRetryable("expired".into()))),
             "failed(TokenExpired)"
+        );
+    }
+    #[test]
+    fn inbox_folder_is_discovered_by_name_or_id() {
+        let camel = serde_json::json!({
+            "items": [
+                {"id": 9, "naam": "Verzonden", "links": {"berichten": {"href": "/api/berichten/mappen/9/berichten"}}},
+                {"id": 4, "naam": "Postvak IN", "links": {"berichten": {"href": "/api/berichten/mappen/4/berichten"}}}
+            ]
+        });
+        assert_eq!(pick_inbox_link(&camel), "berichten/mappen/4/berichten");
+        let pascal = serde_json::json!({
+            "Items": [{"Id": 7, "Naam": "Overig", "Links": [{"Rel": "Self", "Href": "berichten/mappen/7/berichten"}]}]
+        });
+        assert_eq!(pick_inbox_link(&pascal), "berichten/mappen/7/berichten");
+        assert_eq!(
+            pick_inbox_link(&serde_json::json!({"items": []})),
+            "berichten/mappen/1/berichten"
         );
     }
 }

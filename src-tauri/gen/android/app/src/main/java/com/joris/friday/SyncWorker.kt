@@ -106,6 +106,23 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
 
     override suspend fun doRemoteWork(): Result {
         try {
+            return doRemoteWorkInternal()
+        } finally {
+            try {
+                SyncAlarmReceiver.ensureArmed(applicationContext)
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not ensure the sync alarm chain", e)
+            }
+            try {
+                DndController.reconcile(applicationContext)
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not reconcile DND after sync", e)
+            }
+        }
+    }
+
+    private suspend fun doRemoteWorkInternal(): Result {
+        try {
             ensureNativeReady()
         } catch (e: Throwable) {
             Log.e(TAG, "Failed to load friday_lib / init ndk-context", e)
@@ -159,7 +176,17 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
             "ERROR"
         }
 
-        Log.d(TAG, "Sync result: ${if (resultString.length > 50 && !resultString.startsWith("ERROR") && !resultString.startsWith("AUTH_ERROR")) resultString.substring(0, 50) + "..." else resultString}")
+        // Never log raw JSON payloads: they can contain grade values.
+        Log.d(
+            TAG,
+            if (resultString.startsWith("ERROR") || resultString.startsWith("AUTH_") ||
+                resultString.startsWith("NO_") || resultString.length <= 80
+            ) {
+                "Sync result: $resultString"
+            } else {
+                "Sync result: JSON payload (${resultString.length} chars)"
+            },
+        )
 
         // Process the sync result and detect changes
         // Only transient failures retry: a dead session (logged out /
@@ -267,7 +294,8 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
             val assignments = if ("assignments" in failed) null else syncData.optJSONArray("assignments")
             val calendar = if ("calendar" in failed) null else syncData.optJSONArray("calendar")
             
-            // Detect changes using SyncStateManager
+            // Detect changes using SyncStateManager (does not save the
+            // baseline yet: seen state is committed after posting).
             val changes = SyncStateManager.detectChanges(
                 applicationContext,
                 messages,
@@ -276,16 +304,21 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
                 calendar
             )
             
-            // Send notifications for detected changes
-            sendChangeNotifications(changes)
+            // Send notifications for detected changes, then save seen state
+            // and record only the deadline notifications actually shown.
+            val shownDeadlines = sendChangeNotifications(changes)
+            SyncStateManager.commitChanges(
+                applicationContext,
+                changes.newState,
+                shownDeadlines,
+            )
             
-            // Schedule precise DND alarms based on today's lessons. Only when
-            // the calendar fetch actually succeeded: a failed calendar is
-            // null (not an empty array), so it must not clear existing alarms.
+            // Cache the fetched calendar (7 days) for DND. A failed calendar is
+            // null (not an empty array), so it must not clear the cached blocks.
             if (calendar != null) {
-                DndScheduler.scheduleFromCalendar(applicationContext, calendar)
+                DndController.cacheLessons(applicationContext, calendar)
             } else {
-                Log.w(TAG, "Calendar section failed — keeping existing DND alarms")
+                Log.w(TAG, "Calendar section failed — keeping cached DND lessons")
             }
 
             // Home-screen widget (Phase 8): repaint from snapshot.json. This
@@ -295,77 +328,141 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
             // notification/DND handling above.
             WidgetUpdater.refresh(applicationContext)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to process sync result: $resultString", e)
+            Log.e(TAG, "Failed to process sync result (${resultString.length} chars)", e)
             e.printStackTrace()
         }
         return false
     }
     
-    private fun sendChangeNotifications(changes: SyncStateManager.SyncChanges) {
+    private fun sendChangeNotifications(changes: SyncStateManager.SyncChanges): Set<Long> {
         val context = applicationContext
+        val shownDeadlines = mutableSetOf<Long>()
 
         // Cross-process settings file, read fresh (E1e).
         if (SyncPrefs.boolean(context, "disableAllNotifications", false)) {
             Log.d("FridaySyncWorker", "All notifications are disabled")
-            return
+            return shownDeadlines
         }
+        val reveal = SyncPrefs.boolean(context, "gradeReveal", true)
 
-        // New Messages Notification
-        if (changes.newMessages.isNotEmpty() && 
+        // New Messages: one notification per message + group summary.
+        if (changes.newMessages.isNotEmpty() &&
             SyncStateManager.isNotificationEnabled(context, "messages")) {
-            val count = changes.newMessages.size
-            val firstMsg = changes.newMessages.first()
-            val title = if (count == 1) "Nieuw bericht" else "$count nieuwe berichten"
-            val message = if (count == 1) {
-                "${firstMsg.senderName}: ${firstMsg.subject}"
-            } else {
-                "Van: ${firstMsg.senderName} en ${count - 1} andere(n)"
+            for (msg in changes.newMessages) {
+                val extra = JSONObject()
+                    .put("messageId", msg.id.toString())
+                    .put("sender", msg.senderName)
+                    .toString()
+                NotificationHelper.showItem(
+                    context,
+                    NotificationHelper.TYPE_MESSAGE,
+                    "msg:${msg.id}",
+                    "Nieuw bericht",
+                    "${msg.senderName}: ${msg.subject}",
+                    extra,
+                )
             }
-            NotificationHelper.showMessageNotification(
-                context, title, message, firstMsg.senderName
-            )
+            if (changes.newMessages.size > 1) {
+                val first = changes.newMessages.first()
+                NotificationHelper.showGroupSummary(
+                    context,
+                    NotificationHelper.TYPE_MESSAGE,
+                    "${changes.newMessages.size} nieuwe berichten",
+                    "Van: ${first.senderName} en ${changes.newMessages.size - 1} andere(n)",
+                )
+            }
         }
         
-        // New Grades Notification
-        if (changes.newGrades.isNotEmpty() && 
+        // New Grades: fail-closed reveal (only explicit gradeReveal=false shows values).
+        if (changes.newGrades.isNotEmpty() &&
             SyncStateManager.isNotificationEnabled(context, "grades")) {
-            val count = changes.newGrades.size
-            val firstGrade = changes.newGrades.first()
-            val title = if (count == 1) "Nieuw cijfer" else "$count nieuwe cijfers"
-            val message = if (count == 1) {
-                "${firstGrade.courseName}: ${firstGrade.grade}"
-            } else {
-                "Laatste: ${firstGrade.courseName} (${firstGrade.grade})"
+            for (grade in changes.newGrades) {
+                val extra = JSONObject()
+                    .put("gradeId", grade.key)
+                    .toString()
+                NotificationHelper.showItem(
+                    context,
+                    NotificationHelper.TYPE_GRADE,
+                    "grade:${grade.key}",
+                    "Nieuw cijfer",
+                    NotifyCore.gradeNotificationMessage(reveal, grade.courseName, grade.grade),
+                    extra,
+                )
             }
-            NotificationHelper.showGradeNotification(
-                context, title, message, firstGrade.id.toString()
-            )
+            if (changes.newGrades.size > 1) {
+                val first = changes.newGrades.first()
+                NotificationHelper.showGroupSummary(
+                    context,
+                    NotificationHelper.TYPE_GRADE,
+                    "${changes.newGrades.size} nieuwe cijfers",
+                    NotifyCore.gradeNotificationMessage(
+                        reveal,
+                        first.courseName,
+                        first.grade,
+                        count = changes.newGrades.size,
+                    ),
+                )
+            }
         }
         
-        // Deadline Reminders
-        if (changes.upcomingDeadlines.isNotEmpty() && 
+        // Deadline Reminders: show every item, record only the ones posted.
+        if (changes.upcomingDeadlines.isNotEmpty() &&
             SyncStateManager.isNotificationEnabled(context, "deadlines")) {
-            val deadline = changes.upcomingDeadlines.first()
-            val timeLeft = formatTimeUntil(deadline.deadline)
-            NotificationHelper.showDeadlineNotification(
-                context, 
-                "Deadline over ${timeLeft}", 
-                deadline.title,
-                deadline.id.toString()
-            )
+            for (deadline in changes.upcomingDeadlines) {
+                val timeLeft = formatTimeUntil(deadline.deadline)
+                val extra = JSONObject()
+                    .put("assignmentId", deadline.id.toString())
+                    .toString()
+                val shown = NotificationHelper.showItem(
+                    context,
+                    NotificationHelper.TYPE_DEADLINE,
+                    "deadline:${deadline.id}",
+                    "Deadline over $timeLeft",
+                    deadline.title,
+                    extra,
+                )
+                if (shown) shownDeadlines.add(deadline.id)
+            }
+            if (changes.upcomingDeadlines.size > 1) {
+                val first = changes.upcomingDeadlines.first()
+                NotificationHelper.showGroupSummary(
+                    context,
+                    NotificationHelper.TYPE_DEADLINE,
+                    "${changes.upcomingDeadlines.size} deadlines",
+                    "Eerstvolgende: ${first.title}",
+                )
+            }
         }
         
-        // Calendar Changes
-        if (changes.calendarChanges.isNotEmpty() && 
+        // Calendar Changes: one per changed event + group summary.
+        if (changes.calendarChanges.isNotEmpty() &&
             SyncStateManager.isNotificationEnabled(context, "calendar")) {
-            // Remember what changed so the popup can show everything since the
-            // user last looked, then notify about this batch.
             PendingCalendarChanges.add(context, changes.calendarChangeEntries)
-            val (title, message) = CalendarChanges.notificationText(changes.calendarChangeEntries)
-            NotificationHelper.showCalendarNotification(
-                context, title, message, changes.calendarChanges.first().id.toString()
-            )
+            val entries = changes.calendarChangeEntries
+            for (i in 0 until entries.length()) {
+                val entry = entries.optJSONObject(i) ?: continue
+                val id = entry.optLong("id", 0L)
+                val extra = JSONObject().put("eventId", id.toString()).toString()
+                NotificationHelper.showItem(
+                    context,
+                    NotificationHelper.TYPE_CALENDAR,
+                    "calendar:$id",
+                    "Agenda gewijzigd",
+                    CalendarChanges.describeChange(entry),
+                    extra,
+                )
+            }
+            if (entries.length() > 1) {
+                val (title, message) = CalendarChanges.notificationText(entries)
+                NotificationHelper.showGroupSummary(
+                    context,
+                    NotificationHelper.TYPE_CALENDAR,
+                    title,
+                    message,
+                )
+            }
         }
+        return shownDeadlines
     }
     
     private fun formatTimeUntil(deadline: String): String {

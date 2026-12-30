@@ -1750,6 +1750,73 @@ export async function openBatteryOptimizationSettings(): Promise<void> {
   return invoke("open_battery_optimization_settings");
 }
 
+/** Open Android's Notification policy access (DND) screen. */
+export async function openNotificationPolicySettings(): Promise<void> {
+  if (isWebBuild() || somtodayActive()) return;
+  return invoke("open_notification_policy_settings");
+}
+
+/** Ask notification permission (or open the app's notification settings). */
+export async function requestNotificationPermission(): Promise<void> {
+  if (isWebBuild() || somtodayActive()) return;
+  return invoke("request_notification_permission");
+}
+
+/** Android DND settings/status for the Settings UI. */
+export interface DndStatus {
+  enabled: boolean;
+  active: boolean;
+  nextOnAt: number;
+  nextChangeAt: number;
+  leadMinutes: number;
+  includeOtherEvents: boolean;
+}
+
+export async function getDndStatus(): Promise<DndStatus> {
+  const fallback: DndStatus = {
+    enabled: false,
+    active: false,
+    nextOnAt: 0,
+    nextChangeAt: 0,
+    leadMinutes: 2,
+    includeOtherEvents: false,
+  };
+  if (isWebBuild() || somtodayActive()) return fallback;
+  try {
+    const raw = await invoke<Partial<DndStatus>>("get_dnd_status");
+    return {
+      enabled: raw?.enabled === true,
+      active: raw?.active === true,
+      nextOnAt: typeof raw?.nextOnAt === "number" ? raw.nextOnAt : 0,
+      nextChangeAt:
+        typeof raw?.nextChangeAt === "number" ? raw.nextChangeAt : 0,
+      leadMinutes: typeof raw?.leadMinutes === "number" ? raw.leadMinutes : 2,
+      includeOtherEvents: raw?.includeOtherEvents === true,
+    };
+  } catch (e) {
+    console.warn("get_dnd_status failed", e);
+    return fallback;
+  }
+}
+
+export async function setGradeReveal(enabled: boolean): Promise<void> {
+  if (isWebBuild() || somtodayActive()) return;
+  return invoke("set_grade_reveal", { enabled });
+}
+
+export async function setDndConfig(
+  leadMinutes: number,
+  includeOther: boolean,
+): Promise<void> {
+  if (isWebBuild() || somtodayActive()) return;
+  return invoke("set_dnd_config", { leadMinutes, includeOther });
+}
+
+export async function scheduleBackgroundCheckInTwoMinutes(): Promise<void> {
+  if (isWebBuild() || somtodayActive()) return;
+  return invoke("schedule_background_check_in_two_minutes");
+}
+
 export async function triggerDndTest(): Promise<void> {
   if (isWebBuild() || somtodayActive()) return;
   return invoke("trigger_dnd_test");

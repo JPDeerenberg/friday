@@ -39,6 +39,8 @@
     getDisableAllNotifications,
     setDisableAllNotifications,
     getDndAccessStatus,
+    getDndStatus,
+    type DndStatus,
     triggerDndTest,
     exportAllData,
     exportDebugLog,
@@ -53,6 +55,7 @@
     isIOSApp as isIOSAppRuntime,
     isIOSDevice as isIOSDeviceRuntime,
   } from "#lib/backend.ts";
+  import { refreshIosScheduledNotifications } from "#lib/ios-notify.ts";
   import {
     getAiConfig,
     setAiConfig,
@@ -356,6 +359,7 @@
   let disableSyncAtNightEnd = $state(7);
   let disableAllNotifications = $state(false);
   let dndAccessGranted = $state<boolean | null>(null);
+  let dndStatus = $state<DndStatus | null>(null);
   let logs = $state<
     { time: string; level: "info" | "warn" | "error"; msg: string }[]
   >([]);
@@ -628,7 +632,7 @@
           console.error("Failed to load disable all notifications config", e);
         });
 
-      if (!isAndroidApp && !isIOSApp) {
+      if (!isAndroidApp) {
         void getDefaultNotifyAdapter()
           .permission()
           .then((permission) => {
@@ -647,6 +651,10 @@
           console.error("Failed to load DND access status", e);
         });
 
+      if (isAndroidApp) {
+        void refreshDndStatus();
+      }
+
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") {
           getDndAccessStatus()
@@ -654,7 +662,8 @@
               dndAccessGranted = granted;
             })
             .catch(() => {});
-          if (!isAndroidApp && !isIOSApp) {
+          if (isAndroidApp) void refreshDndStatus();
+          if (!isAndroidApp) {
             void getDefaultNotifyAdapter()
               .permission()
               .then((permission) => {
@@ -767,6 +776,9 @@
 
   function updateToggle(id: string, value: boolean) {
     userSettings.update((s) => ({ ...s, [id]: value }));
+    if (id === "notifyAutoDnd" || id === "notifyDndIncludeOther") {
+      scheduleDndStatusRefresh();
+    }
   }
 
   function updateNumber(id: string, value: string) {
@@ -858,7 +870,7 @@
                   ? "Meldingen zijn geblokkeerd. Zet ze aan met de knop hierboven."
                   : "Meldingen staan nog niet aan. Zet ze aan met de knop hierboven en probeer opnieuw."
                 : result.reason === "unsupported" && isIOSDevice
-                  ? "Meldingen worden op iPhone en iPad nog niet ondersteund."
+                  ? "Meldingen zijn op dit apparaat niet beschikbaar."
                   : result.reason === "unsupported"
                     ? "Deze omgeving ondersteunt geen meldingen (de meldingsplugin is niet beschikbaar)."
                     : `Melding niet verstuurd (${result.reason ?? "onbekend"}).`,
@@ -882,9 +894,12 @@
   function notifyPermissionDescription(): string {
     // First, before the web/desktop remediation texts below: on iOS neither
     // the browser instructions nor the Windows/Linux system-settings paths
-    // apply (and the permission row itself is hidden there).
+    // apply.
+    if (isIOSApp) {
+      return "Op iPhone en iPad plant Friday alleen vooraf een melding voor deadlines en toetsen. Nieuwe cijfers of berichten kan de app niet detecteren terwijl hij gesloten is.";
+    }
     if (isIOSDevice) {
-      return "Meldingen worden op iPhone en iPad nog niet ondersteund. De meldingenpagina blijft wel werken.";
+      return "Meldingen werken alleen in de Friday-app op iPhone en iPad.";
     }
     if (notifyPermission === "granted") {
       return isWeb
@@ -909,6 +924,12 @@
       const permission = await getDefaultNotifyAdapter().request();
       notifyPermission = permission;
       if (permission === "granted") {
+        if (isIOSApp && $personId != null) {
+          void refreshIosScheduledNotifications($personId, {
+            enabled: $userSettings.notifyEnabled !== false,
+            requestPermission: false,
+          });
+        }
         notifyTestResult = { ok: true, text: "Meldingen staan nu aan." };
       } else if (permission === "denied") {
         notifyTestResult = {
@@ -943,6 +964,40 @@
     return section.settings.find(
       (setting: any) => setting.compactFor === settingId,
     );
+  }
+
+  async function refreshDndStatus() {
+    try {
+      dndStatus = await getDndStatus();
+    } catch {
+      dndStatus = null;
+    }
+  }
+
+  function scheduleDndStatusRefresh() {
+    if (!isAndroidApp) return;
+    setTimeout(() => void refreshDndStatus(), 800);
+  }
+
+  function formatDndTime(ms: number): string {
+    try {
+      const date = new Date(ms);
+      const today = new Date();
+      const sameDay = date.toDateString() === today.toDateString();
+      const time = date.toLocaleTimeString("nl-NL", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      if (sameDay) return time;
+      const day = date.toLocaleDateString("nl-NL", {
+        weekday: "short",
+        day: "numeric",
+        month: "short",
+      });
+      return `${day} ${time}`;
+    } catch {
+      return "";
+    }
   }
 
   async function openDndSettings() {
@@ -2056,7 +2111,7 @@
           type: "action",
           action: () => requestNotifyPermission(),
           hideOnAndroid: true,
-          hideOnIOS: true,
+          hideOnIOS: false,
         },
         {
           id: "notifyIntervalMinutes",
@@ -2200,6 +2255,30 @@
           androidOnly: true,
         },
         {
+          id: "notifyDndLeadMinutes",
+          label: "Niet storen starten",
+          description:
+            "Hoe lang voor het begin van de les Niet Storen al aan gaat.",
+          type: "select",
+          options: [
+            { value: "0", label: "Bij begin van de les" },
+            { value: "2", label: "2 minuten ervoor" },
+            { value: "5", label: "5 minuten ervoor" },
+            { value: "10", label: "10 minuten ervoor" },
+          ],
+          hideOnWeb: true,
+          androidOnly: true,
+        },
+        {
+          id: "notifyDndIncludeOther",
+          label: "Ook bij toetsen en andere afspraken",
+          description:
+            "Zet Niet Storen ook aan voor agenda-afspraken zonder lesuur, zoals toetsen. Nooit voor hele-dag-afspraken of Friday Sync.",
+          type: "toggle",
+          hideOnWeb: true,
+          androidOnly: true,
+        },
+        {
           id: "testBasic",
           label: "Basis Test",
           description: "Standaard test notificatie.",
@@ -2295,6 +2374,15 @@
   ];
 
   function updateSetting(id: string, value: any) {
+    if (id === "notifyDndLeadMinutes") {
+      const n = Number(value);
+      userSettings.update((s) => ({
+        ...s,
+        notifyDndLeadMinutes: [0, 2, 5, 10].includes(n) ? n : 2,
+      }));
+      scheduleDndStatusRefresh();
+      return;
+    }
     if (id === "notifyIntervalMinutes") {
       const n = Number(value);
       userSettings.update((s) => ({
@@ -3925,7 +4013,7 @@
                       <SyncHealthCard />
                     {/if}
                     {#each section.settings as setting (setting.id)}
-                      {#if (!setting.hideOnWeb || !isWeb) && (!setting.hideOnAndroid || !isAndroidApp) && (!setting.hideOnIOS || !isIOSDevice) && (!setting.androidOnly || isAndroidApp) && (!setting.desktopOnly || isDesktopApp) && (setting.type !== "action" || !setting.compactFor) && (setting.id !== "gamesEnabled" || $capabilities.features.games)}
+                      {#if (!setting.hideOnWeb || !isWeb) && (!setting.hideOnAndroid || !isAndroidApp) && (!setting.hideOnIOS || !isIOSDevice) && (!setting.androidOnly || isAndroidApp) && (!setting.desktopOnly || isDesktopApp) && (setting.type !== "action" || !setting.compactFor) && (setting.id !== "gamesEnabled" || $capabilities.features.games) && (setting.id !== "notifyPermission" || !isIOSDevice || isIOSApp)}
                         <div
                           class="glass p-5 rounded-m3-md border-white/5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-6 transition-all hover:bg-surface-800/40 {setting.type ===
                             'letters-editor' ||
@@ -4056,7 +4144,9 @@
                                     )
                                     ? $userSettings.startPage
                                     : (startPageOptions[0]?.value ?? "dashboard")
-                                  : ($userSettings as any)[setting.id]}
+                                  : setting.id === "notifyDndLeadMinutes"
+                                    ? String($userSettings.notifyDndLeadMinutes)
+                                    : ($userSettings as any)[setting.id]}
                               onchange={(e) =>
                                 updateSetting(
                                   setting.id,
@@ -4352,6 +4442,20 @@
                             {/if}
                           {/if}
                         </div>
+                        {#if setting.id === "notifyAutoDnd" && $userSettings.notifyAutoDnd && isAndroidApp}
+                          <p
+                            class="text-label-small text-gray-500 -mt-1 px-1"
+                            aria-live="polite"
+                          >
+                            {#if dndStatus?.active && dndStatus.nextChangeAt > 0}
+                              Nu aan tot {formatDndTime(dndStatus.nextChangeAt)}.
+                            {:else if dndStatus && dndStatus.nextOnAt > 0}
+                              Volgende: aan om {formatDndTime(dndStatus.nextOnAt)}.
+                            {:else}
+                              Nog geen komende lesblokken bekend.
+                            {/if}
+                          </p>
+                        {/if}
                         {#if setting.id === "notifyAutoDnd" && $userSettings.notifyAutoDnd && dndAccessGranted === false}
                           <div
                             class="glass p-4 rounded-m3-md border border-amber-500/20 bg-amber-500/5 flex items-center justify-between gap-4 -mt-1"

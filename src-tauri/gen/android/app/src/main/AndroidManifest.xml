@@ -118,6 +118,10 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </receiver>
@@ -171,10 +175,23 @@
             android:enabled="true"
             android:exported="false">
             <intent-filter>
-                <action android:name="com.joris.friday.DND_ON" />
-                <action android:name="com.joris.friday.DND_OFF" />
-                <action android:name="com.joris.friday.DND_SAFETY_OFF" />
+                <action android:name="com.joris.friday.DND_RECONCILE" />
             </intent-filter>
         </receiver>
+
+        <!-- Configuration screen Android links from the "Friday – lessen"
+             automatic zen rule (NotificationManager.ACTION_AUTOMATIC_ZEN_RULE). -->
+        <activity
+            android:name=".DndRuleActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.friday">
+            <intent-filter>
+                <action android:name="android.app.action.AUTOMATIC_ZEN_RULE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.zen.automatic.ruleType"
+                android:value="Friday – lessen" />
+        </activity>
     </application>
 </manifest>

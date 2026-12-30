@@ -27,11 +27,6 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 class MainActivity : TauriActivity() {
-    // State variable to track if we've asked for permissions this session
-    private var hasPromptedPermissions = false
-    private var hasPromptedBatteryOpt = false
-    private var hasPromptedExactAlarm = false
-
     // Initialize ndk-context early so keyring/session restore never races Tao's
     // async setup. Rust side is idempotent and race-safe with Tao (probe + catch).
     private external fun initNdkContext(context: Context)
@@ -147,7 +142,7 @@ class MainActivity : TauriActivity() {
         // its retry/constraint guarantees) and re-arms the next alarm at now + interval.
         // This fires reliably at the configured interval even under Doze/App Standby,
         // unlike WorkManager's periodic job which the OS may defer by hours.
-        SyncAlarmReceiver.scheduleNext(this)
+        SyncAlarmReceiver.ensureArmed(this)
 
         // Battery-friendly backstop: a slow periodic job in case the exact-alarm chain
         // is ever cancelled. SyncWorker serializes execution, so overlap is safe.
@@ -187,56 +182,19 @@ class MainActivity : TauriActivity() {
   
     override fun onResume() {
         super.onResume()
-        // Request notification permissions for Android 13+ in onResume to ensure Activity is visible
-        if (!hasPromptedPermissions && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            hasPromptedPermissions = true
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
-            }
-        }
+        // Permission prompts are driven one at a time from Settings → Meldingen
+        // (the "Herstel" panel), never several system screens at once on resume.
 
-        // Request battery optimisation exemption once per session.
-        // Without this, Android Doze mode may delay WorkManager runs and block network
-        // access in the background, making notifications unreliable on most devices.
-        if (!hasPromptedBatteryOpt && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            hasPromptedBatteryOpt = true
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                try {
-                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                        data = Uri.parse("package:$packageName")
-                    }
-                    startActivity(intent)
-                } catch (e: Exception) {
-                    // Some OEMs don't support this intent; ignore gracefully.
-                }
-            }
-        }
+        // Keep the already-armed alarm time; only switch it from inexact to exact
+        // after the user grants exact-alarm access, without pushing it away.
+        SyncAlarmReceiver.ensureArmed(this)
 
-        // Request "Alarms & reminders" (exact-alarm) access once per session.
-        // Without this, SyncAlarmReceiver's setExactAndAllowWhileIdle() silently
-        // falls back to inexact setAndAllowWhileIdle(), which Doze can defer by hours.
-        // Mirrors the battery-opt prompt pattern above; Play Store only auto-grants
-        // SCHEDULE_EXACT_ALARM to alarm/clock/calendar apps, so a school app must ask.
-        if (!hasPromptedExactAlarm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            hasPromptedExactAlarm = true
-            val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            if (!alarmManager.canScheduleExactAlarms()) {
-                try {
-                    val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
-                        data = Uri.parse("package:$packageName")
-                    }
-                    startActivity(intent)
-                } catch (e: Exception) {
-                    // Some OEMs / devices ignore this intent; don't crash.
-                }
-            }
+        // Re-evaluate DND now (a lesson may have started/ended while backgrounded).
+        try {
+            DndController.reconcile(this)
+        } catch (e: Exception) {
+            Log.w("FridayDnd", "Could not reconcile DND on resume", e)
         }
-
-        // Re-arm the alarm chain on every resume so it switches from inexact to
-        // exact immediately after the user grants the permission above. Cheap
-        // (FLAG_UPDATE_CURRENT replaces the previous alarm) and idempotent.
-        SyncAlarmReceiver.scheduleNext(this)
 
         // NOTE: Do NOT overwrite stored notification preferences here.
         // They are set by the frontend via Tauri's sync_notification_preferences command.
@@ -244,6 +202,69 @@ class MainActivity : TauriActivity() {
         // NOTE: Do NOT trigger an extra sync on resume — WorkManager already guarantees
         // the periodic job runs; resuming the app should not enqueue additional sync work.
     }
+
+    /** Settings "Herstel" for notifications: ask permission, or open the app's settings. */
+    fun requestNotificationPermission() {
+        runOnUiThread {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    101,
+                )
+            } else {
+                try {
+                    startActivity(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        },
+                    )
+                } catch (e: Exception) {
+                    Log.w("FridayNotifications", "Could not open notification settings", e)
+                }
+            }
+        }
+    }
+
+    /** Run a one-off background check two minutes from now (diagnostics button). */
+    fun scheduleCheckInTwoMinutes() {
+        val workRequest = androidx.work.OneTimeWorkRequestBuilder<SyncWorker>()
+            .setInitialDelay(2, TimeUnit.MINUTES)
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build(),
+            )
+            .setInputData(SyncWorker.remoteInput(this, "manual"))
+            .build()
+        WorkManager.getInstance(this).enqueue(workRequest)
+    }
+
+    fun setGradeReveal(enabled: Boolean) {
+        SyncPrefs.merge(this, JSONObject().put("gradeReveal", enabled))
+        SyncPrefs.mirror(this, "gradeReveal", enabled)
+    }
+
+    fun setDndConfig(leadMinutes: Int, includeOther: Boolean) {
+        val lead = when {
+            leadMinutes <= 0 -> 0
+            leadMinutes <= 2 -> 2
+            leadMinutes <= 5 -> 5
+            else -> 10
+        }
+        SyncPrefs.merge(
+            this,
+            JSONObject()
+                .put(DndController.KEY_LEAD_MINUTES, lead)
+                .put(DndController.KEY_INCLUDE_OTHER, includeOther),
+        )
+        DndController.reconcile(this)
+    }
+
+    fun getDndStatusJson(): String = DndController.statusJson(this)
 
   /**
    * Manually trigger a sync via WorkManager (one-shot)

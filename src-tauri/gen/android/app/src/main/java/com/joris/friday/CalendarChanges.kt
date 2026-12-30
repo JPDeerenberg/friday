@@ -220,7 +220,8 @@ object CalendarChanges {
 
     // ── Notification text ───────────────────────────────────────────────────
 
-    private fun describe(c: JSONObject): String {
+    /** Human text for one change (also used for per-item notifications). */
+    fun describeChange(c: JSONObject): String {
         val title = c.optString("title", "").ifBlank { "Afspraak" }
         val kinds = kindsOf(c)
         return when {
@@ -238,7 +239,7 @@ object CalendarChanges {
     fun notificationText(changes: JSONArray): Pair<String, String> {
         val count = changes.length()
         if (count == 0) return Pair("Agenda gewijzigd", "")
-        val first = describe(changes.optJSONObject(0) ?: JSONObject())
+        val first = describeChange(changes.optJSONObject(0) ?: JSONObject())
         return if (count == 1) {
             Pair("Agenda gewijzigd", first)
         } else {

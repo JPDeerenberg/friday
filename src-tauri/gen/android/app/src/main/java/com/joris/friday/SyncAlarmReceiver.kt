@@ -11,6 +11,7 @@ import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -79,7 +80,7 @@ class SyncAlarmReceiver : BroadcastReceiver() {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
-        val workRequest = OneTimeWorkRequestBuilder<SyncWorker>()
+        val builder = OneTimeWorkRequestBuilder<SyncWorker>()
             .setConstraints(constraints)
             .setBackoffCriteria(
                 BackoffPolicy.EXPONENTIAL,
@@ -87,8 +88,13 @@ class SyncAlarmReceiver : BroadcastReceiver() {
                 TimeUnit.SECONDS,
             )
             .setInputData(SyncWorker.remoteInput(context, "alarm", nextAlarmAtMs, driftMs))
-            .build()
-        WorkManager.getInstance(context).enqueue(workRequest)
+        // API 31+: expedited work gets a short Doze-exempt window via JobScheduler.
+        // Below 31 expedited work needs a foreground service + getForegroundInfo(),
+        // which this multiprocess worker does not provide, so leave it normal.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        }
+        WorkManager.getInstance(context).enqueue(builder.build())
     }
 
     companion object {
@@ -113,13 +119,34 @@ class SyncAlarmReceiver : BroadcastReceiver() {
          */
         @JvmStatic
         fun scheduleNext(context: Context): Long {
-            val intervalMinutes = SyncPrefs.long(
-                context,
-                MainActivity.JSON_SYNC_INTERVAL,
-                MainActivity.MIN_SYNC_INTERVAL_MINUTES,
-            ).coerceAtLeast(MainActivity.MIN_SYNC_INTERVAL_MINUTES)
+            val intervalMinutes = intervalMinutes(context)
             val triggerAtMs = System.currentTimeMillis() + intervalMinutes * 60_000L
+            return armAt(context, triggerAtMs, intervalMinutes)
+        }
 
+        /**
+         * Keep an already-armed future alarm as-is (rewriting it repairs a
+         * cancelled alarm and upgrades inexact to exact) instead of pushing it
+         * further away. Only arms a fresh `now + interval` when none is pending.
+         */
+        @JvmStatic
+        fun ensureArmed(context: Context): Long {
+            val scheduledAt = SyncPrefs.long(context, JSON_SYNC_ALARM_SCHEDULED_AT, 0L)
+            val intervalMinutes = intervalMinutes(context)
+            return if (scheduledAt > System.currentTimeMillis()) {
+                armAt(context, scheduledAt, intervalMinutes)
+            } else {
+                armAt(context, System.currentTimeMillis() + intervalMinutes * 60_000L, intervalMinutes)
+            }
+        }
+
+        private fun intervalMinutes(context: Context): Long = SyncPrefs.long(
+            context,
+            MainActivity.JSON_SYNC_INTERVAL,
+            MainActivity.MIN_SYNC_INTERVAL_MINUTES,
+        ).coerceAtLeast(MainActivity.MIN_SYNC_INTERVAL_MINUTES)
+
+        private fun armAt(context: Context, triggerAtMs: Long, intervalMinutes: Long): Long {
             val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val pendingIntent = createPendingIntent(context)
 

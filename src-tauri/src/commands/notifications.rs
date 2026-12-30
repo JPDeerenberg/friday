@@ -1657,6 +1657,222 @@ pub fn open_battery_optimization_settings(app: AppHandle) -> Result<(), String> 
     Ok(())
 }
 
+/// Persist the grade-reveal setting for Android background notifications.
+/// Fail-closed on the Android side: true/unknown hides grade values.
+#[tauri::command]
+pub fn set_grade_reveal(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let _ = (enabled, &app);
+    #[cfg(target_os = "android")]
+    {
+        let window = app
+            .get_webview_window("main")
+            .or_else(|| app.webview_windows().values().next().cloned())
+            .ok_or_else(|| "No active window found".to_string())?;
+        window
+            .with_webview(move |webview| {
+                #[cfg(target_os = "android")]
+                {
+                    let _ = webview.jni_handle().exec(move |env, activity, _webview| {
+                        let res = env.call_method(
+                            &activity,
+                            "setGradeReveal",
+                            "(Z)V",
+                            &[jni::objects::JValue::Bool(if enabled { 1 } else { 0 })],
+                        );
+                        if let Err(_) = res {
+                            if let Ok(true) = env.exception_check() {
+                                let _ = env.exception_clear();
+                            }
+                        }
+                    });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Persist Android DND settings (start lead + include other appointments) and
+/// reconcile immediately. Non-Android is a no-op.
+#[tauri::command]
+pub fn set_dnd_config(
+    app: AppHandle,
+    lead_minutes: i32,
+    include_other: bool,
+) -> Result<(), String> {
+    let _ = (lead_minutes, include_other, &app);
+    #[cfg(target_os = "android")]
+    {
+        let lead = match lead_minutes {
+            i32::MIN..=0 => 0,
+            1..=2 => 2,
+            3..=5 => 5,
+            _ => 10,
+        };
+        let window = app
+            .get_webview_window("main")
+            .or_else(|| app.webview_windows().values().next().cloned())
+            .ok_or_else(|| "No active window found".to_string())?;
+        window
+            .with_webview(move |webview| {
+                #[cfg(target_os = "android")]
+                {
+                    let _ = webview.jni_handle().exec(move |env, activity, _webview| {
+                        let res = env.call_method(
+                            &activity,
+                            "setDndConfig",
+                            "(IZ)V",
+                            &[
+                                jni::objects::JValue::Int(lead),
+                                jni::objects::JValue::Bool(if include_other { 1 } else { 0 }),
+                            ],
+                        );
+                        if let Err(_) = res {
+                            if let Ok(true) = env.exception_check() {
+                                let _ = env.exception_clear();
+                            }
+                        }
+                    });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn default_dnd_status() -> serde_json::Value {
+    serde_json::json!({
+        "enabled": false,
+        "active": false,
+        "nextOnAt": 0,
+        "nextChangeAt": 0,
+        "leadMinutes": 2,
+        "includeOtherEvents": false,
+    })
+}
+
+/// Current DND schedule snapshot for the Settings UI (next start time).
+#[tauri::command]
+pub fn get_dnd_status(app: AppHandle) -> Result<serde_json::Value, String> {
+    let _ = &app;
+    #[cfg(target_os = "android")]
+    {
+        let window = app
+            .get_webview_window("main")
+            .or_else(|| app.webview_windows().values().next().cloned())
+            .ok_or_else(|| "No active window found".to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        window
+            .with_webview(move |webview| {
+                #[cfg(target_os = "android")]
+                {
+                    let _ = webview.jni_handle().exec(move |env, activity, _webview| {
+                        let res = env.call_method(
+                            &activity,
+                            "getDndStatusJson",
+                            "()Ljava/lang/String;",
+                            &[],
+                        );
+                        let mut result = String::new();
+                        if let Ok(jni::objects::JValueGen::Object(obj)) = res {
+                            if !obj.is_null() {
+                                let value: Option<String> = {
+                                    let jstring = unsafe {
+                                        jni::objects::JString::from_raw(
+                                            obj.into_raw() as jni::sys::jstring
+                                        )
+                                    };
+                                    env.get_string(&jstring).ok().map(|s| s.into())
+                                };
+                                if let Some(s) = value {
+                                    result = s;
+                                }
+                            }
+                        } else if let Err(_) = res {
+                            if let Ok(true) = env.exception_check() {
+                                let _ = env.exception_clear();
+                            }
+                        }
+                        let _ = tx.send(result);
+                    });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        if let Ok(res_json) = rx.recv() {
+            let mut val: serde_json::Value =
+                serde_json::from_str(&res_json).unwrap_or_else(|_| default_dnd_status());
+            if let Some(obj) = val.as_object_mut() {
+                let defaults = default_dnd_status();
+                for (key, value) in defaults.as_object().unwrap() {
+                    obj.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+            return Ok(val);
+        }
+    }
+    Ok(default_dnd_status())
+}
+
+/// Ask for notification permission (or open the app's notification settings).
+#[tauri::command]
+pub fn request_notification_permission(app: AppHandle) -> Result<(), String> {
+    let _ = &app;
+    #[cfg(target_os = "android")]
+    {
+        let window = app
+            .get_webview_window("main")
+            .or_else(|| app.webview_windows().values().next().cloned())
+            .ok_or_else(|| "No active window found".to_string())?;
+        window
+            .with_webview(move |webview| {
+                #[cfg(target_os = "android")]
+                {
+                    let _ = webview.jni_handle().exec(move |env, activity, _webview| {
+                        let res =
+                            env.call_method(&activity, "requestNotificationPermission", "()V", &[]);
+                        if let Err(_) = res {
+                            if let Ok(true) = env.exception_check() {
+                                let _ = env.exception_clear();
+                            }
+                        }
+                    });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Diagnostics: run one background check two minutes from now.
+#[tauri::command]
+pub fn schedule_background_check_in_two_minutes(app: AppHandle) -> Result<(), String> {
+    let _ = &app;
+    #[cfg(target_os = "android")]
+    {
+        let window = app
+            .get_webview_window("main")
+            .or_else(|| app.webview_windows().values().next().cloned())
+            .ok_or_else(|| "No active window found".to_string())?;
+        window
+            .with_webview(move |webview| {
+                #[cfg(target_os = "android")]
+                {
+                    let _ = webview.jni_handle().exec(move |env, activity, _webview| {
+                        let res =
+                            env.call_method(&activity, "scheduleCheckInTwoMinutes", "()V", &[]);
+                        if let Err(_) = res {
+                            if let Ok(true) = env.exception_check() {
+                                let _ = env.exception_clear();
+                            }
+                        }
+                    });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod desktop_prefs_tests {
     use super::*;

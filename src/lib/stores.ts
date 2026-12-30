@@ -198,6 +198,10 @@ export const DEFAULT_SETTINGS = {
   notifyDeadlines: true,
   notifyCalendar: true,
   notifyAutoDnd: false,
+  // Android DND: start lead minutes before a lesson (0/2/5/10), and include
+  // appointments without LesuurVan (tests/other events).
+  notifyDndLeadMinutes: 2,
+  notifyDndIncludeOther: false,
   // Desktop/web notification engine (Android keeps its native background sync;
   // these values are mirrored to it through the existing commands).
   notifyEnabled: true,
@@ -391,6 +395,12 @@ export function loadSettings() {
       )
         ? notifyInterval
         : 15;
+      const dndLead = Number((parsed as any).notifyDndLeadMinutes ?? 2);
+      merged.notifyDndLeadMinutes = [0, 2, 5, 10].includes(dndLead)
+        ? dndLead
+        : 2;
+      merged.notifyDndIncludeOther =
+        (parsed as any).notifyDndIncludeOther === true;
       merged.notifyNightSleep = (parsed as any).notifyNightSleep === true;
       const nightStart = Number((parsed as any).notifyNightSleepStart ?? 22);
       const nightEnd = Number((parsed as any).notifyNightSleepEnd ?? 7);
@@ -485,6 +495,8 @@ const NOTIFICATION_SETTING_KEYS = [
 // WorkManager's 15-minute floor by the Rust/Kotlin side.
 const ANDROID_SYNC_KEYS = [
   ...NOTIFICATION_SETTING_KEYS,
+  "notifyDndLeadMinutes",
+  "notifyDndIncludeOther",
   "notifyEnabled",
   "notifyIntervalMinutes",
   "notifyNightSleep",
@@ -498,6 +510,8 @@ const ANDROID_ENGINE_KEYS = [
   "notifyNightSleep",
   "notifyNightSleepStart",
   "notifyNightSleepEnd",
+  "notifyDndLeadMinutes",
+  "notifyDndIncludeOther",
 ] as const;
 
 type AndroidSyncValue = boolean | number;
@@ -511,6 +525,8 @@ function pickNotificationSettings(
     notifyDeadlines: settings.notifyDeadlines,
     notifyCalendar: settings.notifyCalendar,
     notifyAutoDnd: settings.notifyAutoDnd,
+    notifyDndLeadMinutes: settings.notifyDndLeadMinutes,
+    notifyDndIncludeOther: settings.notifyDndIncludeOther,
     notifyEnabled: settings.notifyEnabled,
     notifyIntervalMinutes: settings.notifyIntervalMinutes,
     notifyNightSleep: settings.notifyNightSleep,
@@ -593,6 +609,9 @@ function syncPreferencesToAndroid(
       notifyDeadlines: settings.notifyDeadlines ?? true,
       notifyCalendar: settings.notifyCalendar ?? true,
       notifyAutoDnd: settings.notifyAutoDnd ?? false,
+      notifyDndLeadMinutes: settings.notifyDndLeadMinutes ?? 2,
+      notifyDndIncludeOther: settings.notifyDndIncludeOther === true,
+      gradeReveal: settings.gradeReveal !== false,
       notifyEnabled: settings.notifyEnabled !== false,
       notifyIntervalMinutes: settings.notifyIntervalMinutes ?? 15,
       notifyNightSleep: settings.notifyNightSleep === true,
@@ -625,6 +644,19 @@ function syncPreferencesToAndroid(
             params.notifyCalendar,
             params.notifyAutoDnd,
           );
+          // Always mirror the fail-closed grade reveal flag and DND settings.
+          try {
+            await api.setGradeReveal(settings.gradeReveal !== false);
+            await api.setDndConfig(
+              settings.notifyDndLeadMinutes ?? 2,
+              settings.notifyDndIncludeOther === true,
+            );
+          } catch (e) {
+            console.warn(
+              "Could not mirror Android DND/grade reveal settings",
+              e,
+            );
+          }
 
           if (includeEngineSettings) {
             try {
