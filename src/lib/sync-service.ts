@@ -36,9 +36,10 @@ import {
 import { getAiConfig, setAiConfig, type AiConfig } from "./ai.ts";
 import { userSettings, letterScan } from "./stores.ts";
 import { friends } from "./friends-store.ts";
-import { sanitizeState } from "./friends-state.ts";
+import { mergeFriendsStates } from "./friends-state.ts";
 import {
   deviceId as xpDeviceId,
+  ledgerWallet,
   markXpSyncCompleted,
   mergeRemoteLedger,
   quests,
@@ -46,10 +47,37 @@ import {
   trustedNowMs,
   xpLedger,
 } from "./quests-store.ts";
-import { sanitizeQuestState } from "./quests.ts";
-import { segmentOf, type LedgerEntry } from "./xp-ledger.ts";
-import { casino, sanitizeCasinoState } from "./casino-store.ts";
-import { gradeRevealState, sanitizeGradeRevealState } from "./grade-reveal.ts";
+import { mergeQuestStates } from "./quests.ts";
+import { mergeLedgers, segmentOf, type LedgerEntry } from "./xp-ledger.ts";
+import {
+  casino,
+  getCasinoBase,
+  getCasinoOwnSegment,
+  setCasinoBase,
+} from "./casino-store.ts";
+import {
+  casinoStatsNonZero,
+  emptyCasinoBase,
+  mergeCasinoBases,
+  mergeCasinoSegmentsForKey,
+  mergeCasinoStates,
+  sanitizeCasinoBase,
+  sanitizeCasinoSegment,
+  type CasinoBase,
+  type CasinoSegment,
+} from "./casino-merge.ts";
+import { getOwnCardsMeta, gradeRevealState } from "./grade-reveal.ts";
+import {
+  emptyCardsMeta,
+  mergeCardsMetaSegments,
+  mergeGradeRevealStates,
+  sanitizeCardsMetaSegment,
+  type CardsMetaSegment,
+} from "./cards-merge.ts";
+import {
+  pruneTombstones as pruneBlobTombstones,
+  unionTombstones,
+} from "./blob-merge.ts";
 import {
   getAllTodosIncludingTombstones,
   getTodosSnapshot,
@@ -94,11 +122,13 @@ import {
   compactFriendsStateForSync,
   compactPlanItemsForSync,
   entriesEqual,
+  entryNewer,
   maxLogicalClock,
   mergeEntries,
   pruneDeletedEntries,
   sanitizePlanSyncItem,
   TOMBSTONE_RETENTION_MS,
+  type MergeJoinFn,
 } from "./sync-merge.ts";
 import {
   collectSyncedSettings,
@@ -140,8 +170,6 @@ import { APP_VERSION } from "./updates.ts";
 import type { Conversation, StoredMessage } from "./ai-chats.ts";
 import type { AiScheduleItem } from "./ai-schedule-types.ts";
 import type { CalendarEvent } from "./types.ts";
-import type { FriendsState } from "./friends-state.ts";
-import type { QuestState } from "./quests.ts";
 import type { AiNotes } from "./ai-notes.ts";
 import type { GradeCombination } from "./grades/combinations.ts";
 
@@ -647,11 +675,16 @@ async function collectLocal(
     }
   }
 
+  const friendsState = get(friends);
   add(
     "friends.state",
     "friends",
-    compactFriendsStateForSync(get(friends)) ?? get(friends),
+    compactFriendsStateForSync(friendsState) ?? friendsState,
   );
+  const friendTombstones = pruneBlobTombstones(friendsState.tombstones, now);
+  if (Object.keys(friendTombstones).length > 0) {
+    add("friends.tombstones", "friends", friendTombstones);
+  }
   add("quests.state", "quests", get(quests));
   if (settings.categories.quests.enabled) {
     // Own XP-ledger segment only (`xp.ledger.<ledgerDeviceId>`); other
@@ -670,7 +703,31 @@ async function collectLocal(
     }
   }
   add("casino.state", "casino", get(casino));
+  const casinoBase = getCasinoBase();
+  if (casinoStatsNonZero(casinoBase.stats)) {
+    add("casino.base", "casino", casinoBase);
+  }
+  const ownCasino = getCasinoOwnSegment();
+  if (casinoStatsNonZero(ownCasino) || ownCasino.lastHandAt > 0) {
+    add(`casino.stats.${xpDeviceId}`, "casino", {
+      ...ownCasino,
+      version: 1,
+      device: xpDeviceId,
+    });
+  }
   add("cards.state", "cards", get(gradeRevealState));
+  const ownCards = getOwnCardsMeta();
+  const cardsRemoved = pruneBlobTombstones(ownCards.removed, now);
+  if (
+    Object.keys(ownCards.opens).length > 0 ||
+    Object.keys(cardsRemoved).length > 0
+  ) {
+    add(`cards.meta.${xpDeviceId}`, "cards", {
+      version: 1,
+      opens: ownCards.opens,
+      removed: cardsRemoved,
+    });
+  }
   add("letterScan.state", "letterScan", get(letterScan));
   add(
     "calendar.overrides",
@@ -801,16 +858,20 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
   const questEntry = entries.find(
     (entry) => !entry.deleted && entry.key === "quests.state",
   );
-  let safeQuest: QuestState | null = null;
+  let questApplied = false;
   if (questEntry) {
     try {
-      safeQuest = questEntry.value
-        ? sanitizeQuestState(
-            questEntry.value as QuestState,
-            new Date(trustedNowMs()),
-          )
-        : null;
-      if (safeQuest) quests.set(safeQuest);
+      const nowMs = trustedNowMs();
+      const merged = mergeQuestStates(get(quests), questEntry.value, {
+        now: nowMs,
+        aNewer: false,
+        aFallbackAt: questEntry.updatedAt,
+        bFallbackAt: questEntry.updatedAt,
+        xp: 0,
+      });
+      const wallet = ledgerWallet(get(xpLedger), merged.season);
+      quests.set({ ...merged, xp: wallet });
+      questApplied = true;
     } catch (err) {
       failStep("quests", [questEntry], err);
     }
@@ -849,7 +910,7 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
     } catch (err) {
       failStep("XP", ledgerEntries, err);
     }
-  } else if (safeQuest && questEntry) {
+  } else if (questApplied && questEntry) {
     try {
       // Peer sent no segments (old version): the blob applied above, but the
       // wallet this device's own ledger already proves still wins locally.
@@ -987,25 +1048,146 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
   const singleValue = (key: string): SyncEntry | undefined =>
     others.find((entry) => !entry.deleted && entry.key === key);
 
-  const friendsEntry = singleValue("friends.state");
-  await runStep("vrienden", friendsEntry ? [friendsEntry] : [], () => {
-    if (!friendsEntry) return;
-    const safeFriends = sanitizeState(friendsEntry.value as FriendsState);
-    if (safeFriends) friends.set(safeFriends);
+  const friendsEntries = others.filter(
+    (entry) =>
+      entry.key === "friends.state" || entry.key === "friends.tombstones",
+  );
+  await runStep("vrienden", friendsEntries, () => {
+    if (friendsEntries.length === 0) return;
+    const friendsEntry = friendsEntries.find(
+      (entry) => entry.key === "friends.state",
+    );
+    const tombstones = unionTombstones(
+      ...friendsEntries
+        .filter((entry) => entry.key === "friends.tombstones")
+        .map((entry) => entry.value as Record<string, number> | undefined),
+    );
+    const nowMs = trustedNowMs();
+    const current = get(friends);
+    const merged = mergeFriendsStates(
+      current,
+      friendsEntry ? friendsEntry.value : current,
+      {
+        now: nowMs,
+        aNewer: false,
+        aFallbackAt: friendsEntry?.updatedAt ?? nowMs,
+        bFallbackAt: friendsEntry?.updatedAt ?? nowMs,
+        tombstones,
+      },
+    );
+    if (merged) friends.set(merged);
   });
 
-  const casinoEntry = singleValue("casino.state");
-  await runStep("casino", casinoEntry ? [casinoEntry] : [], () => {
-    if (!casinoEntry) return;
-    const safeCasino = sanitizeCasinoState(casinoEntry.value);
-    if (safeCasino) casino.set(safeCasino);
+  const casinoEntries = others.filter(
+    (entry) =>
+      !entry.deleted &&
+      (entry.key === "casino.state" ||
+        entry.key === "casino.base" ||
+        entry.key.startsWith("casino.stats.")),
+  );
+  await runStep("casino", casinoEntries, () => {
+    if (casinoEntries.length === 0) return;
+    const nowMs = trustedNowMs();
+    const stateEntry = casinoEntries.find(
+      (entry) => entry.key === "casino.state",
+    );
+    let base = getCasinoBase();
+    for (const entry of casinoEntries.filter(
+      (candidate) => candidate.key === "casino.base",
+    )) {
+      base = mergeCasinoBases(base, sanitizeCasinoBase(entry.value), {
+        now: nowMs,
+        aNewer: false,
+        aFallbackAt: entry.updatedAt,
+        bFallbackAt: entry.updatedAt,
+      });
+    }
+    const segmentsByKey = new Map<string, CasinoSegment>();
+    const own = getCasinoOwnSegment();
+    segmentsByKey.set(`casino.stats.${xpDeviceId}`, {
+      ...own,
+      version: 1,
+      device: xpDeviceId,
+    });
+    for (const entry of casinoEntries.filter((candidate) =>
+      candidate.key.startsWith("casino.stats."),
+    )) {
+      const device = entry.key.slice("casino.stats.".length);
+      const segment = sanitizeCasinoSegment(entry.value, device);
+      const existing = segmentsByKey.get(entry.key);
+      segmentsByKey.set(
+        entry.key,
+        existing
+          ? mergeCasinoSegmentsForKey(
+              existing,
+              segment,
+              {
+                now: nowMs,
+                aNewer: false,
+                aFallbackAt: entry.updatedAt,
+                bFallbackAt: entry.updatedAt,
+              },
+              device,
+            )
+          : segment,
+      );
+    }
+    const current = get(casino);
+    const merged = mergeCasinoStates(
+      current,
+      stateEntry ? stateEntry.value : current,
+      {
+        now: nowMs,
+        aNewer: false,
+        aFallbackAt: stateEntry?.updatedAt ?? nowMs,
+        bFallbackAt: stateEntry?.updatedAt ?? nowMs,
+        base,
+        segments: [...segmentsByKey.values()],
+      },
+    );
+    setCasinoBase(base);
+    casino.set(merged);
   });
 
-  const cardsEntry = singleValue("cards.state");
-  await runStep("kaarten", cardsEntry ? [cardsEntry] : [], () => {
-    if (!cardsEntry) return;
-    const safeCards = sanitizeGradeRevealState(cardsEntry.value);
-    if (safeCards) gradeRevealState.set(safeCards);
+  const cardsEntries = others.filter(
+    (entry) =>
+      !entry.deleted &&
+      (entry.key === "cards.state" || entry.key.startsWith("cards.meta.")),
+  );
+  await runStep("kaarten", cardsEntries, () => {
+    if (cardsEntries.length === 0) return;
+    const nowMs = trustedNowMs();
+    const stateEntry = cardsEntries.find(
+      (entry) => entry.key === "cards.state",
+    );
+    let meta = emptyCardsMeta();
+    for (const entry of cardsEntries.filter((candidate) =>
+      candidate.key.startsWith("cards.meta."),
+    )) {
+      meta = mergeCardsMetaSegments(
+        meta,
+        sanitizeCardsMetaSegment(entry.value),
+        {
+          now: nowMs,
+          aNewer: false,
+          aFallbackAt: entry.updatedAt,
+          bFallbackAt: entry.updatedAt,
+        },
+      );
+    }
+    const current = get(gradeRevealState);
+    const merged = mergeGradeRevealStates(
+      current,
+      stateEntry ? stateEntry.value : current,
+      {
+        now: nowMs,
+        aNewer: false,
+        aFallbackAt: stateEntry?.updatedAt ?? nowMs,
+        bFallbackAt: stateEntry?.updatedAt ?? nowMs,
+        meta: { opens: meta.opens, removed: meta.removed },
+      },
+    );
+    if (merged) gradeRevealState.set(merged);
   });
 
   const letterScanEntry = singleValue("letterScan.state");
@@ -1460,6 +1642,204 @@ async function writeRemoteDoc(
   return chunks.length;
 }
 
+function ledgerEntriesFromMaps(
+  maps: ReadonlyArray<ReadonlyMap<string, SyncEntry>>,
+): LedgerEntry[] {
+  const all: LedgerEntry[] = [];
+  for (const map of maps) {
+    for (const [key, entry] of map) {
+      if (
+        key.startsWith("xp.ledger.") &&
+        !entry.deleted &&
+        Array.isArray(entry.value)
+      ) {
+        all.push(...(entry.value as LedgerEntry[]));
+      }
+    }
+  }
+  return mergeLedgers([], all).entries;
+}
+
+function friendTombstonesFromMaps(
+  maps: ReadonlyArray<ReadonlyMap<string, SyncEntry>>,
+): Record<string, number> {
+  const values: Array<Record<string, number> | undefined> = [];
+  for (const map of maps) {
+    const entry = map.get("friends.tombstones");
+    if (
+      entry &&
+      !entry.deleted &&
+      entry.value &&
+      typeof entry.value === "object"
+    )
+      values.push(entry.value as Record<string, number>);
+  }
+  return unionTombstones(...values);
+}
+
+function cardsMetaFromMaps(
+  maps: ReadonlyArray<ReadonlyMap<string, SyncEntry>>,
+  now: number,
+): CardsMetaSegment {
+  let acc = emptyCardsMeta();
+  const [localMap, remoteMap] = maps;
+  const keys = new Set<string>();
+  for (const map of maps) {
+    for (const key of map.keys())
+      if (key.startsWith("cards.meta.")) keys.add(key);
+  }
+  for (const key of [...keys].sort()) {
+    const le = localMap?.get(key);
+    const re = remoteMap?.get(key);
+    const lv =
+      le && !le.deleted ? sanitizeCardsMetaSegment(le.value) : emptyCardsMeta();
+    const rv =
+      re && !re.deleted ? sanitizeCardsMetaSegment(re.value) : emptyCardsMeta();
+    const seg = mergeCardsMetaSegments(lv, rv, {
+      now,
+      aNewer: le && re ? entryNewer(le, re) : true,
+      aFallbackAt: le?.updatedAt ?? 0,
+      bFallbackAt: re?.updatedAt ?? 0,
+    });
+    acc = mergeCardsMetaSegments(acc, seg, {
+      now,
+      aNewer: true,
+      aFallbackAt: 0,
+      bFallbackAt: 0,
+    });
+  }
+  return acc;
+}
+
+function casinoBaseFromMaps(
+  maps: ReadonlyArray<ReadonlyMap<string, SyncEntry>>,
+  now: number,
+): CasinoBase {
+  const [localMap, remoteMap] = maps;
+  const le = localMap?.get("casino.base");
+  const re = remoteMap?.get("casino.base");
+  const lv =
+    le && !le.deleted ? sanitizeCasinoBase(le.value) : emptyCasinoBase();
+  const rv =
+    re && !re.deleted ? sanitizeCasinoBase(re.value) : emptyCasinoBase();
+  return mergeCasinoBases(lv, rv, {
+    now,
+    aNewer: le && re ? entryNewer(le, re) : true,
+    aFallbackAt: le?.updatedAt ?? 0,
+    bFallbackAt: re?.updatedAt ?? 0,
+  });
+}
+
+function casinoSegmentsFromMaps(
+  maps: ReadonlyArray<ReadonlyMap<string, SyncEntry>>,
+  now: number,
+): CasinoSegment[] {
+  const [localMap, remoteMap] = maps;
+  const keys = new Set<string>();
+  for (const map of maps) {
+    for (const key of map.keys())
+      if (key.startsWith("casino.stats.")) keys.add(key);
+  }
+  const out: CasinoSegment[] = [];
+  for (const key of [...keys].sort()) {
+    const device = key.slice("casino.stats.".length);
+    const le = localMap?.get(key);
+    const re = remoteMap?.get(key);
+    if ((!le || le.deleted) && (!re || re.deleted)) continue;
+    if (le && !le.deleted && re && !re.deleted) {
+      out.push(
+        mergeCasinoSegmentsForKey(
+          le.value,
+          re.value,
+          {
+            now,
+            aNewer: entryNewer(le, re),
+            aFallbackAt: le.updatedAt,
+            bFallbackAt: re.updatedAt,
+          },
+          device,
+        ),
+      );
+    } else {
+      out.push(
+        sanitizeCasinoSegment(le && !le.deleted ? le.value : re?.value, device),
+      );
+    }
+  }
+  return out;
+}
+
+function syncJoinFor(key: string): MergeJoinFn | undefined {
+  if (key === "friends.state") {
+    return (a, b, ctx) =>
+      mergeFriendsStates(a, b, {
+        ...ctx,
+        tombstones: friendTombstonesFromMaps([
+          ctx.localEntries,
+          ctx.remoteEntries,
+        ]),
+      }) ?? undefined;
+  }
+  if (key === "quests.state") {
+    return (a, b, ctx) => {
+      const merged = mergeQuestStates(a, b, { ...ctx, xp: 0 });
+      const ledger = ledgerEntriesFromMaps([
+        ctx.localEntries,
+        ctx.remoteEntries,
+      ]);
+      return { ...merged, xp: ledgerWallet(ledger, merged.season) };
+    };
+  }
+  if (key === "cards.state") {
+    return (a, b, ctx) => {
+      const meta = cardsMetaFromMaps(
+        [ctx.localEntries, ctx.remoteEntries],
+        ctx.now,
+      );
+      return (
+        mergeGradeRevealStates(a, b, {
+          ...ctx,
+          meta: { opens: meta.opens, removed: meta.removed },
+        }) ?? undefined
+      );
+    };
+  }
+  if (key === "casino.state") {
+    return (a, b, ctx) => {
+      const base = casinoBaseFromMaps(
+        [ctx.localEntries, ctx.remoteEntries],
+        ctx.now,
+      );
+      const segments = casinoSegmentsFromMaps(
+        [ctx.localEntries, ctx.remoteEntries],
+        ctx.now,
+      );
+      return mergeCasinoStates(a, b, { ...ctx, base, segments });
+    };
+  }
+  if (key === "friends.tombstones") {
+    return (a, b, ctx) =>
+      pruneBlobTombstones(
+        unionTombstones(
+          a as Record<string, number> | undefined,
+          b as Record<string, number> | undefined,
+        ),
+        ctx.now,
+      );
+  }
+  if (key === "casino.base") {
+    return (a, b, ctx) => mergeCasinoBases(a, b, ctx);
+  }
+  if (key.startsWith("cards.meta.")) {
+    return (a, b, ctx) => mergeCardsMetaSegments(a, b, ctx);
+  }
+  if (key.startsWith("casino.stats.")) {
+    const device = key.slice("casino.stats.".length);
+    return (a, b, ctx) => mergeCasinoSegmentsForKey(a, b, ctx, device);
+  }
+  return undefined;
+}
+
 let consecutiveFailures = 0;
 
 async function executeSync(
@@ -1604,6 +1984,7 @@ async function executeSync(
         local.entries,
         normalizedRemoteEntries,
         local.unseen,
+        { now, joinFor: syncJoinFor, meta },
       );
       merged = result.merged;
       fromRemote = result.fromRemote;

@@ -16,6 +16,7 @@
 
 import type { IconName } from "#lib/icons.ts";
 import { earnedOf, walletOf, type LedgerEntry } from "./xp-ledger.ts";
+import type { BlobMergeContext } from "./blob-merge.ts";
 import {
   trustedDayKey,
   trustedSeasonKey,
@@ -454,10 +455,20 @@ export function rollState(state: QuestState, now: Date): QuestState {
   return s;
 }
 
+export interface QuestAward {
+  quest: QuestDef;
+  /** Mission XP actually awarded for this quest (0 when the cap was full). */
+  xp: number;
+  /** Deterministic period key: day for daily missions, ISO week for weekly. */
+  periodKey: string;
+}
+
 export interface EventResult {
   state: QuestState;
   /** Missions completed by this event. */
   completed: QuestDef[];
+  /** Per-mission awards used for deterministic ledger ids. */
+  awards: QuestAward[];
   /** Mission XP actually awarded after the daily/weekly caps. */
   awarded: number;
 }
@@ -471,13 +482,14 @@ export function applyQuestEvent(
 ): EventResult {
   let s = rollState(prev, now);
   const completed: QuestDef[] = [];
+  const awards: QuestAward[] = [];
   let awarded = 0;
 
   // Mark the dedupe key even when no mission is active today. That is what
   // makes a homework lesson or a card un-farmable, and it keeps "3 days"
   // missions from counting six refreshes on the same day.
   if (key) {
-    if (s.seen[key]) return { state: s, completed, awarded };
+    if (s.seen[key]) return { state: s, completed, awards, awarded };
     s = { ...s, seen: { ...s.seen, [key]: dayKey(now) } };
   }
 
@@ -500,6 +512,7 @@ export function applyQuestEvent(
     const gain = Math.max(0, Math.min(q.xp, room));
     awarded += gain;
     completed.push(q);
+    awards.push({ quest: q, xp: gain, periodKey: daily ? s.day : s.week });
     // The wallet (`state.xp`) is derived from the XP ledger by the store
     // after a successful appendEntry. This pure reducer only tracks mission
     // progress and the awarded amount so it can never mint unbacked XP.
@@ -518,7 +531,7 @@ export function applyQuestEvent(
       s = { ...s, activeWeeks: [...s.activeWeeks, s.week].slice(-60) };
     }
   }
-  return { state: s, completed, awarded };
+  return { state: s, completed, awards, awarded };
 }
 
 /** Consecutive active weeks, counted back from this week (or from last week when this one is still quiet). */
@@ -640,4 +653,176 @@ export function earnedXp(
   entries?: readonly LedgerEntry[],
 ): number {
   return entries ? earnedOf(entries) : state.xp;
+}
+
+// ------------------------------------------------------------ sync merge
+
+export interface QuestMergeContext extends BlobMergeContext {
+  /** Ledger-derived wallet for the merged season (never taken from blob xp). */
+  xp?: number;
+}
+
+function mergeProgress(
+  a: Record<string, number>,
+  b: Record<string, number>,
+  defs: QuestDef[],
+): Record<string, number> {
+  const targets = new Map(defs.map((q) => [q.id, q.target]));
+  const ids = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
+  const out: Record<string, number> = {};
+  for (const id of ids) {
+    const max = Math.max(
+      Math.max(0, Math.floor(a[id] ?? 0)),
+      Math.max(0, Math.floor(b[id] ?? 0)),
+    );
+    const target = targets.get(id);
+    out[id] = target !== undefined ? Math.min(target, max) : max;
+  }
+  return out;
+}
+
+function mergeDone(a: string[], b: string[]): string[] {
+  return [...new Set([...a, ...b])].sort().slice(0, 20);
+}
+
+function mergeSeenMap(
+  a: Record<string, string>,
+  b: Record<string, string>,
+  now: number,
+): Record<string, string> {
+  const union: Record<string, string> = {};
+  for (const map of [a, b]) {
+    for (const [key, day] of Object.entries(map)) {
+      if (!DAY_RE.test(day)) continue;
+      const current = union[key];
+      // Earlier day wins on a collision: presence is the dedupe guard and
+      // ages out soonest.
+      if (current === undefined || day < current) union[key] = day;
+    }
+  }
+  const entries = Object.entries(union);
+  const isPreserved = (key: string) =>
+    PRESERVED_SEEN_PREFIXES.some((prefix) => key.startsWith(prefix));
+  const cmp = (x: [string, string], y: [string, string]) =>
+    x[1] !== y[1]
+      ? x[1] < y[1]
+        ? -1
+        : 1
+      : x[0] < y[0]
+        ? -1
+        : x[0] > y[0]
+          ? 1
+          : 0;
+  const newest = (list: Array<[string, string]>, limit: number) =>
+    list.sort(cmp).slice(-Math.max(0, limit));
+  const preserved = newest(
+    entries.filter(([key]) => isPreserved(key)),
+    MAX_PRESERVED_SEEN,
+  );
+  const cutoff = shiftDayKey(dayKey(new Date(now)), -SEEN_MAX_AGE_DAYS);
+  const fresh = newest(
+    entries.filter(([key, day]) => !isPreserved(key) && day >= cutoff),
+    MAX_SEEN - preserved.length,
+  );
+  const kept = [...preserved, ...fresh].sort(cmp);
+  return Object.fromEntries(kept);
+}
+
+/**
+ * Pure join for quests.state (stable across devices): mission claims/progress
+ * and seen keys union per day/week; season rollover keeps newer season rule;
+ * xp is supplied from the ledger by the caller, never merged from blobs.
+ */
+export function mergeQuestStates(
+  aRaw: unknown,
+  bRaw: unknown,
+  ctx: QuestMergeContext,
+): QuestState {
+  const a = sanitizeQuestState(aRaw, new Date(ctx.now));
+  const b = sanitizeQuestState(bRaw, new Date(ctx.now));
+
+  const season = a.season >= b.season ? a.season : b.season;
+  const sameSeason = a.season === b.season;
+  const seasonNewerSide = sameSeason
+    ? ctx.aNewer
+      ? a
+      : b
+    : a.season > b.season
+      ? a
+      : b;
+
+  // Day: same day merges; rollover keeps the later day's snapshot.
+  let day: string;
+  let dayXp: number;
+  let dailyProgress: Record<string, number>;
+  let dailyDone: string[];
+  if (a.day === b.day) {
+    day = a.day;
+    const defs = dailyQuests(day);
+    dailyDone = mergeDone(a.dailyDone, b.dailyDone);
+    dailyProgress = mergeProgress(a.dailyProgress, b.dailyProgress, defs);
+    const doneSet = new Set(dailyDone);
+    const doneXp = defs
+      .filter((q) => doneSet.has(q.id))
+      .reduce((sum, q) => sum + q.xp, 0);
+    dayXp = Math.min(DAILY_XP_CAP, Math.max(a.dayXp, b.dayXp, doneXp));
+  } else {
+    const side = a.day > b.day ? a : b;
+    day = side.day;
+    dayXp = side.dayXp;
+    dailyProgress = { ...side.dailyProgress };
+    dailyDone = [...side.dailyDone];
+  }
+
+  // Week: same week merges; rollover keeps the later week's snapshot.
+  let week: string;
+  let weekXp: number;
+  let weeklyProgress: Record<string, number>;
+  let weeklyDone: string[];
+  if (a.week === b.week) {
+    week = a.week;
+    const defs = weeklyQuests(week);
+    weeklyDone = mergeDone(a.weeklyDone, b.weeklyDone);
+    weeklyProgress = mergeProgress(a.weeklyProgress, b.weeklyProgress, defs);
+    const doneSet = new Set(weeklyDone);
+    const doneXp = defs
+      .filter((q) => doneSet.has(q.id))
+      .reduce((sum, q) => sum + q.xp, 0);
+    weekXp = Math.min(WEEKLY_XP_CAP, Math.max(a.weekXp, b.weekXp, doneXp));
+  } else {
+    const side = a.week > b.week ? a : b;
+    week = side.week;
+    weekXp = side.weekXp;
+    weeklyProgress = { ...side.weeklyProgress };
+    weeklyDone = [...side.weeklyDone];
+  }
+
+  const activeWeeks = sameSeason
+    ? [...new Set([...a.activeWeeks, ...b.activeWeeks])].sort().slice(-60)
+    : [...seasonNewerSide.activeWeeks];
+  const cardXpSeeded = sameSeason
+    ? a.cardXpSeeded || b.cardXpSeeded
+    : seasonNewerSide.cardXpSeeded;
+  const cardXpCredited = sameSeason
+    ? Math.max(a.cardXpCredited, b.cardXpCredited)
+    : seasonNewerSide.cardXpCredited;
+  const seen = mergeSeenMap(a.seen, b.seen, ctx.now);
+
+  return {
+    version: 2,
+    season,
+    xp: Math.max(0, Math.floor(ctx.xp ?? 0)),
+    day,
+    dayXp,
+    dailyProgress,
+    dailyDone,
+    week,
+    weekXp,
+    weeklyProgress,
+    weeklyDone,
+    activeWeeks,
+    seen,
+    cardXpSeeded,
+    cardXpCredited,
+  };
 }

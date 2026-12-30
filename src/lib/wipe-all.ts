@@ -71,6 +71,9 @@ export const FRIDAY_KNOWN_STORAGE_KEYS: readonly string[] = Object.freeze([
   "friday_stocks_trades_v1", // stocks-store.ts
   "friday_stocks_v1", // stocks-store.ts / Spellen.svelte
   "friday_stocks_legacy_imported_v1", // stocks-store.ts
+  "friday_casino_own_v1", // casino-store.ts (own sync segment)
+  "friday_casino_base_v1", // casino-store.ts (migrated baseline)
+  "friday_cards_meta_v1", // grade-reveal.ts (own cards sync metadata)
   "friday_trusted_highwater_v1", // web-session.ts
   "friday_trusted_serverdate_v1", // web-session.ts
   "friday_notification_prefs", // stores.ts (Android mirror)
@@ -462,6 +465,7 @@ async function clearInMemoryStores(failures: WipeFailure[]): Promise<void> {
   await run("grade-reveal", async () => {
     const reveal = await import("./grade-reveal.ts");
     reveal.resetCollection();
+    reveal.resetCardsSyncMeta();
     reveal.resetCollectionNotice.set(null);
     reveal.gradePeek.set(false);
     reveal.openPackIntent.set(false);
@@ -508,6 +512,7 @@ async function clearInMemoryStores(failures: WipeFailure[]): Promise<void> {
       version: 1,
       stats: casino.emptyCasinoStats(),
     });
+    casino.resetCasinoSyncMeta();
     casino.activeHand.set(null);
   });
   await run("stocks", async () => {

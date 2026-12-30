@@ -16,6 +16,13 @@ import {
   type SharedLesson,
 } from "./friends-share.ts";
 import { hueForId, type Person } from "./friends-compare.ts";
+import {
+  pruneTombstones,
+  stampOrZero,
+  unionTombstones,
+  validStamp,
+  type BlobMergeContext,
+} from "./blob-merge.ts";
 
 export const MAX_FRIENDS = 40;
 
@@ -30,6 +37,10 @@ export interface FriendRecord {
   importedAt: number;
   /** Shown in the comparison. */
   enabled: boolean;
+  /** Per-field merge stamps (optional; old clients strip them from the blob). */
+  nicknameAt?: number;
+  enabledAt?: number;
+  updatedAt?: number;
 }
 
 export interface LastShared {
@@ -46,6 +57,9 @@ export interface FriendsState {
   myName: string;
   lastShared: LastShared | null;
   friends: FriendRecord[];
+  /** Optional merge metadata (mirrored in the friends.tombstones sidecar). */
+  myNameAt?: number;
+  tombstones?: Record<string, number>;
 }
 
 export function emptyState(myId: string): FriendsState {
@@ -73,7 +87,13 @@ export function importFriend(
         ...state,
         friends: state.friends.map((f) =>
           f.id === snapshot.id
-            ? { ...f, name: snapshot.name, snapshot, importedAt: now }
+            ? {
+                ...f,
+                name: snapshot.name,
+                snapshot,
+                importedAt: now,
+                updatedAt: now,
+              }
             : f,
         ),
       },
@@ -81,6 +101,8 @@ export function importFriend(
     };
   }
   if (state.friends.length >= MAX_FRIENDS) return { state, status: "full" };
+  const tombstones = { ...(state.tombstones ?? {}) };
+  delete tombstones[snapshot.id];
   const record: FriendRecord = {
     id: snapshot.id,
     name: snapshot.name,
@@ -88,9 +110,17 @@ export function importFriend(
     snapshot,
     importedAt: now,
     enabled: true,
+    nicknameAt: 0,
+    enabledAt: now,
+    updatedAt: now,
   };
+  const { tombstones: _t, ...base } = state;
   return {
-    state: { ...state, friends: [...state.friends, record] },
+    state: {
+      ...base,
+      friends: [...state.friends, record],
+      ...(Object.keys(tombstones).length > 0 ? { tombstones } : {}),
+    },
     status: "added",
   };
 }
@@ -119,23 +149,40 @@ export function adoptSnapshot(
       name: snapshot.name,
       snapshot,
       importedAt: now,
+      updatedAt: now,
     };
   });
-  return adopted ? { ...state, friends } : state;
+  if (!adopted) return state;
+  return {
+    ...state,
+    friends,
+    tombstones: { ...(state.tombstones ?? {}), [friendId]: now },
+  };
 }
 
-export function removeFriend(state: FriendsState, id: string): FriendsState {
-  return { ...state, friends: state.friends.filter((f) => f.id !== id) };
+export function removeFriend(
+  state: FriendsState,
+  id: string,
+  now: number = Date.now(),
+): FriendsState {
+  return {
+    ...state,
+    friends: state.friends.filter((f) => f.id !== id),
+    tombstones: { ...(state.tombstones ?? {}), [id]: now },
+  };
 }
 
 export function setEnabled(
   state: FriendsState,
   id: string,
   enabled: boolean,
+  now: number = Date.now(),
 ): FriendsState {
   return {
     ...state,
-    friends: state.friends.map((f) => (f.id === id ? { ...f, enabled } : f)),
+    friends: state.friends.map((f) =>
+      f.id === id ? { ...f, enabled, enabledAt: now, updatedAt: now } : f,
+    ),
   };
 }
 
@@ -143,18 +190,25 @@ export function renameFriend(
   state: FriendsState,
   id: string,
   nickname: string,
+  now: number = Date.now(),
 ): FriendsState {
   const clean = cleanName(nickname);
   return {
     ...state,
     friends: state.friends.map((f) =>
-      f.id === id ? { ...f, nickname: clean } : f,
+      f.id === id
+        ? { ...f, nickname: clean, nicknameAt: now, updatedAt: now }
+        : f,
     ),
   };
 }
 
-export function setMyName(state: FriendsState, name: string): FriendsState {
-  return { ...state, myName: cleanName(name) };
+export function setMyName(
+  state: FriendsState,
+  name: string,
+  now: number = Date.now(),
+): FriendsState {
+  return { ...state, myName: cleanName(name), myNameAt: now };
 }
 
 export function markShared(
@@ -342,6 +396,9 @@ export function sanitizeState(raw: unknown): FriendsState | null {
       if (!snapshot || seen.has(snapshot.id) || snapshot.id === r.myId)
         continue;
       seen.add(snapshot.id);
+      const nicknameAt = validStamp(fr.nicknameAt);
+      const enabledAt = validStamp(fr.enabledAt);
+      const updatedAt = validStamp(fr.updatedAt);
       friends.push({
         id: snapshot.id,
         name: snapshot.name,
@@ -349,6 +406,9 @@ export function sanitizeState(raw: unknown): FriendsState | null {
         snapshot,
         importedAt: isNum(fr.importedAt) ? fr.importedAt : 0,
         enabled: fr.enabled !== false,
+        ...(nicknameAt !== null ? { nicknameAt } : {}),
+        ...(enabledAt !== null ? { enabledAt } : {}),
+        ...(updatedAt !== null ? { updatedAt } : {}),
       });
     }
   }
@@ -370,11 +430,169 @@ export function sanitizeState(raw: unknown): FriendsState | null {
         lessons,
       };
   }
+  const myNameAt = validStamp(r.myNameAt);
+  const tombstones = unionTombstones(
+    r.tombstones && typeof r.tombstones === "object"
+      ? (r.tombstones as Record<string, number>)
+      : undefined,
+  );
   return {
     version: 1,
     myId: r.myId,
     myName: isStr(r.myName) ? cleanName(r.myName) : "",
+    ...(myNameAt !== null ? { myNameAt } : {}),
     lastShared,
     friends,
+    ...(Object.keys(tombstones).length > 0 ? { tombstones } : {}),
   };
+}
+
+// ---------------------------------------------------------------- sync merge
+
+export interface FriendsMergeContext extends BlobMergeContext {
+  /** Union of all friends.tombstones sidecar entries (id -> removedAt). */
+  tombstones?: Record<string, number>;
+}
+
+function sortFriends(friends: FriendRecord[]): FriendRecord[] {
+  return [...friends].sort((a, b) => {
+    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+    if (a.importedAt !== b.importedAt) return b.importedAt - a.importedAt;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+function friendUpdatedAt(f: FriendRecord): number {
+  return Math.max(
+    stampOrZero(f.importedAt),
+    stampOrZero(f.nicknameAt),
+    stampOrZero(f.enabledAt),
+    stampOrZero(f.updatedAt),
+  );
+}
+
+/**
+ * Pure join for friends.state (commutative, associative, idempotent): union
+ * by id with tombstones and per-field LWW stamps. Old 2.27.0 blobs (without
+ * stamps/tombstones) still merge safely; the friends.tombstones sidecar carries
+ * deletions across old clients.
+ */
+export function mergeFriendsStates(
+  aRaw: unknown,
+  bRaw: unknown,
+  ctx: FriendsMergeContext,
+): FriendsState | null {
+  const a = sanitizeState(aRaw);
+  const b = sanitizeState(bRaw);
+  if (!a && !b) return null;
+  if (!a) return b;
+  if (!b) return a;
+
+  const tombstones = pruneTombstones(
+    unionTombstones(a.tombstones, b.tombstones, ctx.tombstones),
+    ctx.now,
+  );
+  const winner = ctx.aNewer ? a : b;
+
+  // myName: higher stamp wins, missing stamp = 0; tie -> containing entry.
+  const aNameStamp = validStamp(a.myNameAt);
+  const bNameStamp = validStamp(b.myNameAt);
+  let myName = winner.myName;
+  let myNameAt: number | undefined;
+  if (aNameStamp !== null || bNameStamp !== null) {
+    const abs = stampOrZero(a.myNameAt);
+    const bbs = stampOrZero(b.myNameAt);
+    if (abs > bbs || (abs === bbs && ctx.aNewer)) {
+      myName = a.myName;
+      myNameAt = abs;
+    } else {
+      myName = b.myName;
+      myNameAt = bbs;
+    }
+  }
+
+  // lastShared: newer `at` wins; tie -> containing entry.
+  let lastShared: LastShared | null = null;
+  if (a.lastShared && b.lastShared) {
+    if (a.lastShared.at > b.lastShared.at) lastShared = a.lastShared;
+    else if (b.lastShared.at > a.lastShared.at) lastShared = b.lastShared;
+    else lastShared = winner.lastShared;
+  } else {
+    lastShared = a.lastShared ?? b.lastShared;
+  }
+
+  const myId = winner.myId;
+  const records = new Map<string, { a?: FriendRecord; b?: FriendRecord }>();
+  for (const f of a.friends)
+    records.set(f.id, { ...(records.get(f.id) ?? {}), a: f });
+  for (const f of b.friends)
+    records.set(f.id, { ...(records.get(f.id) ?? {}), b: f });
+
+  const mergedFriends: FriendRecord[] = [];
+  for (const [id, pair] of records) {
+    if (id === myId) continue;
+    const ra = pair.a;
+    const rb = pair.b;
+    const combined: FriendRecord =
+      ra && !rb
+        ? ra
+        : rb && !ra
+          ? rb
+          : (() => {
+              const x = ra!;
+              const y = rb!;
+              const xSnapNewer =
+                x.snapshot.createdAt !== y.snapshot.createdAt
+                  ? x.snapshot.createdAt > y.snapshot.createdAt
+                  : ctx.aNewer;
+              const chosenSnapshot = xSnapNewer ? x.snapshot : y.snapshot;
+              // nickname (empty string is a real value; stamps decide)
+              const xNick = stampOrZero(x.nicknameAt);
+              const yNick = stampOrZero(y.nicknameAt);
+              const chooseXNick = xNick !== yNick ? xNick > yNick : ctx.aNewer;
+              const nickname = chooseXNick ? x.nickname : y.nickname;
+              const xEnabled = stampOrZero(x.enabledAt);
+              const yEnabled = stampOrZero(y.enabledAt);
+              const chooseXEnabled =
+                xEnabled !== yEnabled ? xEnabled > yEnabled : ctx.aNewer;
+              const enabled = chooseXEnabled ? x.enabled : y.enabled;
+              const hasNickStamp =
+                validStamp(x.nicknameAt) !== null ||
+                validStamp(y.nicknameAt) !== null;
+              const hasEnabledStamp =
+                validStamp(x.enabledAt) !== null ||
+                validStamp(y.enabledAt) !== null;
+              const merged: FriendRecord = {
+                id,
+                name: chosenSnapshot.name,
+                nickname,
+                snapshot: chosenSnapshot,
+                importedAt: Math.max(x.importedAt, y.importedAt),
+                enabled,
+                updatedAt: Math.max(friendUpdatedAt(x), friendUpdatedAt(y)),
+              };
+              if (hasNickStamp) {
+                merged.nicknameAt = Math.max(xNick, yNick);
+              }
+              if (hasEnabledStamp) {
+                merged.enabledAt = Math.max(xEnabled, yEnabled);
+              }
+              return merged;
+            })();
+    const tomb = tombstones[id];
+    if (tomb !== undefined && friendUpdatedAt(combined) <= tomb) continue;
+    mergedFriends.push(combined);
+  }
+
+  const sorted = sortFriends(mergedFriends).slice(0, MAX_FRIENDS);
+  const out: FriendsState = {
+    version: 1,
+    myId,
+    myName,
+    ...(myNameAt !== undefined ? { myNameAt } : {}),
+    lastShared,
+    friends: sorted,
+    ...(Object.keys(tombstones).length > 0 ? { tombstones } : {}),
+  };
+  return out;
 }

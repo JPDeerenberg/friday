@@ -4,6 +4,44 @@ import { SyncHarness, E2E_SYNC_DATE } from "./sync-e2e-harness.ts";
 import { MICRO_PER_EURO, MICRO_PER_SHARE } from "./stocks.ts";
 import { encodeSyncDoc } from "./sync-codec.ts";
 import type { SyncDoc } from "./sync-types.ts";
+import { dailyQuests, dayKey } from "./quests.ts";
+
+const ID_ORDERS: Array<[string, string]> = [
+  ["zzzz-a", "aaaa-b"],
+  ["aaaa-a", "zzzz-b"],
+];
+
+function friendSnap(id: string, name: string, createdAt = 1000) {
+  return {
+    id,
+    name,
+    createdAt,
+    windowStart: "2026-11-09",
+    days: 14,
+    lessons: [],
+  };
+}
+
+function cardFixture(id: number, subject: string, rarity = "gewoon", xp = 10) {
+  return {
+    id,
+    subject,
+    title: subject,
+    value: "8",
+    valueNum: 8,
+    passed: true,
+    rarity,
+    shiny: false,
+    mode: "tear",
+    seed: id,
+    hue: 0,
+    icon: "star",
+    weight: 1,
+    date: null,
+    stamps: [] as string[],
+    xp,
+  };
+}
 import { stockEntryId } from "./xp-ledger.ts";
 
 const A_SETTINGS = {
@@ -502,6 +540,364 @@ describe("sync 1.1: new device must not overwrite existing data", () => {
       assert.equal(tradeIds(snapA).length, 2);
       assert.deepEqual(tradeIds(snapA), tradeIds(snapB));
       assert.equal(snapA.xp, snapB.xp);
+    } finally {
+      sim.cleanup();
+    }
+  });
+});
+
+describe("sync 1.8: whole-object blobs merge instead of LWW", () => {
+  it("friends: concurrent edits merge (stamps, union, tombstones) in both device-id orders", async () => {
+    const T = Date.now() - 120_000;
+    for (const [aId, bId] of ID_ORDERS) {
+      const sim = new SyncHarness();
+      try {
+        sim.createDevice({
+          id: "a",
+          syncDeviceId: aId,
+          xpDeviceId: aId,
+        });
+        sim.createDevice({
+          id: "b",
+          syncDeviceId: bId,
+          xpDeviceId: bId,
+        });
+        const F1 = "aaaaaaaa";
+        const F2 = "bbbbbbbb";
+        const F3 = "cccccccc";
+        sim.friendOp("a", "import", {
+          snapshot: friendSnap(F1, "Anna", 1000),
+          now: T + 100,
+        });
+        sim.friendOp("a", "rename", {
+          id: F1,
+          nickname: "Annie",
+          now: T + 200,
+        });
+        sim.friendOp("a", "enable", { id: F1, enabled: false, now: T + 300 });
+        sim.friendOp("a", "import", {
+          snapshot: friendSnap(F2, "Ben", 1000),
+          now: T + 250,
+        });
+        sim.friendOp("a", "setMyName", { name: "Sam", now: T + 700 });
+
+        sim.friendOp("b", "import", {
+          snapshot: friendSnap(F1, "Anna Nieuw", 2000),
+          now: T + 400,
+        });
+        sim.friendOp("b", "import", {
+          snapshot: friendSnap(F3, "Cato", 1000),
+          now: T + 350,
+        });
+        sim.friendOp("b", "rename", {
+          id: F1,
+          nickname: "Anne",
+          now: T + 500,
+        });
+        sim.friendOp("b", "enable", { id: F1, enabled: true, now: T + 450 });
+        sim.friendOp("b", "setMyName", { name: "Bas", now: T + 600 });
+
+        for (const device of ["a", "b", "a", "b", "a"]) {
+          const run = sim.sync(device);
+          assert.equal(run.ok, true, run.error);
+        }
+        for (const device of ["a", "b"]) {
+          const snap = sim.snapshot(device);
+          assert.equal(snap.friends.myName, "Sam");
+          assert.deepEqual(snap.friends.friends.map((f: any) => f.id).sort(), [
+            F1,
+            F2,
+            F3,
+          ]);
+          const f1 = snap.friends.friends.find((f: any) => f.id === F1);
+          assert.equal(f1.name, "Anna Nieuw");
+          assert.equal(f1.snapshot.createdAt, 2000);
+          assert.equal(f1.nickname, "Anne");
+          assert.equal(f1.enabled, true);
+        }
+
+        sim.friendOp("a", "remove", { id: F2, now: T + 2000 });
+        assert.equal(sim.sync("a").ok, true);
+        assert.equal(sim.sync("b").ok, true);
+        assert.equal(sim.sync("a").ok, true);
+        for (const device of ["a", "b"]) {
+          const snap = sim.snapshot(device);
+          assert.deepEqual(snap.friends.friends.map((f: any) => f.id).sort(), [
+            F1,
+            F3,
+          ]);
+        }
+        const remote = await sim.readRemoteDoc();
+        assert.ok(remote);
+        const tombstones = remote.entries.find(
+          (e) => e.key === "friends.tombstones",
+        );
+        assert.ok(tombstones && (tombstones.value as any)[F2] === T + 2000);
+      } finally {
+        sim.cleanup();
+      }
+    }
+  });
+
+  it("cards: opened union + covered tally/tombstone re-open, no extra card XP, both orders", async () => {
+    for (const [aId, bId] of ID_ORDERS) {
+      const sim = new SyncHarness();
+      try {
+        sim.createDevice({ id: "a", syncDeviceId: aId, xpDeviceId: aId });
+        sim.createDevice({ id: "b", syncDeviceId: bId, xpDeviceId: bId });
+        sim.cardsOp("a", "open", { card: cardFixture(1, "Wiskunde") });
+        sim.cardsOp("b", "open", {
+          card: cardFixture(2, "Frans", "zeldzaam", 20),
+        });
+        for (const device of ["a", "b", "a", "b"]) {
+          assert.equal(sim.sync(device).ok, true);
+        }
+        for (const device of ["a", "b"]) {
+          const snap = sim.snapshot(device);
+          assert.deepEqual(snap.cards.opened, [1, 2]);
+          assert.equal(snap.cards.tally.total, 2);
+          assert.equal(snap.cards.tally.xp, 30);
+          assert.equal(snap.cards.tally.byRarity.zeldzaam, 1);
+          assert.deepEqual(snap.ledger, []);
+          assert.equal(snap.xp, 0);
+        }
+
+        sim.cardsOp("a", "reset", {});
+        assert.equal(sim.sync("a").ok, true);
+        assert.equal(sim.sync("b").ok, true);
+        for (const device of ["a", "b"]) {
+          const snap = sim.snapshot(device);
+          assert.deepEqual(snap.cards.opened, []);
+          assert.equal(snap.cards.tally.total, 0);
+          assert.ok(snap.cards.tombstones?.["1"]);
+          assert.ok(snap.cards.tombstones?.["2"]);
+        }
+
+        sim.cardsOp("b", "open", { card: cardFixture(1, "Wiskunde") });
+        assert.equal(sim.sync("b").ok, true);
+        assert.equal(sim.sync("a").ok, true);
+        for (const device of ["a", "b"]) {
+          const snap = sim.snapshot(device);
+          assert.deepEqual(snap.cards.opened, [1]);
+          assert.equal(snap.cards.tally.total, 1);
+          assert.equal(snap.cards.tally.xp, 10);
+          assert.deepEqual(snap.ledger, []);
+        }
+        // Settled syncs without changes must not re-apply or report conflicts.
+        for (const device of ["a", "b", "a", "b"]) {
+          const run = sim.sync(device);
+          assert.equal(run.ok, true, run.error);
+        }
+        for (const device of ["a", "b"]) {
+          const before = JSON.stringify(sim.readCalendar());
+          const run = sim.sync(device);
+          assert.equal(run.ok, true, run.error);
+          assert.equal(run.result?.pulled, 0, `${device} pulled`);
+          assert.equal(run.result?.conflicts, 0, `${device} conflicts`);
+          assert.equal(JSON.stringify(sim.readCalendar()), before);
+        }
+      } finally {
+        sim.cleanup();
+      }
+    }
+  });
+
+  it("casino: base migration + per-device segments merge stats without touching XP in both orders", async () => {
+    for (const [aId, bId] of ID_ORDERS) {
+      const sim = new SyncHarness();
+      try {
+        const oldStats = {
+          hands: 1,
+          wins: 1,
+          losses: 0,
+          pushes: 0,
+          blackjacks: 0,
+          net: 10,
+          bestWin: 10,
+          streak: 1,
+          bestStreak: 1,
+        };
+        sim.createDevice({
+          id: "a",
+          syncDeviceId: aId,
+          xpDeviceId: aId,
+          localStorage: {
+            friday_casino_v1: JSON.stringify({ version: 1, stats: oldStats }),
+          },
+        });
+        sim.createDevice({ id: "b", syncDeviceId: bId, xpDeviceId: bId });
+        assert.equal(sim.sync("a").ok, true);
+        sim.casinoOp("b", [{ result: "win", totalWager: 10, payout: 20 }]);
+        assert.equal(sim.sync("b").ok, true);
+        assert.equal(sim.sync("a").ok, true);
+        for (const device of ["a", "b"]) {
+          const snap = sim.snapshot(device);
+          assert.equal(snap.casino.stats.hands, 2);
+          assert.equal(snap.casino.stats.wins, 2);
+          assert.equal(snap.casino.stats.net, 20);
+          assert.equal(snap.casino.stats.streak, 1);
+          assert.equal(snap.xp, 0);
+        }
+        sim.casinoOp("a", [{ result: "lose", totalWager: 10, payout: 0 }]);
+        assert.equal(sim.sync("a").ok, true);
+        assert.equal(sim.sync("b").ok, true);
+        for (const device of ["a", "b"]) {
+          const snap = sim.snapshot(device);
+          assert.equal(snap.casino.stats.hands, 3);
+          assert.equal(snap.casino.stats.wins, 2);
+          assert.equal(snap.casino.stats.losses, 1);
+          assert.equal(snap.casino.stats.net, 10);
+          assert.equal(snap.casino.stats.streak, -1);
+          assert.equal(snap.xp, 0);
+        }
+      } finally {
+        sim.cleanup();
+      }
+    }
+  });
+
+  it("quests: deterministic mission ids prevent double XP and union claims across devices", async () => {
+    const today = dayKey(new Date());
+    const quests = dailyQuests(today);
+    const q1 = quests[0];
+    const q2 = quests[1];
+    for (const [aId, bId] of ID_ORDERS) {
+      const sim = new SyncHarness();
+      try {
+        sim.createDevice({ id: "a", syncDeviceId: aId, xpDeviceId: aId });
+        sim.createDevice({ id: "b", syncDeviceId: bId, xpDeviceId: bId });
+        // Both devices complete the same daily mission offline.
+        sim.questOp("a", "event", { event: q1.event });
+        sim.questOp("b", "event", { event: q1.event });
+        // A also completes a second daily mission.
+        sim.questOp("a", "event", { event: q2.event, amount: q2.target });
+        for (const device of ["a", "b", "a", "b"]) {
+          assert.equal(sim.sync(device).ok, true);
+        }
+        const snapA = sim.snapshot("a");
+        const snapB = sim.snapshot("b");
+        for (const snap of [snapA, snapB]) {
+          assert.ok(snap.questState.dailyDone.includes(q1.id));
+          assert.ok(snap.questState.dailyDone.includes(q2.id));
+          const ids = (snap.ledger as Array<{ id: string }>).map((e) => e.id);
+          assert.equal(new Set(ids).size, ids.length);
+          assert.equal(
+            ids.filter((id) => id === `mission:${q1.id}:${today}`).length,
+            1,
+          );
+          assert.equal(
+            ids.filter((id) => id === `mission:${q2.id}:${today}`).length,
+            1,
+          );
+          const total = (snap.ledger as Array<{ delta: number }>).reduce(
+            (sum, e) => sum + e.delta,
+            0,
+          );
+          assert.equal(snap.xp, total);
+        }
+        assert.deepEqual(snapA.ledger, snapB.ledger);
+      } finally {
+        sim.cleanup();
+      }
+    }
+  });
+
+  it("old 2.27.0 shape push keeps sidecar tombstones/meta and still merges", async () => {
+    const sim = new SyncHarness();
+    const T = Date.now() - 120_000;
+    try {
+      sim.createDevice({
+        id: "a",
+        syncDeviceId: "mmmm-a",
+        xpDeviceId: "mmmm-a",
+      });
+      const F1 = "aaaaaaaa";
+      const F2 = "bbbbbbbb";
+      sim.friendOp("a", "import", {
+        snapshot: friendSnap(F1, "Anna"),
+        now: T,
+      });
+      sim.friendOp("a", "import", {
+        snapshot: friendSnap(F2, "Ben"),
+        now: T,
+      });
+      sim.cardsOp("a", "open", { card: cardFixture(1, "Wiskunde") });
+      assert.equal(sim.sync("a").ok, true);
+      const beforeRemove = await sim.readRemoteDoc();
+      assert.ok(beforeRemove);
+      const oldFriends = beforeRemove.entries.find(
+        (e) => e.key === "friends.state",
+      )!;
+      const oldFriendsValue = oldFriends.value as any;
+      sim.friendOp("a", "remove", { id: F1, now: T + 1000 });
+      sim.cardsOp("a", "open", {
+        card: cardFixture(2, "Frans", "zeldzaam", 20),
+      });
+      assert.equal(sim.sync("a").ok, true);
+      const remote = await sim.readRemoteDoc();
+      assert.ok(remote);
+      const maxRev = Math.max(...remote.entries.map((e) => e.rev));
+      const maxClock = Math.max(...remote.entries.map((e) => e.clock ?? 0));
+      const stripped = remote.entries.map((entry) => {
+        if (entry.key === "friends.state") {
+          const f = entry.value as any;
+          return {
+            ...entry,
+            rev: maxRev + 1,
+            clock: maxClock + 1,
+            updatedAt: Date.now(),
+            device: "old",
+            value: {
+              version: 1,
+              myId: f.myId,
+              myName: f.myName,
+              lastShared: f.lastShared,
+              // Old device still has F1 (stale) and no tombstones/stamps.
+              friends: oldFriendsValue.friends.map((x: any) => ({
+                id: x.id,
+                name: x.name,
+                nickname: x.nickname,
+                snapshot: x.snapshot,
+                importedAt: x.importedAt,
+                enabled: x.enabled,
+              })),
+            },
+          };
+        }
+        if (entry.key === "cards.state") {
+          const c = entry.value as any;
+          return {
+            ...entry,
+            rev: maxRev + 1,
+            clock: maxClock + 1,
+            updatedAt: Date.now(),
+            device: "old",
+            value: {
+              opened: [...c.opened, 3],
+              unlocked: c.unlocked,
+              showcase: c.showcase,
+              tally: c.tally,
+            },
+          };
+        }
+        return entry;
+      });
+      await sim.setRemoteDoc(stripped, { updatedAt: remote.updatedAt + 1000 });
+      const run = sim.sync("a");
+      assert.equal(run.ok, true, run.error);
+      const snap = sim.snapshot("a");
+      assert.deepEqual(
+        snap.friends.friends.map((f: any) => f.id),
+        [F2],
+      );
+      assert.deepEqual(snap.cards.opened, [1, 2, 3]);
+      assert.equal(snap.cards.tally.total, 3);
+      assert.ok(snap.cards.opens?.["1"]);
+      const after = await sim.readRemoteDoc();
+      assert.ok(after);
+      const keys = after.entries.map((e) => e.key);
+      assert.ok(keys.includes("friends.tombstones"));
+      assert.ok(keys.includes("cards.meta.mmmm-a"));
     } finally {
       sim.cleanup();
     }

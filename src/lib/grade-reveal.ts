@@ -26,10 +26,18 @@ import {
   parseGradeNumber,
   type Tally,
 } from "./cards.ts";
+import {
+  cardOpenMetaFromCard,
+  sanitizeCardsMetaSegment,
+  sanitizeGradeRevealSyncState,
+  type CardOpenMeta,
+  type CardsMetaSegment,
+} from "./cards-merge.ts";
 
 const STORAGE_KEY = "friday_grade_reveal_v2";
 /** v1 stored `{ since, opened }`; we only carry the opened ids over. */
 const LEGACY_KEY = "friday_grade_reveal";
+const CARDS_META_KEY = "friday_cards_meta_v1";
 const MAX_OPENED = 5000;
 const MAX_SHOWCASE = 3;
 
@@ -41,6 +49,12 @@ export interface GradeRevealState {
   /** Up to 3 favourite card ids pinned in the album. */
   showcase: number[];
   tally: Tally;
+  /** Optional merge metadata (old 2.27.0 strips it from the blob). */
+  openedAt?: Record<string, number>;
+  tombstones?: Record<string, number>;
+  /** All known card open metadata folded from sidecars. */
+  opens?: Record<string, CardOpenMeta>;
+  showcaseAt?: number;
 }
 
 function hasStorage(): boolean {
@@ -62,28 +76,46 @@ function isNumberArray(v: unknown): v is number[] {
 export function sanitizeGradeRevealState(
   value: unknown,
 ): GradeRevealState | null {
-  if (!value || typeof value !== "object") return null;
-  const p = value as Partial<GradeRevealState>;
-  if (!isNumberArray(p.opened)) return null;
-  const base = emptyTally();
-  const unlocked: Record<string, number> = {};
-  if (p.unlocked && typeof p.unlocked === "object") {
-    for (const [id, at] of Object.entries(p.unlocked)) {
-      if (typeof at === "number" && Number.isFinite(at)) unlocked[id] = at;
-    }
+  return sanitizeGradeRevealSyncState(value);
+}
+
+let ownCardsMeta: CardsMetaSegment | null = null;
+
+function readOwnCardsMeta(): CardsMetaSegment {
+  if (ownCardsMeta) return ownCardsMeta;
+  let parsed: unknown = null;
+  try {
+    const raw = hasStorage() ? localStorage.getItem(CARDS_META_KEY) : null;
+    parsed = raw ? JSON.parse(raw) : null;
+  } catch {
+    parsed = null;
   }
+  ownCardsMeta = sanitizeCardsMetaSegment(parsed);
+  return ownCardsMeta;
+}
+
+function writeOwnCardsMeta(): void {
+  if (!ownCardsMeta || !hasStorage()) return;
+  try {
+    localStorage.setItem(CARDS_META_KEY, JSON.stringify(ownCardsMeta));
+  } catch {
+    /* storage full / blocked */
+  }
+}
+
+/** This device's own cards.meta.<deviceId> segment (own opens + removals). */
+export function getOwnCardsMeta(): CardsMetaSegment {
+  const meta = readOwnCardsMeta();
   return {
-    opened: p.opened.slice(0, MAX_OPENED),
-    unlocked,
-    showcase: isNumberArray(p.showcase)
-      ? p.showcase.slice(0, MAX_SHOWCASE)
-      : [],
-    tally: {
-      ...base,
-      ...(p.tally ?? {}),
-      byRarity: { ...base.byRarity, ...(p.tally?.byRarity ?? {}) },
-    },
+    version: 1,
+    opens: { ...meta.opens },
+    removed: { ...meta.removed },
   };
+}
+
+/** Wipe-all hook: forget the cached own cards.meta segment. */
+export function resetCardsSyncMeta(): void {
+  ownCardsMeta = null;
 }
 
 export function loadGradeRevealState(): GradeRevealState {
@@ -97,23 +129,8 @@ export function loadGradeRevealState(): GradeRevealState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const p = JSON.parse(raw);
-      if (isNumberArray(p?.opened)) {
-        const base = emptyTally();
-        return {
-          opened: p.opened,
-          unlocked:
-            p.unlocked && typeof p.unlocked === "object" ? p.unlocked : {},
-          showcase: isNumberArray(p.showcase)
-            ? p.showcase.slice(0, MAX_SHOWCASE)
-            : [],
-          tally: {
-            ...base,
-            ...(p.tally ?? {}),
-            byRarity: { ...base.byRarity, ...(p.tally?.byRarity ?? {}) },
-          },
-        };
-      }
+      const clean = sanitizeGradeRevealState(JSON.parse(raw));
+      if (clean) return clean;
     }
     const legacy = localStorage.getItem(LEGACY_KEY);
     if (legacy) {
@@ -213,9 +230,18 @@ export function recordOpen(
 ): { newlyUnlocked: string[]; openedNow: boolean } {
   let newlyUnlocked: string[] = [];
   let openedNow = false;
+  const own = readOwnCardsMeta();
+  const key = String(card.id);
+  const baseNow = Date.now();
   gradeRevealState.update((state) => {
     if (state.opened.includes(card.id)) return state;
     openedNow = true;
+    const removedExisting = Math.max(
+      state.tombstones?.[key] ?? 0,
+      own.removed[key] ?? 0,
+    );
+    const openAt = Math.max(baseNow, removedExisting + 1);
+    const meta = cardOpenMetaFromCard(card, openAt);
     const tally = tallyAfterOpening(state.tally, card);
     const opened = [...state.opened, card.id];
     const earned = earnedAchievementIds(tally, ctx).filter(
@@ -225,23 +251,33 @@ export function recordOpen(
     const now = Date.now();
     const unlocked = { ...state.unlocked };
     for (const id of earned) unlocked[id] = now;
-    return {
+    own.opens[key] = meta;
+    delete own.removed[key];
+    const tombstones = { ...(state.tombstones ?? {}) };
+    delete tombstones[key];
+    const next: GradeRevealState = {
       ...state,
       opened: opened.length > MAX_OPENED ? opened.slice(-MAX_OPENED) : opened,
       tally,
       unlocked,
+      openedAt: { ...(state.openedAt ?? {}), [key]: openAt },
+      opens: { ...(state.opens ?? {}), [key]: meta },
     };
+    if (Object.keys(tombstones).length > 0) next.tombstones = tombstones;
+    else delete next.tombstones;
+    return next;
   });
+  if (openedNow) writeOwnCardsMeta();
   return { newlyUnlocked, openedNow };
 }
 
 /** Pin / unpin a card in the showcase (max 3, oldest pin drops off first). */
 export function toggleShowcase(id: number): void {
   gradeRevealState.update((state) => {
-    if (state.showcase.includes(id)) {
-      return { ...state, showcase: state.showcase.filter((x) => x !== id) };
-    }
-    return { ...state, showcase: [...state.showcase, id].slice(-MAX_SHOWCASE) };
+    const showcase = state.showcase.includes(id)
+      ? state.showcase.filter((x) => x !== id)
+      : [...state.showcase, id].slice(-MAX_SHOWCASE);
+    return { ...state, showcase, showcaseAt: Date.now() };
   });
 }
 
@@ -265,13 +301,27 @@ export function dismissResetCollectionNotice(): void {
  * (`card:<id>`) and is deliberately kept: re-opening the same grades can
  * never farm XP again, and the UI note says "Je XP blijft behouden".
  */
-export function resetCollection(): void {
-  gradeRevealState.set({
+export function resetCollection(now: number = Date.now()): void {
+  const current = get(gradeRevealState);
+  const own = readOwnCardsMeta();
+  const tombstones = { ...(current.tombstones ?? {}) };
+  for (const id of current.opened) {
+    const key = String(id);
+    tombstones[key] = Math.max(tombstones[key] ?? 0, now);
+    own.removed[key] = Math.max(own.removed[key] ?? 0, now);
+  }
+  writeOwnCardsMeta();
+  const next: GradeRevealState = {
     opened: [],
     unlocked: {},
     showcase: [],
     tally: emptyTally(),
-  });
+  };
+  if (Object.keys(tombstones).length > 0) next.tombstones = tombstones;
+  if (current.opens && Object.keys(current.opens).length > 0) {
+    next.opens = current.opens;
+  }
+  gradeRevealState.set(next);
   resetCollectionNotice.set(RESET_COLLECTION_NOTE);
 }
 

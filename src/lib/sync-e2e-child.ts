@@ -379,12 +379,88 @@ async function runAction(): Promise<unknown> {
       );
       return outcome;
     }
+    case "friendOp": {
+      const store = await import("./friends-store.ts");
+      const pure = await import("./friends-state.ts");
+      const now = args.now as number | undefined;
+      let status: unknown = null;
+      store.friends.update((s: any) => {
+        switch (args.op) {
+          case "import": {
+            const res = pure.importFriend(s, args.snapshot, now);
+            status = res.status;
+            return res.state;
+          }
+          case "adopt":
+            return pure.adoptSnapshot(s, args.id, args.snapshot, now);
+          case "remove":
+            return pure.removeFriend(s, args.id, now);
+          case "rename":
+            return pure.renameFriend(s, args.id, args.nickname, now);
+          case "enable":
+            return pure.setEnabled(s, args.id, args.enabled, now);
+          case "setMyName":
+            return pure.setMyName(s, args.name, now);
+          case "markShared":
+            return pure.markShared(s, args.snapshot, args.signature, now);
+          default:
+            throw new Error(`unknown friend op: ${args.op}`);
+        }
+      });
+      return { status };
+    }
+    case "cardsOp": {
+      const reveal = await import("./grade-reveal.ts");
+      const { get } = await import("svelte/store");
+      switch (args.op) {
+        case "open":
+          return reveal.recordOpen(args.card, args.ctx);
+        case "reset":
+          reveal.resetCollection(args.now);
+          return get(reveal.gradeRevealState);
+        case "showcase":
+          reveal.toggleShowcase(args.id);
+          return get(reveal.gradeRevealState);
+        default:
+          throw new Error(`unknown cards op: ${args.op}`);
+      }
+    }
+    case "casinoOp": {
+      const store = await import("./casino-store.ts");
+      const { get } = await import("svelte/store");
+      for (const hand of args.hands ?? [args]) {
+        store.recordHand(hand.result, hand.totalWager, hand.payout);
+      }
+      return {
+        casino: get(store.casino),
+        own: store.getCasinoOwnSegment(),
+        base: store.getCasinoBase(),
+      };
+    }
+    case "questOp": {
+      const store = await import("./quests-store.ts");
+      const { get } = await import("svelte/store");
+      if (args.op === "event") {
+        store.recordQuestEvent(args.event, args.amount, args.key);
+      } else if (args.op === "award") {
+        store.awardXp(args.amount, args.opts ?? {});
+      } else {
+        throw new Error(`unknown quest op: ${args.op}`);
+      }
+      return {
+        quests: get(store.quests),
+        ledger: get(store.xpLedger),
+      };
+    }
     case "snapshot": {
       const { userSettings } = await import("./stores.ts");
       const { get } = await import("svelte/store");
       const notes = await import("./ai-notes.ts");
       const questsStore = await import("./quests-store.ts");
       const stocksStore = await import("./stocks-store.ts");
+      const friendsStore = await import("./friends-store.ts");
+      const reveal = await import("./grade-reveal.ts");
+      const casinoStore = await import("./casino-store.ts");
       const settings = get(userSettings) as Record<string, unknown>;
       const keys = args.settingsKeys as string[] | undefined;
       const pickedSettings: Record<string, unknown> = {};
@@ -402,6 +478,13 @@ async function runAction(): Promise<unknown> {
         xp: get(questsStore.quests).xp,
         ledger: get(questsStore.xpLedger),
         trades: stocksStore.getStockTrades(),
+        friends: get(friendsStore.friends),
+        cards: get(reveal.gradeRevealState),
+        ownCardsMeta: reveal.getOwnCardsMeta(),
+        casino: get(casinoStore.casino),
+        casinoOwn: casinoStore.getCasinoOwnSegment(),
+        casinoBase: casinoStore.getCasinoBase(),
+        questState: get(questsStore.quests),
         meta: rawMeta ? JSON.parse(rawMeta) : {},
         syncSettings: rawSettings ? JSON.parse(rawSettings) : null,
         backup: rawBackup ? JSON.parse(rawBackup) : null,

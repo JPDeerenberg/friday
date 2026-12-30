@@ -64,20 +64,70 @@ function higherMeta(a: SyncEntry, b: SyncEntry): boolean {
   return a.updatedAt > b.updatedAt;
 }
 
+export interface MergeJoinContext {
+  now: number;
+  /** True when the local (side a) entry wins LWW over the remote entry. */
+  aNewer: boolean;
+  aFallbackAt: number;
+  bFallbackAt: number;
+  localEntry: SyncEntry;
+  remoteEntry: SyncEntry;
+  /** Full local/remote entry maps (for sidecar lookups). */
+  localEntries: ReadonlyMap<string, SyncEntry>;
+  remoteEntries: ReadonlyMap<string, SyncEntry>;
+}
+
+export type MergeJoinFn = (
+  a: unknown,
+  b: unknown,
+  ctx: MergeJoinContext,
+) => unknown;
+
+export interface MergeEntriesOptions {
+  now?: number;
+  joinFor?: (key: string) => MergeJoinFn | undefined;
+  /** Previously applied per-key meta; skips re-applying unchanged remote-only keys. */
+  meta?: Record<
+    string,
+    {
+      rev: number;
+      updatedAt: number;
+      hash: string;
+      clock?: number;
+      deleted?: boolean;
+    }
+  >;
+}
+
 export function mergeEntries(
   local: SyncEntry[],
   remote: SyncEntry[],
   unseen: ReadonlySet<string> = new Set(),
+  opts: MergeEntriesOptions = {},
 ): { merged: SyncEntry[]; fromRemote: SyncEntry[]; conflicts: number } {
   const map = new Map<string, SyncEntry>();
   for (const entry of local) map.set(entry.key, entry);
+  const localMap = new Map(map);
+  const remoteMap = new Map<string, SyncEntry>();
+  for (const entry of remote) remoteMap.set(entry.key, entry);
   let conflicts = 0;
   const fromRemote: SyncEntry[] = [];
   for (const entry of remote) {
     const current = map.get(entry.key);
     if (!current) {
       map.set(entry.key, entry);
-      fromRemote.push(entry);
+      const known = opts.meta?.[entry.key];
+      const hash = entry.deleted ? "" : stableHash(entry.value);
+      const entryClock = validClock(entry.clock);
+      const knownClock = validClock(known?.clock);
+      const alreadyApplied =
+        !!known &&
+        known.rev === entry.rev &&
+        known.updatedAt === entry.updatedAt &&
+        known.hash === hash &&
+        !!known.deleted === !!entry.deleted &&
+        (knownClock ?? null) === (entryClock ?? null);
+      if (!alreadyApplied) fromRemote.push(entry);
       continue;
     }
     // A local key with no meta entry is a fresh default (or a newly added
@@ -93,6 +143,54 @@ export function mergeEntries(
     if (samePayload(entry, current)) {
       if (higherMeta(entry, current)) map.set(entry.key, entry);
       continue;
+    }
+    const join = opts.joinFor?.(entry.key);
+    if (join && !current.deleted && !entry.deleted) {
+      const remoteNewer = entryNewer(entry, current);
+      const aNewer = !remoteNewer;
+      const winner = aNewer ? current : entry;
+      const joined = join(current.value, entry.value, {
+        now: opts.now ?? Date.now(),
+        aNewer,
+        aFallbackAt: current.updatedAt,
+        bFallbackAt: entry.updatedAt,
+        localEntry: current,
+        remoteEntry: entry,
+        localEntries: localMap,
+        remoteEntries: remoteMap,
+      });
+      if (joined !== undefined && joined !== null) {
+        const joinedHash = stableHash(joined);
+        const winnerHash = stableHash(winner.value);
+        const localHash = stableHash(current.value);
+        if (joinedHash === winnerHash) {
+          // The union is exactly the LWW winner: keep that entry unchanged.
+          if (!aNewer) {
+            map.set(entry.key, entry);
+            fromRemote.push(entry);
+            if (current.rev > 0 && entry.rev > 0) conflicts += 1;
+          }
+          continue;
+        }
+        const synthetic: SyncEntry = {
+          key: entry.key,
+          category: winner.category,
+          rev: Math.max(current.rev, entry.rev) + 1,
+          updatedAt: Math.max(current.updatedAt, entry.updatedAt),
+          device: winner.device,
+          clock:
+            Math.max(
+              validClock(current.clock) ?? 0,
+              validClock(entry.clock) ?? 0,
+            ) + 1,
+          value: joined,
+        };
+        map.set(entry.key, synthetic);
+        // A pure union is not reported as an overwrite conflict. Apply it
+        // locally only when the local store does not already hold the union.
+        if (joinedHash !== localHash) fromRemote.push(synthetic);
+        continue;
+      }
     }
     if (entryNewer(entry, current)) {
       map.set(entry.key, entry);
@@ -357,7 +455,13 @@ export function compactFriendsStateForSync(
 ): FriendsState | null {
   if (!state || typeof state !== "object") return null;
   const friends = Array.isArray(state.friends)
-    ? state.friends.slice(0, MAX_SYNC_FRIENDS)
+    ? [...state.friends]
+        .sort((a, b) => {
+          if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+          if (a.importedAt !== b.importedAt) return b.importedAt - a.importedAt;
+          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        })
+        .slice(0, MAX_SYNC_FRIENDS)
     : [];
   let lastShared = state.lastShared ?? null;
   if (

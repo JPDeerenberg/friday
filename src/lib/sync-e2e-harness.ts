@@ -78,6 +78,13 @@ export interface SnapshotResult {
   xp: number;
   ledger: unknown[];
   trades: unknown[];
+  friends: any;
+  cards: any;
+  ownCardsMeta: any;
+  casino: any;
+  casinoOwn: any;
+  casinoBase: any;
+  questState: any;
   meta: Record<string, unknown>;
   syncSettings: Record<string, unknown> | null;
   backup: unknown;
@@ -208,6 +215,33 @@ export class SyncHarness {
 
   snapshot(device: string, settingsKeys?: string[]): SnapshotResult {
     return this.run(device, "snapshot", { settingsKeys });
+  }
+
+  friendOp(
+    device: string,
+    op: string,
+    args: Record<string, unknown> = {},
+  ): any {
+    return this.run(device, "friendOp", { op, ...args });
+  }
+
+  cardsOp(device: string, op: string, args: Record<string, unknown> = {}): any {
+    return this.run(device, "cardsOp", { op, ...args });
+  }
+
+  casinoOp(
+    device: string,
+    hands: Array<{
+      result: "win" | "lose" | "push" | "blackjack";
+      totalWager: number;
+      payout: number;
+    }>,
+  ): any {
+    return this.run(device, "casinoOp", { hands });
+  }
+
+  questOp(device: string, op: string, args: Record<string, unknown> = {}): any {
+    return this.run(device, "questOp", { op, ...args });
   }
 
   readCalendar(): FakeCalendarEvent[] {

@@ -380,6 +380,14 @@ function seasonWallet(entries: readonly LedgerEntry[], season: string): number {
   return deriveBalances(entriesForSeason(entries, season)).wallet;
 }
 
+/** Wallet for a season from an arbitrary ledger list (sync join helper). */
+export function ledgerWallet(
+  entries: readonly LedgerEntry[],
+  season: string,
+): number {
+  return seasonWallet(entries, season);
+}
+
 function loadLedgerEntries(): LedgerEntry[] {
   try {
     const raw = lsGet(XP_LEDGER_KEY);
@@ -627,32 +635,37 @@ export function recordQuestEvent(
     key ?? (DAY_EVENTS.has(event) ? dayEventKey(event, now) : undefined);
   const result = applyQuestEvent(get(quests), event, now, amount, dedupeKey);
   if (result.awarded > 0) {
-    // One mission entry per awarding event (total after caps). The state
-    // dedupe keys above guard replay; the random id only needs uniqueness.
-    const res = buildAndAppend({
-      id: `mission:${now.getTime()}:${randIdPart()}`,
-      t: now.getTime(),
-      kind: "mission",
-      delta: result.awarded,
-      ref: result.completed.map((q) => q.id).join(",") || event,
-      meta: {
-        season: result.state.season,
-        event,
-        day: result.state.day,
-        week: result.state.week,
-        quests: result.completed.map((q) => q.id),
-      },
-    });
-    if (!alreadyRecorded(res)) {
-      // Ledger rejected: nothing visible changes — no state mutation, no
-      // toast, no unbacked XP. Log for diagnostics; the user action can be
-      // retried normally later.
-      recordXpDiag({
-        op: "recordQuestEvent",
-        id: `mission:${event}`,
-        error: res.error ?? "ledger rejected mission XP",
+    // One deterministic ledger entry per completed mission/period so two
+    // devices completing the same mission offline dedupe by entry id. Old
+    // random-id mission entries remain valid and are never rewritten.
+    for (const award of result.awards) {
+      if (award.xp <= 0) continue;
+      const id = `mission:${award.quest.id}:${award.periodKey}`;
+      const res = buildAndAppend({
+        id,
+        t: now.getTime(),
+        kind: "mission",
+        delta: award.xp,
+        ref: award.quest.id,
+        meta: {
+          season: result.state.season,
+          event,
+          day: result.state.day,
+          week: result.state.week,
+          quests: [award.quest.id],
+        },
       });
-      return;
+      if (!alreadyRecorded(res)) {
+        // Ledger rejected: nothing visible changes — no state mutation, no
+        // toast, no unbacked XP. Log for diagnostics; the user action can be
+        // retried normally later.
+        recordXpDiag({
+          op: "recordQuestEvent",
+          id: `mission:${event}`,
+          error: res.error ?? "ledger rejected mission XP",
+        });
+        return;
+      }
     }
   }
   publishXp(result.state);
