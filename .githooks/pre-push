@@ -1,0 +1,10 @@
+#!/bin/sh
+# Fallback guard: the OpenCode github-guard plugin sets
+# FRIDAY_PUSH_ACCEPTED_BY_USER=1 only after the user approves the push.
+# Not a security boundary: `git push --no-verify` or setting the env bypasses it.
+if [ "${FRIDAY_PUSH_ACCEPTED_BY_USER:-}" != "1" ]; then
+  echo "BLOCKED: git push requires explicit user permission first." >&2
+  echo "Ask the user in chat and wait for an explicit yes, then rerun the guarded form: git push <args> -accepted-by-user" >&2
+  exit 1
+fi
+exit 0
