@@ -127,6 +127,32 @@ import type { QuestState } from "./quests.ts";
 import type { AiNotes } from "./ai-notes.ts";
 import type { GradeCombination } from "./grades/combinations.ts";
 
+/**
+ * Calendar transport used for sync appointments. Tests inject a fake Magister
+ * calendar through `__setSyncCalendarApiForTests`; production keeps the real
+ * `api.ts` functions.
+ */
+type SyncCalendarApi = {
+  getCalendarEvents: typeof getCalendarEvents;
+  createCalendarEvent: typeof createCalendarEvent;
+  deleteCalendarEvent: typeof deleteCalendarEvent;
+};
+let calendarApi: SyncCalendarApi = {
+  getCalendarEvents,
+  createCalendarEvent,
+  deleteCalendarEvent,
+};
+
+export function __setSyncCalendarApiForTests(
+  overrides: Partial<SyncCalendarApi>,
+): void {
+  calendarApi = { ...calendarApi, ...overrides };
+}
+
+export function __resetSyncCalendarApiForTests(): void {
+  calendarApi = { getCalendarEvents, createCalendarEvent, deleteCalendarEvent };
+}
+
 const MAX_CHUNKS = SYNC_HARD_CHUNKS;
 /** Chunk sizes tried in order; Magister may reject long `Inhoud` values. */
 const CHUNK_PAYLOAD_SIZES = [CHUNK_PAYLOAD, 800, 400, 200];
@@ -1031,7 +1057,13 @@ async function readSyncIndex(personId: number): Promise<{
     // twice (once for discovery, once for the document itself).
     const start = `${date}T03:00:00`;
     const end = `${date}T03:59:00`;
-    const found = await getCalendarEvents(personId, start, end, true, true);
+    const found = await calendarApi.getCalendarEvents(
+      personId,
+      start,
+      end,
+      true,
+      true,
+    );
     const events = found.filter(isSyncEvent);
     const indexes = events
       .map((event) => parseSyncIndex(event.Inhoud))
@@ -1054,7 +1086,7 @@ async function writeSyncIndex(
   const start = new Date(`${syncIndexDates()[0]}T03:30:00`);
   const end = new Date(start.getTime() + 60_000);
   const inhoud = `${SYNC_INDEX_PREFIX}${date}|${now}|${encrypted ? 1 : 0}`;
-  await createCalendarEvent({
+  await calendarApi.createCalendarEvent({
     personId,
     start: localIso(start),
     einde: localIso(end),
@@ -1067,7 +1099,7 @@ async function writeSyncIndex(
   for (const event of previous) {
     if (!parseSyncIndex(event.Inhoud) || event.Inhoud === inhoud) continue;
     const url = selfUrlOf(event);
-    if (url) await deleteCalendarEvent(url).catch(() => {});
+    if (url) await calendarApi.deleteCalendarEvent(url).catch(() => {});
   }
 }
 
@@ -1076,7 +1108,7 @@ async function deleteRemoteDocAt(
   date: string,
 ): Promise<void> {
   const range = syncEventRange(date);
-  const events = await getCalendarEvents(
+  const events = await calendarApi.getCalendarEvents(
     personId,
     range.start,
     range.end,
@@ -1086,7 +1118,7 @@ async function deleteRemoteDocAt(
   for (const event of events) {
     if (!isSyncEvent(event) || !parseSyncChunk(event.Inhoud ?? "")) continue;
     const url = selfUrlOf(event);
-    if (url) await deleteCalendarEvent(url).catch(() => {});
+    if (url) await calendarApi.deleteCalendarEvent(url).catch(() => {});
   }
 }
 
@@ -1151,7 +1183,7 @@ async function readRemoteDoc(
     if (attempt.doc) return { doc: attempt.doc, events: attempt.syncEvents };
   }
   const range = syncEventRange(settings.date);
-  const events = await getCalendarEvents(
+  const events = await calendarApi.getCalendarEvents(
     personId,
     range.start,
     range.end,
@@ -1183,7 +1215,7 @@ async function deleteAttemptedChunks(
   const range = syncEventRange(date);
   let events: CalendarEvent[];
   try {
-    events = await getCalendarEvents(
+    events = await calendarApi.getCalendarEvents(
       personId,
       range.start,
       range.end,
@@ -1200,7 +1232,7 @@ async function deleteAttemptedChunks(
     const url = selfUrlOf(event);
     if (!url) continue;
     try {
-      await deleteCalendarEvent(url);
+      await calendarApi.deleteCalendarEvent(url);
     } catch {
       // Harmless: readers ignore an incomplete generation.
     }
@@ -1265,7 +1297,7 @@ async function writeRemoteDoc(
         touchSyncLease();
         const start = new Date(base.getTime() + i * 60_000);
         const end = new Date(start.getTime() + 60_000);
-        await createCalendarEvent({
+        await calendarApi.createCalendarEvent({
           personId,
           start: localIso(start),
           einde: localIso(end),
@@ -1297,7 +1329,7 @@ async function writeRemoteDoc(
     const url = selfUrlOf(event);
     if (!url) continue;
     try {
-      await deleteCalendarEvent(url);
+      await calendarApi.deleteCalendarEvent(url);
     } catch {
       // Harmless: the older document is ignored once the new one is complete.
     }

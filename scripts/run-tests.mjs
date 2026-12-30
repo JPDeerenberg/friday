@@ -41,6 +41,7 @@ const HOOK_FILES = new Set([
   "src/lib/ai-chats.test.ts",
   "src/lib/sync-codec.test.ts",
   "src/lib/sync-service.test.ts",
+  "src/lib/sync-e2e.test.ts",
   "src/lib/web-planner.test.ts",
   "src/lib/web-stores.test.ts",
   "src/lib/cache.test.ts",
