@@ -150,23 +150,39 @@ async fn main() {
                 std::process::exit(1);
             }
         };
-        match autostart::install(&exe, &data_dir) {
-            Ok(path) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "installed": true,
-                        "path": path,
-                        "executable": exe.to_string_lossy(),
-                    }))
-                    .unwrap_or_default()
-                );
-            }
+        let appimage = std::env::var("APPIMAGE").ok();
+        let (exe, restart) = match autostart::resolve_install_exe(
+            &exe,
+            &data_dir,
+            appimage.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+        ) {
+            Ok(v) => v,
             Err(e) => {
                 eprintln!("installeren mislukt: {e}");
                 std::process::exit(1);
             }
+        };
+        let install_path = match autostart::install(&exe, &data_dir) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("installeren mislukt: {e}");
+                std::process::exit(1);
+            }
+        };
+        if restart {
+            autostart::restart_running_instance(&exe, &data_dir);
         }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "installed": true,
+                "path": install_path,
+                "executable": exe.to_string_lossy(),
+                "updated": restart,
+            }))
+            .unwrap_or_default()
+        );
         return;
     }
     if args.uninstall {

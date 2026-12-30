@@ -9,6 +9,8 @@ use std::process::{Command, Stdio};
 use crate::state::read_heartbeat;
 
 const DESKTOP_FILE: &str = "friday-notifier.desktop";
+const APPIMAGE_EXE_NAME: &str = "friday-notifier";
+const APPIMAGE_VERSION_FILE: &str = "friday-notifier.version";
 #[cfg(any(target_os = "macos", test))]
 const PLIST_LABEL: &str = "com.joris.friday.notifier";
 #[cfg(target_os = "windows")]
@@ -105,6 +107,50 @@ pub fn write_linux_desktop_entry(path: &Path, exe: &Path, data_dir: &Path) -> Re
         .map_err(|e| format!("autostart schrijven mislukt: {e}"))
 }
 
+/// Copy the running sidecar into the app data dir when the sidecar lives
+/// inside a temporary AppImage mount, and return `(registered exe, restart)`.
+/// `restart` is true only when an existing copy was replaced by a new version.
+pub fn resolve_install_exe(
+    exe: &Path,
+    data_dir: &Path,
+    appimage: Option<&str>,
+    version: &str,
+) -> Result<(PathBuf, bool), String> {
+    let is_appimage = appimage.map(|v| !v.trim().is_empty()).unwrap_or(false);
+    if !is_appimage {
+        return Ok((exe.to_path_buf(), false));
+    }
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("datamap maken mislukt: {e}"))?;
+    let dest = data_dir.join(APPIMAGE_EXE_NAME);
+    let marker = data_dir.join(APPIMAGE_VERSION_FILE);
+    let recorded = std::fs::read_to_string(&marker).unwrap_or_default();
+    let same_version = recorded.trim() == version;
+    let existed = dest.exists();
+    if same_version && existed {
+        return Ok((dest, false));
+    }
+    let name = format!(
+        ".{}.tmp.{}.{}",
+        APPIMAGE_EXE_NAME,
+        std::process::id(),
+        rand::random::<u64>()
+    );
+    let tmp = data_dir.join(name);
+    std::fs::copy(exe, &tmp).map_err(|e| format!("notifier kopiëren mislukt: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("rechten instellen mislukt: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("notifier plaatsen mislukt: {e}"));
+    }
+    let _ = std::fs::write(&marker, version);
+    Ok((dest, existed && !same_version))
+}
+
 pub fn install(exe: &Path, data_dir: &Path) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
@@ -186,19 +232,19 @@ pub fn uninstall(data_dir: &Path) -> Result<(), String> {
 
 /// Best-effort stop of the running daemon recorded in the heartbeat (only if
 /// recent and not ourselves), so "Verwijder achtergrondservice" really stops.
-fn stop_running_instance(data_dir: &Path) {
+fn stop_running_instance(data_dir: &Path) -> bool {
     let Some(hb) = read_heartbeat(data_dir) else {
-        return;
+        return false;
     };
     let Some(last_check) = hb.last_check else {
-        return;
+        return false;
     };
     let now = crate::time::now_ms();
     if now.saturating_sub(last_check) > 2 * 60 * 60 * 1000 {
-        return;
+        return false;
     }
     if hb.pid == 0 || hb.pid == std::process::id() {
-        return;
+        return false;
     }
     #[cfg(target_os = "windows")]
     {
@@ -218,6 +264,33 @@ fn stop_running_instance(data_dir: &Path) {
             .stderr(Stdio::null())
             .status();
     }
+    true
+}
+
+/// Stop the old service after replacing the AppImage copy and start the copy
+/// detached. Waits briefly for the instance lock so the new service is not
+/// rejected as "already running".
+pub fn restart_running_instance(exe: &Path, data_dir: &Path) {
+    if !stop_running_instance(data_dir) {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        match crate::state::acquire_instance_lock(data_dir) {
+            Ok(_lock) => break,
+            Err(crate::state::InstanceLockError::AlreadyRunning) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = Command::new(exe)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 pub fn is_installed() -> bool {
@@ -294,6 +367,73 @@ mod tests {
         assert!(is_installed_at_path(&path));
         std::fs::remove_file(&path).unwrap();
         assert!(!is_installed_at_path(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn appimage_copy_refreshes_only_on_version_change() {
+        let dir =
+            std::env::temp_dir().join(format!("friday-notifier-appimage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("mounted-friday-notifier");
+        let data_dir = dir.join("data");
+        std::fs::write(&source, b"v1").unwrap();
+
+        let (copied, restart) = resolve_install_exe(
+            &source,
+            &data_dir,
+            Some("/tmp/.mount_Friday/friday.AppImage"),
+            "2.29.0",
+        )
+        .unwrap();
+        assert_eq!(copied, data_dir.join(APPIMAGE_EXE_NAME));
+        assert!(!restart);
+        assert_eq!(std::fs::read(&copied).unwrap(), b"v1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&copied).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // Same version: keep the copy, no restart.
+        std::fs::write(&source, b"v1b").unwrap();
+        let (same, restart) = resolve_install_exe(
+            &source,
+            &data_dir,
+            Some("/tmp/.mount_Friday/friday.AppImage"),
+            "2.29.0",
+        )
+        .unwrap();
+        assert_eq!(same, copied);
+        assert!(!restart);
+        assert_eq!(std::fs::read(&copied).unwrap(), b"v1");
+
+        // New version: replace the copy atomically and restart.
+        std::fs::write(&source, b"v2").unwrap();
+        let (updated, restart) = resolve_install_exe(
+            &source,
+            &data_dir,
+            Some("/tmp/.mount_Friday/friday.AppImage"),
+            "2.30.0",
+        )
+        .unwrap();
+        assert_eq!(updated, copied);
+        assert!(restart);
+        assert_eq!(std::fs::read(&copied).unwrap(), b"v2");
+
+        // Not an AppImage: register the original exe untouched.
+        let (plain, restart) = resolve_install_exe(&source, &data_dir, None, "2.30.0").unwrap();
+        assert_eq!(plain, source);
+        assert!(!restart);
+
+        // Test seam writes the desktop entry pointing at the copied binary.
+        let desktop = dir.join("autostart").join(DESKTOP_FILE);
+        write_linux_desktop_entry(&desktop, &copied, &data_dir).unwrap();
+        let entry = std::fs::read_to_string(&desktop).unwrap();
+        assert!(entry.contains(&copied.to_string_lossy().to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
