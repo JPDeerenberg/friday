@@ -47,6 +47,23 @@ export function maxLogicalClock(
   return max;
 }
 
+function samePayload(a: SyncEntry, b: SyncEntry): boolean {
+  return (
+    a.category === b.category &&
+    !!a.deleted === !!b.deleted &&
+    stableHash(a.value) === stableHash(b.value)
+  );
+}
+
+/** Higher rev/clock (and updatedAt for legacy entries), ignoring device id. */
+function higherMeta(a: SyncEntry, b: SyncEntry): boolean {
+  if (a.rev !== b.rev) return a.rev > b.rev;
+  const ac = validClock(a.clock);
+  const bc = validClock(b.clock);
+  if (ac !== null && bc !== null && ac !== bc) return ac > bc;
+  return a.updatedAt > b.updatedAt;
+}
+
 export function mergeEntries(
   local: SyncEntry[],
   remote: SyncEntry[],
@@ -68,6 +85,13 @@ export function mergeEntries(
     if (unseen.has(entry.key)) {
       map.set(entry.key, entry);
       fromRemote.push(entry);
+      continue;
+    }
+    // Same value/deleted/category: nothing to apply or report as a conflict,
+    // even when the device id would break a rev+clock tie. Keep the higher
+    // rev/clock in meta so the document converges without a rewrite loop.
+    if (samePayload(entry, current)) {
+      if (higherMeta(entry, current)) map.set(entry.key, entry);
       continue;
     }
     if (entryNewer(entry, current)) {

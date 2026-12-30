@@ -43,7 +43,12 @@ describe("sync merge", () => {
     const newer = entry({ rev: 2, updatedAt: 3000, device: "bbbb" });
     assert.equal(mergeEntries([local], [newer]).merged[0].device, "bbbb");
 
-    const laterDevice = entry({ rev: 2, updatedAt: 2000, device: "cccc" });
+    const laterDevice = entry({
+      rev: 2,
+      updatedAt: 2000,
+      device: "cccc",
+      value: "cijfers",
+    });
     assert.equal(mergeEntries([local], [laterDevice]).merged[0].device, "cccc");
   });
 

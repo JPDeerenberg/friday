@@ -147,6 +147,36 @@ describe("sync 1.1: new device must not overwrite existing data", () => {
     }
   });
 
+  it("1.2: two syncs without changes receive 0, report 0 conflicts and write no calendar events", async () => {
+    const sim = new SyncHarness();
+    try {
+      sim.createDevice({
+        id: "a",
+        syncDeviceId: "mmmm-a",
+        settings: A_SETTINGS,
+      });
+      sim.createDevice({ id: "b", syncDeviceId: "aaaa-b" });
+      assert.equal(sim.sync("a").ok, true);
+      assert.equal(sim.sync("b").ok, true);
+
+      for (const device of ["b", "a"]) {
+        const before = JSON.stringify(sim.readCalendar());
+        const run = sim.sync(device);
+        assert.equal(run.ok, true, run.error);
+        assert.equal(run.result?.pulled, 0);
+        assert.equal(run.result?.conflicts, 0);
+        assert.equal(run.result?.pushed, 0);
+        assert.equal(
+          JSON.stringify(sim.readCalendar()),
+          before,
+          `${device} must not write calendar events when nothing changed`,
+        );
+      }
+    } finally {
+      sim.cleanup();
+    }
+  });
+
   it("union data (xp.ledger.*, stocks.trades.*) ends up as the union on both sides after two syncs", async () => {
     const sim = new SyncHarness();
     try {
