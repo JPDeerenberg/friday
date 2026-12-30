@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "ios",
+  "description": "iOS local notifications for scheduled deadlines and tests. No Android or desktop permissions.",
+  "platforms": ["iOS"],
+  "windows": ["main"],
+  "permissions": ["notification:default"]
+}

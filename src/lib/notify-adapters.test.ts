@@ -9,6 +9,7 @@ import assert from "node:assert";
 
 import {
   createDesktopAdapter,
+  createIosAdapter,
   createWebAdapter,
   type DesktopPluginApi,
   type DesktopWindowApi,
@@ -357,4 +358,71 @@ test("desktop: PluginListener objects are unregistered on cleanup", async () => 
   const cleanup = await adapter.onActivate(() => {});
   cleanup();
   assert.equal(unregistered, 1);
+});
+
+test("ios: granted adapter sends through the plugin with target extra", async () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const adapter = createIosAdapter({
+    plugin: {
+      async isPermissionGranted() {
+        return true;
+      },
+      async requestPermission() {
+        return "granted";
+      },
+      async sendNotification(options) {
+        sent.push(options);
+      },
+    },
+  });
+  assert.equal(adapter.platform, "ios");
+  assert.equal(await adapter.permission(), "granted");
+  const result = await adapter.show(EVENT);
+  assert.deepEqual(result, { shown: true });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].title, "Nieuw bericht");
+  assert.deepEqual(sent[0].extra, {
+    page: "messages",
+    type: "message",
+    id: "42",
+  });
+});
+
+test("ios: denied permission skips send and errors are reported", async () => {
+  let sent = 0;
+  const denied = createIosAdapter({
+    plugin: {
+      async isPermissionGranted() {
+        return false;
+      },
+      async requestPermission() {
+        return "denied";
+      },
+      async sendNotification() {
+        sent++;
+      },
+    },
+  });
+  assert.equal(await denied.request(), "denied");
+  const skipped = await denied.show(EVENT);
+  assert.deepEqual(skipped, { shown: false, reason: "permission" });
+  assert.equal(sent, 0);
+
+  const failing = createIosAdapter({
+    plugin: {
+      async isPermissionGranted() {
+        return true;
+      },
+      async requestPermission() {
+        return "granted";
+      },
+      async sendNotification() {
+        throw new Error("schedule rejected");
+      },
+    },
+  });
+  const failed = await failing.show(EVENT);
+  assert.equal(failed.shown, false);
+  assert.equal(failed.reason, "error");
+  assert.match(failed.error ?? "", /schedule rejected/);
 });

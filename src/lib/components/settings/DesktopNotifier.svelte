@@ -7,6 +7,7 @@
    */
   import { onMount } from "svelte";
   import { capabilities } from "#lib/provider.ts";
+  import { userSettings } from "#lib/stores.ts";
   import Button from "#lib/components/Button.svelte";
   import { triggerTestNotification } from "#lib/api.ts";
   import {
@@ -41,9 +42,10 @@
 
   const installed = $derived(status?.installed === true);
   const active = $derived(status?.active === true);
+  const notificationsEnabled = $derived($userSettings.notifyEnabled !== false);
 
   const statusLabel = $derived(
-    !installed ? "Niet geïnstalleerd" : active ? "Actief" : "Gestopt",
+    !installed ? "Niet geïnstalleerd" : active ? "Actief" : "Draait niet",
   );
   const statusDotClass = $derived(
     !installed ? "bg-gray-500" : active ? "bg-emerald-400" : "bg-amber-400",
@@ -154,16 +156,19 @@
   }
 </script>
 
-{#if $capabilities.features.desktopNotifier}
+{#if $capabilities.features.desktopNotifier && (notificationsEnabled || installed)}
   <div class="glass p-4 rounded-m3-md border-white/5 flex flex-col gap-3">
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0">
         <p class="text-title-small text-gray-100">Achtergrondmeldingen</p>
         <p class="text-label-small text-gray-500 mt-0.5 leading-relaxed">
-          {#if supported}
-            Een kleine achtergronddienst controleert Magister ook wanneer Friday
-            gesloten is. Als de dienst actief is, neemt de app zelf geen
-            meldingen meer over.
+          {#if supported && notificationsEnabled}
+            Optioneel: een kleine achtergronddienst controleert Magister ook
+            wanneer Friday gesloten is. Als de dienst actief is, neemt de app
+            zelf geen meldingen meer over.
+          {:else if supported}
+            Meldingen staan uit. De achtergrondservice draait niet zolang
+            meldingen uit staan; je kunt hem hieronder verwijderen.
           {:else}
             De achtergronddienst is alleen beschikbaar in de desktop-app.
           {/if}
@@ -214,7 +219,7 @@
           >
             {busy === "uninstall" ? "Bezig..." : "Verwijder achtergrondservice"}
           </Button>
-        {:else}
+        {:else if notificationsEnabled}
           <Button
             variant="filled"
             size="sm"
@@ -224,14 +229,16 @@
             {busy === "install" ? "Bezig..." : "Installeer achtergrondservice"}
           </Button>
         {/if}
-        <Button
-          variant="tonal"
-          size="sm"
-          disabled={busy !== null}
-          onclick={sendTest}
-        >
-          {busy === "test" ? "Bezig..." : "Testmelding"}
-        </Button>
+        {#if notificationsEnabled}
+          <Button
+            variant="tonal"
+            size="sm"
+            disabled={busy !== null}
+            onclick={sendTest}
+          >
+            {busy === "test" ? "Bezig..." : "Testmelding"}
+          </Button>
+        {/if}
       </div>
 
       {#if actionError}

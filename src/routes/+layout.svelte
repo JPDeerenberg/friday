@@ -64,7 +64,7 @@
     serverEpoch,
     webCircuit,
   } from "#lib/web-circuit.ts";
-  import { probeWebServerHealth } from "#lib/backend.ts";
+  import { isIOSApp, probeWebServerHealth } from "#lib/backend.ts";
   import CalendarChangesDialog from "#lib/components/CalendarChangesDialog.svelte";
   import QuestToast from "#lib/components/QuestToast.svelte";
   import AIAssistant from "#lib/components/AIAssistant.svelte";
@@ -92,6 +92,10 @@
     notifySettingsFromUserSettings,
     type NotifyEngine,
   } from "#lib/notify-engine.ts";
+  import {
+    clearIosScheduledNotifications,
+    refreshIosScheduledNotifications,
+  } from "#lib/ios-notify.ts";
   import {
     enterDemo,
     exitDemo,
@@ -318,6 +322,29 @@
     if (!hasCapability("notifications")) return;
     void notifyEngine?.tick(force);
   }
+
+  // iOS: no background polling, so refresh local notifications for known
+  // deadlines/tests on every open/resume and when the master switch changes.
+  let iosNotifySignature = "";
+  $effect(() => {
+    if (demo || !isIOSApp() || !$capabilities.features.notifications) {
+      iosNotifySignature = "";
+      return;
+    }
+    const pid = $personId;
+    if (!$isLoggedIn || pid == null) {
+      iosNotifySignature = "";
+      return;
+    }
+    const enabled = $userSettings.notifyEnabled !== false;
+    const signature = `${pid}:${enabled}:${$resumedAt}`;
+    if (signature === iosNotifySignature) return;
+    iosNotifySignature = signature;
+    void refreshIosScheduledNotifications(pid, {
+      enabled,
+      requestPermission: true,
+    }).catch((e) => console.warn("[iOS Notify] refresh failed", e));
+  });
 
   /**
    * Refresh the background-sync hint. Deliberately silent: this is a hint, not
@@ -727,6 +754,7 @@
       await logout();
     } catch (_) {}
     stopNotifyEngine();
+    void clearIosScheduledNotifications();
     setActiveProvider("magister");
     isLoggedIn.set(false);
     personId.set(null);
@@ -1373,6 +1401,7 @@
     }
     stopAutoSync();
     stopNotifyEngine();
+    void clearIosScheduledNotifications();
     setActiveProvider("magister");
     isLoggedIn.set(false);
     personId.set(null);

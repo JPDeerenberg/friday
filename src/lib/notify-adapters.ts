@@ -2,11 +2,11 @@
  * Notification adapters for desktop (Tauri plugin) and web (Notification API).
  *
  * The shared engine only knows this small interface. Android deliberately has
- * no adapter here: Kotlin `SyncWorker` remains its only notifier. iOS has
- * none either: the Tauri notification plugin is excluded for iOS (see the
- * `cfg(not(target_os = "ios"))` gates in Cargo.toml/lib.rs) and Safari /
- * WKWebView expose no usable `Notification` constructor, so the factory
- * below returns the unsupported adapter there and the engine skips cleanly.
+ * no adapter here: Kotlin `SyncWorker` remains its only notifier. The iOS app
+ * gets the notification plugin adapter (live notifications while the app is
+ * open; scheduled local reminders live in `ios-notify.ts`). Safari / WKWebView
+ * expose no usable `Notification` constructor, so the factory returns the
+ * unsupported adapter there and the engine skips cleanly.
  */
 
 import { isIOSApp, isIOSDevice } from "./backend.ts";
@@ -27,7 +27,7 @@ export interface NotifyShowResult {
 }
 
 export interface NotifyAdapter {
-  platform: "desktop" | "web" | "unsupported";
+  platform: "desktop" | "web" | "ios" | "unsupported";
   permission(): Promise<NotifyPermission>;
   /** Must only be called from a user gesture (Settings button). */
   request(): Promise<NotifyPermission>;
@@ -554,6 +554,105 @@ export function createDesktopAdapter(
   };
 }
 
+// ─── iOS adapter ────────────────────────────────────────────────────────────
+
+export interface IosPluginApi {
+  isPermissionGranted(): Promise<boolean | null>;
+  requestPermission(): Promise<string>;
+  sendNotification(options: Record<string, unknown>): Promise<void>;
+}
+
+export interface IosAdapterOptions {
+  plugin?: IosPluginApi;
+}
+
+export function createIosAdapter(opts: IosAdapterOptions = {}): NotifyAdapter {
+  let pluginPromise: Promise<IosPluginApi | null> | null = null;
+
+  function plugin(): Promise<IosPluginApi | null> {
+    if (opts.plugin) return Promise.resolve(opts.plugin);
+    if (!pluginPromise) {
+      pluginPromise = (async (): Promise<IosPluginApi | null> => {
+        try {
+          const mod = await import("@tauri-apps/plugin-notification");
+          const { invoke } = await import("@tauri-apps/api/core");
+          return {
+            async isPermissionGranted() {
+              return (await mod.isPermissionGranted()) === true;
+            },
+            async requestPermission() {
+              return mod.requestPermission();
+            },
+            async sendNotification(options) {
+              // Direct invoke awaits the result so failures are reported.
+              await invoke("plugin:notification|notify", { options });
+            },
+          };
+        } catch (e) {
+          console.warn("[Notify] iOS notification plugin unavailable", e);
+          return null;
+        }
+      })();
+    }
+    return pluginPromise;
+  }
+
+  return {
+    platform: "ios",
+    async permission() {
+      const api = await plugin();
+      if (!api) return "unsupported";
+      try {
+        return (await api.isPermissionGranted()) === true
+          ? "granted"
+          : "default";
+      } catch (e) {
+        console.warn("[Notify] iOS permission check failed", e);
+        return "unsupported";
+      }
+    },
+    async request() {
+      const api = await plugin();
+      if (!api) return "unsupported";
+      try {
+        const permission = await api.requestPermission();
+        return permission === "granted" ||
+          permission === "denied" ||
+          permission === "default"
+          ? permission
+          : "default";
+      } catch (e) {
+        console.warn("[Notify] iOS permission request failed", e);
+        return "unsupported";
+      }
+    },
+    async show(event) {
+      const api = await plugin();
+      if (!api) return { shown: false, reason: "unsupported" };
+      try {
+        if (!(await api.isPermissionGranted())) {
+          return { shown: false, reason: "permission" };
+        }
+        await api.sendNotification({
+          title: event.title,
+          body: event.body,
+          extra: {
+            page: event.page,
+            type: event.type,
+            ...(event.id ? { id: event.id } : {}),
+          },
+        });
+        return { shown: true };
+      } catch (e) {
+        return { shown: false, reason: "error", error: String(e) };
+      }
+    },
+    async onActivate() {
+      return () => {};
+    },
+  };
+}
+
 // ─── Factory used by the app and the API test buttons ───────────────────────
 
 export function createDefaultNotifyAdapter(
@@ -561,11 +660,11 @@ export function createDefaultNotifyAdapter(
 ): NotifyAdapter {
   if (typeof window === "undefined") return unsupportedAdapter();
   if (isAndroidTauri(host)) return unsupportedAdapter();
-  // iOS (app or Safari): no notification plugin and no Notification
-  // constructor to fall back on, so the desktop/web adapters could never
-  // show anything. Return the unsupported adapter like Android — every
-  // caller already handles it (engine skips on non-granted permission,
-  // Settings/test buttons report "unsupported" instead of pretending).
+  if (isIOSApp(host)) return createIosAdapter();
+  // iOS Safari/WKWebView has no notification plugin and no usable
+  // Notification constructor, so the desktop/web adapters could never show
+  // anything. Return the unsupported adapter like Android — every caller
+  // handles it (Settings/test buttons report "unsupported").
   if (isIOSDevice(host)) return unsupportedAdapter();
   if (isTauri(host)) return createDesktopAdapter();
   return createWebAdapter();

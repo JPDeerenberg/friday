@@ -110,9 +110,11 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # cross-platform behavior, called via UFCS since std has an inherent `lock`.
 fs4 = "1.1"
 
-# Desktop (Linux/Windows/macOS): OS keychain via keyring's `v1` feature.
+# Desktop + iOS (never Android, which keeps its Kotlin notifier): OS keychain
+# via keyring's `v1` feature and native notifications (iOS local schedules).
 [target.'cfg(not(target_os = "android"))'.dependencies]
 keyring = { version = "4.1", features = ["v1"] }
+tauri-plugin-notification = "2.8.1"
 
 # iOS: apple-native-keyring-store (pulled in by keyring above) hard-errors
 # without its `protected` feature on iOS. A direct dep unifies the feature
@@ -126,10 +128,8 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSObject", "NSString", "NSURL", "objc2-core-foundation"] }
 objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "UIActivity", "UIActivityViewController", "UIApplication", "UIPopoverPresentationController", "UIPresentationController", "UIResponder", "UIView", "UIViewController", "UIWindow"] }
 
-# Desktop-only lifecycle: native OS notifications, tray and start-at-login.
-# Kept out of Android builds (Kotlin remains the only Android notifier).
+# Desktop-only lifecycle: tray and start-at-login.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-tauri-plugin-notification = "2.8.1"
 tauri-plugin-autostart = "2.7.0"
 
 # `devtools` pulls in the optional MCP automation bridge for `tauri dev`
