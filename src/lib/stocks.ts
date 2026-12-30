@@ -424,6 +424,32 @@ export function latestCloseOnOrBefore(
     : { date: best.date, closeMicro: best.closeMicro };
 }
 
+/**
+ * Held tickers that have no usable (valid, non-stale) quote on or before
+ * `today`, sorted. Used to fetch quotes for holdings that arrived via sync
+ * after the Beurs page mounted.
+ */
+export function heldTickersNeedingQuotes(
+  heldTickers: Iterable<string>,
+  quotes: Readonly<
+    Record<string, readonly (ClosePoint & { fetchedAtMs?: number })[]>
+  >,
+  today: string,
+  nowMs: number,
+): string[] {
+  const out: string[] = [];
+  for (const ticker of new Set(heldTickers)) {
+    const series = quotes[ticker] ?? [];
+    const latest = latestCloseOnOrBefore(series, today);
+    const point = latest
+      ? series.find((candidate) => candidate.date === latest.date)
+      : undefined;
+    const usable = latest !== null && !isStaleQuote(point?.fetchedAtMs, nowMs);
+    if (!usable) out.push(ticker);
+  }
+  return out.sort();
+}
+
 // ---------------------------------------------------------------- portfolio reads
 
 function lotsOf(state: PortfolioState, ticker: string): StockLot[] {

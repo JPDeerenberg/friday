@@ -8,6 +8,7 @@ import {
   eligibleSellQtyMicro,
   emptyPortfolio,
   heldQtyMicro,
+  heldTickersNeedingQuotes,
   isStaleQuote,
   isValidQuoteDate,
   isWhitelistedTicker,
@@ -515,6 +516,35 @@ describe("position summaries and equity", () => {
     const [summary] = positionSummaries(s, { ASML: euro(75) });
     assert.equal(summary.pnlMicro, euro(-250));
     assert.equal(summary.pnlBps, -2500);
+  });
+});
+
+describe("heldTickersNeedingQuotes", () => {
+  it("returns held tickers with no valid or only stale quotes, sorted", () => {
+    const nowMs = 1_000_000_000;
+    const quotes = {
+      ASML: [
+        { date: DAY1, closeMicro: euro(100), fetchedAtMs: nowMs },
+        { date: "2026-12-12", closeMicro: euro(110), fetchedAtMs: nowMs },
+      ],
+      SHEL: [
+        {
+          date: DAY1,
+          closeMicro: euro(30),
+          fetchedAtMs: nowMs - STALE_QUOTE_MS - 1,
+        },
+      ],
+    };
+    assert.deepEqual(
+      heldTickersNeedingQuotes(
+        ["SHEL", "ASML", "ING", "ASML"],
+        quotes,
+        DAY2,
+        nowMs,
+      ),
+      ["ING", "SHEL"],
+    );
+    assert.deepEqual(heldTickersNeedingQuotes([], quotes, DAY2, nowMs), []);
   });
 });
 

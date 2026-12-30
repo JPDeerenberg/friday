@@ -26,6 +26,7 @@
     MICRO_PER_SHARE,
     STOCK_WHITELIST,
     emptyPortfolio,
+    heldTickersNeedingQuotes,
     isStaleQuote,
     isValidQuoteDate,
     latestCloseOnOrBefore,
@@ -44,6 +45,7 @@
     stockPortfolio,
     type StockTradeError,
   } from "#lib/stocks-store.ts";
+  import { SYNC_DB_KEY } from "#lib/sync-types.ts";
 
   const STOCKS_KEY = "friday_stocks_v1";
   const BEURS_DISCLAIMER =
@@ -500,8 +502,36 @@
     }
   }
 
+  /** Held tickers that still lack a usable local quote (fetch after sync). */
+  function heldTickersMissingQuotes(): string[] {
+    return heldTickersNeedingQuotes(
+      portfolio.lots.map((lot) => lot.ticker),
+      stocks.quotes,
+      localTodayKey(),
+      Date.now(),
+    );
+  }
+
+  // Sync can deliver remote trades after mount (debounced startup sync);
+  // fetch quotes for newly held tickers without depending on stocks.quotes.
+  const heldTickerKey = $derived(
+    [...new Set(portfolio.lots.map((lot) => lot.ticker))].sort().join(","),
+  );
+  $effect(() => {
+    if (!heldTickerKey || !$userSettings.gamesEnabled) return;
+    if (untrack(heldTickersMissingQuotes).length > 0) {
+      void refreshLiveQuotes();
+    }
+  });
+
   onMount(() => {
     if ($userSettings.gamesEnabled) void refreshLiveQuotes();
+    const onSync = () => {
+      if (!$userSettings.gamesEnabled) return;
+      if (heldTickersMissingQuotes().length > 0) void refreshLiveQuotes();
+    };
+    window.addEventListener(SYNC_DB_KEY, onSync);
+    return () => window.removeEventListener(SYNC_DB_KEY, onSync);
   });
 
   const latestPrices = $derived.by(() => {
