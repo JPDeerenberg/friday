@@ -83,6 +83,23 @@ class DndScheduleTest {
     }
 
     @Test
+    fun syncInShortGapKeepsBlockActive() {
+        val aStart = at(2026, 12, 7, 8, 30)
+        val aEnd = at(2026, 12, 7, 9, 20)
+        val bStart = at(2026, 12, 7, 9, 25) // 5 min gap <= max(5, lead 2)
+        val bEnd = at(2026, 12, 7, 10, 15)
+        val events = listOf(lesson(aStart, aEnd), lesson(bStart, bEnd))
+        val nowInGap = at(2026, 12, 7, 9, 22)
+        val blocks = DndSchedule.computeSchedule(events, nowInGap, 2, false)
+        assertEquals(1, blocks.size)
+        assertEquals(aStart - 2 * min, blocks[0].startMs)
+        assertEquals(bEnd, blocks[0].endMs)
+        assertTrue(DndSchedule.isActive(blocks, nowInGap))
+        assertTrue(DndSchedule.activeBlock(blocks, nowInGap) != null)
+        assertEquals(bEnd, DndSchedule.nextChangeAt(blocks, nowInGap))
+    }
+
+    @Test
     fun overlappingEventsMerge() {
         val aStart = at(2026, 12, 7, 8, 30)
         val aEnd = at(2026, 12, 7, 10, 0)

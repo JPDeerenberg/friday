@@ -37,7 +37,6 @@ object DndSchedule {
                     !e.fridaySync &&
                     !e.allDay &&
                     e.endMs > e.startMs &&
-                    e.endMs > nowMs &&
                     (e.hasLessonHour || includeOtherEvents)
             }
             .map { it.startMs to it.endMs }
@@ -60,7 +59,11 @@ object DndSchedule {
         merged.add(DndBlock(curStart, curEnd))
 
         val shift = lead.toLong() * MINUTE_MS
-        return merged.map { DndBlock(it.startMs - shift, it.endMs) }
+        // Merge from all events first (so a sync in a short gap keeps the
+        // combined block active), then drop blocks that already ended.
+        return merged
+            .map { DndBlock(it.startMs - shift, it.endMs) }
+            .filter { it.endMs > nowMs }
     }
 
     /** True when `nowMs` is inside a block (start inclusive, end exclusive). */

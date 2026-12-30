@@ -366,8 +366,8 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
                     context,
                     NotificationHelper.TYPE_MESSAGE,
                     "msg:${msg.id}",
-                    "Nieuw bericht",
-                    "${msg.senderName}: ${msg.subject}",
+                    NotifyCore.messageNotificationTitle(1),
+                    NotifyCore.messageNotificationBody(1, msg.senderName, msg.subject),
                     extra,
                 )
             }
@@ -376,8 +376,12 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
                 NotificationHelper.showGroupSummary(
                     context,
                     NotificationHelper.TYPE_MESSAGE,
-                    "${changes.newMessages.size} nieuwe berichten",
-                    "Van: ${first.senderName} en ${changes.newMessages.size - 1} andere(n)",
+                    NotifyCore.messageNotificationTitle(changes.newMessages.size),
+                    NotifyCore.messageNotificationBody(
+                        changes.newMessages.size,
+                        first.senderName,
+                        first.subject,
+                    ),
                 )
             }
         }
@@ -393,7 +397,7 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
                     context,
                     NotificationHelper.TYPE_GRADE,
                     "grade:${grade.key}",
-                    "Nieuw cijfer",
+                    NotifyCore.gradeNotificationTitle(1),
                     NotifyCore.gradeNotificationMessage(reveal, grade.courseName, grade.grade),
                     extra,
                 )
@@ -403,7 +407,7 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
                 NotificationHelper.showGroupSummary(
                     context,
                     NotificationHelper.TYPE_GRADE,
-                    "${changes.newGrades.size} nieuwe cijfers",
+                    NotifyCore.gradeNotificationTitle(changes.newGrades.size),
                     NotifyCore.gradeNotificationMessage(
                         reveal,
                         first.courseName,
@@ -417,8 +421,8 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
         // Deadline Reminders: show every item, record only the ones posted.
         if (changes.upcomingDeadlines.isNotEmpty() &&
             SyncStateManager.isNotificationEnabled(context, "deadlines")) {
+            val now = System.currentTimeMillis()
             for (deadline in changes.upcomingDeadlines) {
-                val timeLeft = formatTimeUntil(deadline.deadline)
                 val extra = JSONObject()
                     .put("assignmentId", deadline.id.toString())
                     .toString()
@@ -426,7 +430,7 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
                     context,
                     NotificationHelper.TYPE_DEADLINE,
                     "deadline:${deadline.id}",
-                    "Deadline over $timeLeft",
+                    NotifyCore.deadlineNotificationTitle(deadline.deadline, now),
                     deadline.title,
                     extra,
                 )
@@ -474,24 +478,6 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
         return shownDeadlines
     }
     
-    private fun formatTimeUntil(deadline: String): String {
-        try {
-            val deadlineFormat = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US)
-            val deadlineTime = deadlineFormat.parse(deadline)?.time ?: return "binnenkort"
-            val now = System.currentTimeMillis()
-            val diffMs = deadlineTime - now
-            val diffHours = diffMs / (1000 * 60 * 60)
-            
-            return when {
-                diffHours < 1 -> "minder dan 1 uur"
-                diffHours < 24 -> "${diffHours.toInt()} uur"
-                else -> "${(diffHours / 24).toInt()} dag(en)"
-            }
-        } catch (e: Exception) {
-            return "binnenkort"
-        }
-    }
-
     companion object {
         private val syncLock = java.util.concurrent.locks.ReentrantLock()
         const val KEY_TRIGGER = "sync_trigger"

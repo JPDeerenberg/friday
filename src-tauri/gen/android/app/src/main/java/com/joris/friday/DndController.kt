@@ -31,7 +31,13 @@ object DndController {
     const val ACTION_DND_RECONCILE = "com.joris.friday.DND_RECONCILE"
     const val REQUEST_CODE = 71000
     private const val LEGACY_REQUEST_CODE_BASE = 70000
-    private const val LEGACY_REQUEST_CODE_COUNT = 40
+    private const val LEGACY_REQUEST_CODE_COUNT = 400
+    private const val LEGACY_DND_PREFS = "friday_dnd_prefs"
+    private const val LEGACY_FLAG = "dnd_set_by_friday"
+    private const val KEY_LEGACY_PREFS_MIGRATED = "dndLegacyPrefsMigrated"
+
+    @Volatile
+    private var legacyAlarmsScanned = false
 
     const val KEY_LESSONS = "dndLessons"
     const val KEY_RULE_ID = "dndRuleId"
@@ -62,7 +68,8 @@ object DndController {
     @JvmStatic
     @Synchronized
     fun reconcile(context: Context) {
-        val prefs = SyncPrefs.read(context)
+        var prefs = SyncPrefs.read(context)
+        prefs = migrateLegacyPrefs(context, prefs)
         if (!prefs.optBoolean("notifyAutoDnd", false)) {
             turnOff(context, prefs)
             cancelLegacyAlarms(context)
@@ -85,7 +92,7 @@ object DndController {
         }
         val blocks = DndSchedule.computeSchedule(events, now, lead, includeOther)
         val current = DndSchedule.activeBlock(blocks, now)
-        if (current != null) {
+        val active = if (current != null) {
             applyOn(context, prefs, current.startMs)
         } else {
             applyOff(context, prefs)
@@ -94,10 +101,10 @@ object DndController {
         val nextOn = DndSchedule.nextOnAt(blocks, now)
         cancelLegacyAlarms(context)
         scheduleAlarm(context, nextChange)
-        writeStatus(context, current != null, nextOn ?: 0L, nextChange ?: 0L)
+        writeStatus(context, active, nextOn ?: 0L, nextChange ?: 0L)
         Log.d(
             TAG,
-            "reconcile: blocks=${blocks.size} active=${current != null} nextChange=${nextChange?.let(::formatTime) ?: "-"}",
+            "reconcile: blocks=${blocks.size} active=$active nextChange=${nextChange?.let(::formatTime) ?: "-"}",
         )
     }
 
@@ -144,14 +151,37 @@ object DndController {
     @JvmStatic
     fun statusJson(context: Context): String {
         val prefs = SyncPrefs.read(context)
+        val enabled = prefs.optBoolean("notifyAutoDnd", false)
+        val active = deriveActive(context, prefs, enabled)
         return JSONObject()
-            .put("enabled", prefs.optBoolean("notifyAutoDnd", false))
-            .put("active", prefs.optBoolean(KEY_CURRENTLY_ACTIVE, false))
+            .put("enabled", enabled)
+            .put("active", active)
             .put("nextOnAt", prefs.optLong(KEY_NEXT_ON_AT, 0L))
             .put("nextChangeAt", prefs.optLong(KEY_NEXT_CHANGE_AT, 0L))
             .put("leadMinutes", prefs.optInt(KEY_LEAD_MINUTES, DEFAULT_LEAD_MINUTES))
             .put("includeOtherEvents", prefs.optBoolean(KEY_INCLUDE_OTHER, false))
             .toString()
+    }
+
+    /** Report active only when Friday really controls DND right now. */
+    private fun deriveActive(context: Context, prefs: JSONObject, enabled: Boolean): Boolean {
+        if (!enabled) return false
+        if (!NotificationHelper.hasDndAccess(context)) return false
+        val stored = prefs.optBoolean(KEY_CURRENTLY_ACTIVE, false)
+        if (!stored) return false
+        return try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rules = nm.automaticZenRules
+                val storedId = prefs.optString(KEY_RULE_ID, "")
+                val rule = rules[storedId] ?: rules.values.firstOrNull { it.name == RULE_NAME }
+                rule != null && rule.isEnabled
+            } else {
+                nm.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_PRIORITY
+            }
+        } catch (e: Exception) {
+            false
+        }
     }
 
     /** Parse cached Magister calendar JSON into pure DND events (JVM-testable). */
@@ -187,59 +217,43 @@ object DndController {
         return out
     }
 
-    fun parseMagisterDate(dateStr: String): Long? {
-        if (dateStr.isBlank()) return null
-        try {
-            var s = dateStr.replace(Regex("\\.\\d+"), "")
-            s = s.replace("Z", "+0000")
-            val colonIdx = s.lastIndexOf(":")
-            if (colonIdx > s.length - 4 && (s.contains("+") || s.contains("-")) && s.indexOf('T') > -1) {
-                s = s.substring(0, colonIdx) + s.substring(colonIdx + 1)
-            }
-            val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
-            return format.parse(s)?.time
-        } catch (e: Exception) {
-            try {
-                val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
-                return format.parse(dateStr)?.time
-            } catch (ex: Exception) {
-                return null
-            }
-        }
-    }
+    fun parseMagisterDate(dateStr: String): Long? = NotifyCore.parseMagisterDate(dateStr)
 
     // ── State application ────────────────────────────────────────────────
 
-    private fun applyOn(context: Context, prefs: JSONObject, blockStartMs: Long) {
+    private fun applyOn(context: Context, prefs: JSONObject, blockStartMs: Long): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            applyOnRule(context, prefs, blockStartMs)
-            return
+            return applyOnRule(context, prefs, blockStartMs)
         }
-        if (!NotificationHelper.hasDndAccess(context)) return
+        if (!NotificationHelper.hasDndAccess(context)) return false
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        try {
+        return try {
             val current = nm.currentInterruptionFilter
             if (current == NotificationManager.INTERRUPTION_FILTER_ALL) {
                 nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
                 SyncPrefs.merge(context, JSONObject().put(KEY_ACTIVE_LEGACY, true))
+                true
             } else if (current == NotificationManager.INTERRUPTION_FILTER_PRIORITY) {
                 // Already DND: only keep ownership if Friday turned it on.
-                if (!prefs.optBoolean(KEY_ACTIVE_LEGACY, false)) {
-                    Log.d(TAG, "DND already on by user — not claiming ownership")
-                }
+                val owned = prefs.optBoolean(KEY_ACTIVE_LEGACY, false)
+                if (!owned) Log.d(TAG, "DND already on by user — not claiming ownership")
+                owned
+            } else {
+                false
             }
         } catch (e: Exception) {
             Log.w(TAG, "Could not enable DND (legacy)", e)
+            false
         }
     }
 
-    private fun applyOff(context: Context, prefs: JSONObject) {
+    private fun applyOff(context: Context, prefs: JSONObject): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             applyOffRule(context, prefs)
-            return
+            return false
         }
-        if (!prefs.optBoolean(KEY_ACTIVE_LEGACY, false)) return
-        if (!NotificationHelper.hasDndAccess(context)) return
+        if (!prefs.optBoolean(KEY_ACTIVE_LEGACY, false)) return false
+        if (!NotificationHelper.hasDndAccess(context)) return false
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         try {
             if (nm.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_PRIORITY) {
@@ -250,16 +264,17 @@ object DndController {
         } finally {
             SyncPrefs.merge(context, JSONObject().put(KEY_ACTIVE_LEGACY, false))
         }
+        return false
     }
 
-    private fun applyOnRule(context: Context, prefs: JSONObject, blockStartMs: Long) {
+    private fun applyOnRule(context: Context, prefs: JSONObject, blockStartMs: Long): Boolean {
         if (!NotificationHelper.hasDndAccess(context)) {
             Log.w(TAG, "DND access not granted — cannot enable rule")
-            return
+            return false
         }
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        try {
-            val (id, rule) = ensureRule(context, nm, prefs) ?: return
+        return try {
+            val (id, rule) = ensureRule(context, nm, prefs) ?: return false
             if (!rule.isEnabled) {
                 val disabledFor = prefs.optLong(KEY_USER_DISABLED_BLOCK, 0L)
                 val activeStart = prefs.optLong(KEY_ACTIVE_BLOCK_START, 0L)
@@ -272,10 +287,10 @@ object DndController {
                             JSONObject().put(KEY_USER_DISABLED_BLOCK, blockStartMs),
                         )
                     }
-                    return
+                    return false
                 }
                 rule.setEnabled(true)
-                nm.updateAutomaticZenRule(id, rule)
+                if (!nm.updateAutomaticZenRule(id, rule)) return false
             }
             setRuleState(nm, id, true)
             val patch = JSONObject().put(KEY_ACTIVE_BLOCK_START, blockStartMs)
@@ -283,8 +298,10 @@ object DndController {
                 patch.put(KEY_USER_DISABLED_BLOCK, 0L)
             }
             SyncPrefs.merge(context, patch)
+            true
         } catch (e: Exception) {
             Log.w(TAG, "Could not activate DND rule", e)
+            false
         }
     }
 
@@ -301,16 +318,50 @@ object DndController {
 
     private fun turnOff(context: Context, prefs: JSONObject) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            applyOffRule(context, prefs)
+            if (NotificationHelper.hasDndAccess(context)) {
+                try {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    val id = findRuleId(context, nm, prefs)
+                    if (id != null) nm.removeAutomaticZenRule(id)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not remove DND rule", e)
+                }
+            }
             SyncPrefs.merge(
                 context,
                 JSONObject()
+                    .put(KEY_RULE_ID, "")
                     .put(KEY_ACTIVE_BLOCK_START, 0L)
-                    .put(KEY_USER_DISABLED_BLOCK, 0L),
+                    .put(KEY_USER_DISABLED_BLOCK, 0L)
+                    .put(KEY_CURRENTLY_ACTIVE, false),
             )
         } else {
             applyOff(context, prefs)
         }
+    }
+
+    /**
+     * Old builds stored DND ownership in SharedPreferences. Migrate that flag
+     * once (API 24-28) into SyncPrefs, clear the old prefs, and never read them
+     * again. If the old build had DND on, the caller's applyOff/turnOff can now
+     * switch it off once.
+     */
+    private fun migrateLegacyPrefs(context: Context, prefs: JSONObject): JSONObject {
+        if (prefs.optBoolean(KEY_LEGACY_PREFS_MIGRATED, false)) return prefs
+        val patch = JSONObject().put(KEY_LEGACY_PREFS_MIGRATED, true)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            try {
+                val old = context.getSharedPreferences(LEGACY_DND_PREFS, Context.MODE_PRIVATE)
+                val oldOwned = old.getBoolean(LEGACY_FLAG, false)
+                if (oldOwned && !prefs.optBoolean(KEY_ACTIVE_LEGACY, false)) {
+                    patch.put(KEY_ACTIVE_LEGACY, true)
+                }
+                old.edit().clear().apply()
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not migrate legacy DND preferences", e)
+            }
+        }
+        return SyncPrefs.merge(context, patch)
     }
 
     private fun ensureRule(
@@ -411,6 +462,8 @@ object DndController {
 
     /** Cancel alarms armed by older builds (ON/OFF/SAFETY per block). */
     private fun cancelLegacyAlarms(context: Context) {
+        if (legacyAlarmsScanned) return
+        legacyAlarmsScanned = true
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         for (code in LEGACY_REQUEST_CODE_BASE until LEGACY_REQUEST_CODE_BASE + LEGACY_REQUEST_CODE_COUNT) {
             for (action in listOf(

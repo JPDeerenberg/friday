@@ -595,50 +595,15 @@ object SyncStateManager {
         saveState(context, newState)
     }
     
-    private fun detectNewMessages(previous: JSONArray?, current: JSONArray): List<MessageInfo> {
-        if (current.length() == 0) return emptyList()
-        if (previous == null) {
-            Log.d("SyncStateManager", "detectNewMessages: first sync, no previous state - skipping notifications")
-            return emptyList()
+    private fun detectNewMessages(previous: JSONArray?, current: JSONArray): List<MessageInfo> =
+        NotifyCore.detectNewMessages(previous, current).map {
+            MessageInfo(
+                id = it.id,
+                subject = it.subject,
+                senderName = it.senderName,
+                timestamp = it.timestamp,
+            )
         }
-        val previousIds = mutableSetOf<Long>()
-        for (i in 0 until previous.length()) {
-            previous.getJSONObject(i).optLong("id").takeIf { id -> id > 0 }?.let { id -> previousIds.add(id) }
-        }
-        val newMessages = mutableListOf<MessageInfo>()
-        for (i in 0 until current.length()) {
-            val msg = current.getJSONObject(i)
-            val id = msg.optLong("id")
-            if (id > 0 && id !in previousIds) {
-                newMessages.add(MessageInfo(
-                    id = id,
-                    subject = msg.optString("onderwerp", ""),
-                    senderName = extractSenderName(msg),
-                    timestamp = msg.optString("verzondenOp", msg.optString("datum", ""))
-                ))
-            }
-        }
-        return newMessages
-    }
-    
-    private fun extractSenderName(message: JSONObject): String {
-        val van = message.optJSONObject("van")
-        if (van != null) {
-            return van.optString("achternaam", "").let { lastName ->
-                val firstName = van.optString("voornaam", "")
-                if (lastName.isNotEmpty()) {
-                    if (firstName.isNotEmpty()) "$firstName $lastName" else lastName
-                } else {
-                    van.optString("naam", "Onbekend")
-                }
-            }
-        }
-        val afzender = message.optJSONObject("afzender")
-        if (afzender != null) {
-            return afzender.optString("naam", "Onbekend")
-        }
-        return message.optString("afzenderNaam", "Onbekend")
-    }
     
     private fun extractCourseName(grade: JSONObject): String {
         val vak = grade.optJSONObject("Vak")
@@ -648,68 +613,15 @@ object SyncStateManager {
         return grade.optString("vakNaam", "")
     }
     
-    /**
-     * Detect assignment changes.
-     *
-     * Two cases produce notifications:
-     *  1. A truly *new* assignment ID (not seen before) → fire once.
-     *  2. An existing assignment whose deadline is within the next 24 h
-     *     AND we have not already sent a deadline notification for it.
-     *     The notification is remembered in notified_deadlines.json for 7 days
-     *     so it won't re-fire on every subsequent sync.
-     */
     private fun detectAssignmentChanges(
         previous: JSONArray?,
         current: JSONArray,
         notified: Map<String, Long>,
         now: Long,
-    ): List<DeadlineInfo> {
-        if (current.length() == 0) return emptyList()
-        if (previous == null) return emptyList()
-
-        val changes = mutableListOf<DeadlineInfo>()
-        val oneDayMs = 24 * 60 * 60 * 1000L
-        val previousIds = mutableSetOf<Long>()
-        for (i in 0 until previous.length()) {
-            previous.getJSONObject(i).optLong("Id").takeIf { id -> id > 0 }?.let { id -> previousIds.add(id) }
+    ): List<DeadlineInfo> =
+        NotifyCore.detectDeadlineChanges(previous, current, notified, now).map {
+            DeadlineInfo(id = it.id, title = it.title, deadline = it.deadline)
         }
-
-        for (i in 0 until current.length()) {
-            val assignment = current.getJSONObject(i)
-            val id = assignment.optLong("Id")
-            val deadline = assignment.optString("InleverenVoor", "")
-
-            // 1. Detect NEW assignments (never seen before)
-            if (id > 0 && id !in previousIds) {
-                changes.add(DeadlineInfo(
-                    id = id,
-                    title = "Nieuwe opdracht: " + assignment.optString("Titel", "Opdracht"),
-                    deadline = deadline
-                ))
-                continue // Don't add twice
-            }
-
-            // 2. Detect UPCOMING deadlines (within 24h) that we haven't notified about yet.
-            if (id > 0 && deadline.isNotEmpty()) {
-                try {
-                    val deadlineMs = parseMagisterDate(deadline) ?: continue
-                    if (deadlineMs > now && deadlineMs <= now + oneDayMs) {
-                        val key = id.toString()
-                        if (!notified.containsKey(key)) {
-                            changes.add(DeadlineInfo(
-                                id = id,
-                                title = "Deadline nabij: " + assignment.optString("Titel", "Opdracht"),
-                                deadline = deadline
-                            ))
-                        }
-                    }
-                } catch (e: Exception) {
-                    // Skip malformed dates
-                }
-            }
-        }
-        return changes
-    }
     
     /**
      * Agenda changes since the previous sync: cancelled, moved, other room or
@@ -797,25 +709,8 @@ object SyncStateManager {
         return minOf(score, 100)
     }
 
-    private fun parseMagisterDate(dateStr: String): Long? {
-        try {
-            var s = dateStr.replace(Regex("\\.\\d+"), "")
-            s = s.replace("Z", "+0000")
-            val colonIdx = s.lastIndexOf(":")
-            if (colonIdx > s.length - 4 && (s.contains("+") || s.contains("-")) && s.indexOf('T') > -1) {
-                s = s.substring(0, colonIdx) + s.substring(colonIdx + 1)
-            }
-            val format = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", java.util.Locale.US)
-            return format.parse(s)?.time
-        } catch (e: Exception) {
-            try {
-                val format = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US)
-                return format.parse(dateStr)?.time
-            } catch (ex: Exception) {
-                return null
-            }
-        }
-    }
+    private fun parseMagisterDate(dateStr: String): Long? =
+        NotifyCore.parseMagisterDate(dateStr)
     
     /**
      * Clear the cached state (force full re-check on next sync)
