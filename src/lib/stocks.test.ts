@@ -520,29 +520,37 @@ describe("position summaries and equity", () => {
 });
 
 describe("heldTickersNeedingQuotes", () => {
-  it("returns held tickers with no valid or only stale quotes, sorted", () => {
+  it("returns held tickers with no valid, unstamped, or only stale quotes, sorted", () => {
     const nowMs = 1_000_000_000;
+    const fresh = nowMs;
+    const stale = nowMs - STALE_QUOTE_MS - 1;
     const quotes = {
       ASML: [
-        { date: DAY1, closeMicro: euro(100), fetchedAtMs: nowMs },
-        { date: "2026-12-12", closeMicro: euro(110), fetchedAtMs: nowMs },
+        { date: DAY1, closeMicro: euro(100), fetchedAtMs: fresh },
+        { date: "2026-12-12", closeMicro: euro(110), fetchedAtMs: fresh },
       ],
-      SHEL: [
-        {
-          date: DAY1,
-          closeMicro: euro(30),
-          fetchedAtMs: nowMs - STALE_QUOTE_MS - 1,
-        },
+      SHEL: [{ date: DAY1, closeMicro: euro(30), fetchedAtMs: stale }],
+      // Legacy quote without a fetch stamp cannot be judged fresh.
+      UNA: [{ date: DAY1, closeMicro: euro(20) }],
+      // Later duplicate date wins: stale after fresh -> needs a refetch.
+      KPN: [
+        { date: DAY1, closeMicro: euro(5), fetchedAtMs: fresh },
+        { date: DAY1, closeMicro: euro(5), fetchedAtMs: stale },
+      ],
+      // Later duplicate date wins: fresh after stale -> usable.
+      ING: [
+        { date: DAY1, closeMicro: euro(15), fetchedAtMs: stale },
+        { date: DAY1, closeMicro: euro(15), fetchedAtMs: fresh },
       ],
     };
     assert.deepEqual(
       heldTickersNeedingQuotes(
-        ["SHEL", "ASML", "ING", "ASML"],
+        ["SHEL", "ASML", "ING", "UNA", "KPN", "AD", "ASML"],
         quotes,
         DAY2,
         nowMs,
       ),
-      ["ING", "SHEL"],
+      ["AD", "KPN", "SHEL", "UNA"],
     );
     assert.deepEqual(heldTickersNeedingQuotes([], quotes, DAY2, nowMs), []);
   });

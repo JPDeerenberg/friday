@@ -460,6 +460,7 @@
   // Play-money wallet only: refreshing quotes never touches XP or cash.
 
   let quotesRefreshing = $state(false);
+  let quotesRefreshPending = false;
   let quotesUpdatedAtMs = $state<number | null>(null);
   let quotesNotice = $state<string | null>(null);
 
@@ -482,7 +483,10 @@
   }
 
   async function refreshLiveQuotes(): Promise<void> {
-    if (quotesRefreshing) return;
+    if (quotesRefreshing) {
+      quotesRefreshPending = true;
+      return;
+    }
     quotesRefreshing = true;
     quotesNotice = null;
     try {
@@ -499,6 +503,10 @@
       stockMessage = `Koersen bijgewerkt (${live.length} ${live.length === 1 ? "aandeel" : "aandelen"}).`;
     } finally {
       quotesRefreshing = false;
+      if (quotesRefreshPending) {
+        quotesRefreshPending = false;
+        void refreshLiveQuotes();
+      }
     }
   }
 
@@ -518,10 +526,12 @@
     [...new Set(portfolio.lots.map((lot) => lot.ticker))].sort().join(","),
   );
   $effect(() => {
-    if (!heldTickerKey || !$userSettings.gamesEnabled) return;
-    if (untrack(heldTickersMissingQuotes).length > 0) {
-      void refreshLiveQuotes();
-    }
+    const heldKey = heldTickerKey;
+    const enabled = $userSettings.gamesEnabled;
+    if (!heldKey || !enabled) return;
+    untrack(() => {
+      if (heldTickersMissingQuotes().length > 0) void refreshLiveQuotes();
+    });
   });
 
   onMount(() => {

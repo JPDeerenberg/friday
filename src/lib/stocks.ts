@@ -441,10 +441,20 @@ export function heldTickersNeedingQuotes(
   for (const ticker of new Set(heldTickers)) {
     const series = quotes[ticker] ?? [];
     const latest = latestCloseOnOrBefore(series, today);
-    const point = latest
-      ? series.find((candidate) => candidate.date === latest.date)
-      : undefined;
-    const usable = latest !== null && !isStaleQuote(point?.fetchedAtMs, nowMs);
+    // Later duplicate date wins, matching latestCloseOnOrBefore.
+    let point: (ClosePoint & { fetchedAtMs?: number }) | undefined;
+    if (latest) {
+      for (const candidate of series) {
+        if (candidate && candidate.date === latest.date) point = candidate;
+      }
+    }
+    const fetchedAtMs = point?.fetchedAtMs;
+    // A quote without a fetch stamp cannot be judged fresh; refetch it.
+    const usable =
+      latest !== null &&
+      typeof fetchedAtMs === "number" &&
+      Number.isFinite(fetchedAtMs) &&
+      !isStaleQuote(fetchedAtMs, nowMs);
     if (!usable) out.push(ticker);
   }
   return out.sort();
