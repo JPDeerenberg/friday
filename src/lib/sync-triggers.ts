@@ -142,10 +142,8 @@ function safeLocalStorage(): Storage | null {
   return null;
 }
 
-function markChanged(_source: string): void {
+function armChangeDebounce(): void {
   if (!active || suppressDepth > 0) return;
-  changeSeq += 1;
-  pendingChanges = true;
   const nowMs = now();
   if (backoffUntil > nowMs) {
     clearDebounce();
@@ -163,6 +161,16 @@ function markChanged(_source: string): void {
   );
 }
 
+function markChanged(_source: string): void {
+  if (!active || suppressDepth > 0) return;
+  changeSeq += 1;
+  pendingChanges = true;
+  // A change during an in-flight run is re-armed by runNow once it finishes;
+  // arming now would only fire while `running` and be dropped.
+  if (running) return;
+  armChangeDebounce();
+}
+
 function armRetry(delayMs: number): void {
   clearRetry();
   retryTimer = setTimeout(
@@ -178,12 +186,15 @@ function handleFailure(delayMs: number | null): void {
   if (!active) return;
   failureDuringRun = true;
   clearDebounce();
-  pendingChanges = true;
   if (delayMs == null) {
+    // Non-retryable (unreadable remote, wrong password, too large): do not
+    // leave a permanent pending flag that focus/hidden would retry forever.
+    pendingChanges = false;
     backoffUntil = 0;
     clearRetry();
     return;
   }
+  pendingChanges = true;
   failures += 1;
   backoffUntil = now() + delayMs;
   armRetry(delayMs);
@@ -208,6 +219,7 @@ async function runNow(reason: SyncTriggerReason): Promise<void> {
   triggerHistory.push({ reason, at: startedAt });
   if (triggerHistory.length > 20) triggerHistory.shift();
   const seqAtStart = changeSeq;
+  let succeeded = false;
   try {
     await active.options.run(reason);
     if (!failureDuringRun) {
@@ -215,12 +227,16 @@ async function runNow(reason: SyncTriggerReason): Promise<void> {
       backoffUntil = 0;
       clearRetry();
       if (changeSeq === seqAtStart) pendingChanges = false;
+      succeeded = true;
     }
   } catch (err) {
     handleFailure(failureDelay(err));
   } finally {
     if (active) lastRunAt = now();
     running = false;
+    if (active && succeeded && (pendingChanges || changeSeq !== seqAtStart)) {
+      armChangeDebounce();
+    }
   }
 }
 
@@ -300,16 +316,29 @@ export function getSyncTriggerHistory(): readonly SyncTriggerRecord[] {
   return triggerHistory;
 }
 
+function serializeStoreValue(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
+}
+
 function watchStore<T>(
   store: { subscribe(fn: (value: T) => void): () => void },
   onChange: (value: T) => void,
 ): () => void {
   let first = true;
+  let last: string | undefined;
   return store.subscribe((value) => {
+    const serialized = serializeStoreValue(value);
     if (first) {
       first = false;
+      last = serialized;
       return;
     }
+    if (serialized !== undefined && serialized === last) return;
+    last = serialized;
     onChange(value);
   });
 }
