@@ -1,0 +1,1 @@
+export{t as component,i as universal}from"../chunks/CBHW11s5.js";

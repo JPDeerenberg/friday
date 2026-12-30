@@ -1,1 +1,0 @@
-import{mi as e}from"./DP8Ak6W7.js";async function t(t,n){await e(`plugin:opener|open_url`,{url:t,with:n})}export{t};

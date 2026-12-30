@@ -1,1 +1,0 @@
-export{n as getCurrent,r as onOpenUrl}from"./CJNv2R6i.js";
