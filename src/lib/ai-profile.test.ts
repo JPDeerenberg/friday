@@ -76,6 +76,25 @@ test("compact layout uses lite budgets whatever the AI mode", () => {
   assert.strictEqual(profileForLayout(full, "full").maxTokens, 8192);
 });
 
+test("groq host match is exact and safe against substring hosts", () => {
+  assert.strictEqual(
+    toolLayout("openai", "https://api.groq.com/openai/v1", "standard"),
+    "compact",
+  );
+  assert.strictEqual(
+    toolLayout("openai", "api.groq.com/openai/v1", "standard"),
+    "compact",
+  );
+  assert.strictEqual(
+    toolLayout("openai", "https://evil.com/api.groq.com/openai/v1", "standard"),
+    "full",
+  );
+  assert.strictEqual(
+    toolLayout("openai", "https://api.groq.com.evil.com/v1", "standard"),
+    "full",
+  );
+});
+
 test("mini models are no longer downgraded automatically", () => {
   assert.strictEqual(
     pickProfile("openai", "gpt-4.1-mini", "auto").name,

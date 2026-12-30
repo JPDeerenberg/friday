@@ -95,15 +95,29 @@ export function downgrade(profile: AiProfile): AiProfile {
  * Prompt/tool layout for a request. Groq (provider or host) and `lite`
  * always use the compact layers, even when the user picked AI mode `full`.
  */
+function baseUrlHost(baseUrl: string | null | undefined): string {
+  const raw = (baseUrl ?? "").trim().toLowerCase();
+  if (!raw) return "";
+  try {
+    return new URL(raw).hostname;
+  } catch {
+    try {
+      return new URL(`https://${raw}`).hostname;
+    } catch {
+      return "";
+    }
+  }
+}
+
 export function toolLayout(
   provider: string,
   baseUrl: string | null | undefined,
   profileName: string,
 ): PromptLayout {
-  const host = (baseUrl ?? "").toLowerCase();
+  const host = baseUrlHost(baseUrl);
   if (
     provider.toLowerCase() === "groq" ||
-    host.includes("api.groq.com") ||
+    host === "api.groq.com" ||
     profileName.toLowerCase() === "lite"
   ) {
     return "compact";
