@@ -5,5 +5,6 @@
     "strict": true
   },
   "include": ["src", "vite.config.js"],
-  "exclude": ["src/service-worker.js"]
+  "exclude": ["src/service-worker.js"],
+  "contentMappers": [{ "package": "@sveltejs/ts-content-mapper" }]
 }
