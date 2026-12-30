@@ -17,6 +17,10 @@ const SH_RAW = readFileSync(
   new URL("./sso-helper/friday-sso-login.sh", import.meta.url),
   "utf8",
 );
+const COMMAND_RAW = readFileSync(
+  new URL("./sso-helper/friday-sso-login.command", import.meta.url),
+  "utf8",
+);
 const REALISTIC_URL =
   "https://accounts.magister.net/connect/authorize" +
   "?client_id=M6LOAPP" +
@@ -287,12 +291,30 @@ test("buildMagisterSsoHelperScript vult alleen de loginregel in", () => {
     sh.includes("TESTMODUS: de code hieronder kan niet gebruikt worden"),
   );
 
+  const command = sso.buildMagisterSsoHelperScript("command", REALISTIC_URL);
+  const expectedCommand = COMMAND_RAW.replace(
+    "LOGIN_URL=''",
+    `LOGIN_URL='${REALISTIC_URL}'`,
+  );
+  assert.equal(command, expectedCommand);
+  assert.ok(!command.includes("\r"));
+  assert.ok(command.includes('if [ -z "$LOGIN_URL" ]; then'));
+  assert.ok(command.includes("state=fridaytest"));
+  assert.ok(command.includes("on open location theURL"));
+  assert.ok(
+    command.includes("TESTMODUS: de code hieronder kan niet gebruikt worden"),
+  );
+
   assert.equal(sso.MAGISTER_SSO_HELPER_FILENAMES.cmd, "friday-sso-login.cmd");
   assert.equal(sso.MAGISTER_SSO_HELPER_FILENAMES.sh, "friday-sso-login.sh");
+  assert.equal(
+    sso.MAGISTER_SSO_HELPER_FILENAMES.command,
+    "friday-sso-login.command",
+  );
 });
 
 test("buildMagisterSsoHelperScript weigert quotes, witruimte en lege URL", () => {
-  for (const kind of ["cmd", "sh"] as const) {
+  for (const kind of ["cmd", "sh", "command"] as const) {
     for (const bad of [
       "https://accounts.magister.net/?a='b'",
       "https://accounts.magister.net/?a=b c",

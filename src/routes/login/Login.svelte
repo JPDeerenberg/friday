@@ -910,11 +910,6 @@
       magisterSsoError = "Dit werkt alleen op een computer.";
       return;
     }
-    if (magisterSsoPlatform === "mac") {
-      magisterSsoError =
-        "Op macOS is er geen hulpprogramma. Gebruik de methode onder Gevorderd.";
-      return;
-    }
     if (magisterSsoPreparing) return;
     magisterSsoPreparing = true;
     magisterSsoError = "";
@@ -922,7 +917,11 @@
     magisterSsoStatus = "";
     try {
       const kind: MagisterSsoHelperKind =
-        magisterSsoPlatform === "windows" ? "cmd" : "sh";
+        magisterSsoPlatform === "windows"
+          ? "cmd"
+          : magisterSsoPlatform === "mac"
+            ? "command"
+            : "sh";
       const { attempt, url } = await createMagisterSsoStart();
       saveMagisterSsoAttempt(attempt);
       const filename = MAGISTER_SSO_HELPER_FILENAMES[kind];
@@ -1655,8 +1654,9 @@
                 Met schoollogin werkt het gewone formulier niet. Doe dit:
               </p>
               <p class="text-xs text-gray-400 leading-relaxed">
-                Op een computer ondersteunt de Friday desktop-app schoollogin
-                rechtstreeks, zonder hulpprogramma.
+                Je logt in via je school, bijvoorbeeld met Microsoft, Google of
+                een andere schoollogin. Op een computer ondersteunt de Friday
+                desktop-app schoollogin rechtstreeks, zonder hulpprogramma.
               </p>
               {#if magisterSsoNotice}
                 <p
@@ -1670,20 +1670,16 @@
                   Makkelijk (standaard)
                 </p>
                 {#if magisterSsoPlatform === "mobile"}
-                  <p class="text-xs text-gray-300 leading-relaxed">
-                    Dit werkt alleen op een computer. Log in via de Friday
-                    desktop-app of mobiele app.
-                  </p>
-                {:else if magisterSsoPlatform === "mac"}
-                  <ol
-                    class="text-xs text-gray-300 space-y-1.5 list-decimal pl-4 leading-relaxed"
+                  <div
+                    class="rounded-lg bg-amber-500/10 border border-amber-500/20 px-3 py-2.5 text-xs text-amber-200 leading-relaxed space-y-1"
                   >
-                    <li>
-                      Op macOS is er geen hulpprogramma. Gebruik de methode
-                      onder <strong>Gevorderd</strong>.
-                    </li>
-                    <li>Plak de gekopieerde regel hieronder in Friday.</li>
-                  </ol>
+                    <p class="font-medium">Dit werkt alleen op een computer.</p>
+                    <p>
+                      Op een telefoon is inloggen via je school in de browser
+                      niet beschikbaar. Gebruik de Friday-app of log in op een
+                      computer.
+                    </p>
+                  </div>
                 {:else}
                   <Button
                     variant="tonal"
@@ -1696,13 +1692,25 @@
                       : "Download hulpprogramma"}
                   </Button>
                   <p class="text-[11px] text-gray-500">
-                    Windows: friday-sso-login.cmd · Linux: friday-sso-login.sh
+                    Windows: friday-sso-login.cmd · Linux: friday-sso-login.sh ·
+                    macOS: friday-sso-login.command
                   </p>
                   {#if magisterSsoPlatform === "linux"}
                     <p class="text-[11px] text-amber-300/80 leading-relaxed">
                       Op Linux kan m6loapp: op oudere xdg-utils (niet-GNOME/KDE)
                       niet automatisch openen. Gebruik dan de methode onder
                       <strong>Gevorderd</strong>.
+                    </p>
+                  {/if}
+                  {#if magisterSsoPlatform === "mac"}
+                    <p class="text-[11px] text-amber-300/80 leading-relaxed">
+                      macOS kan vragen of je het hulpprogramma wilt toestaan.
+                      Kies dan <strong>Openen</strong> of
+                      <strong>Toestaan</strong>. Lukt openen niet? Open Terminal
+                      en voer uit:
+                      <code class="bg-surface-950 px-1 rounded">
+                        bash ~/Downloads/friday-sso-login.command
+                      </code>
                     </p>
                   {/if}
                   <ol
@@ -1995,14 +2003,18 @@
                 wordt niet opgeslagen.
               {/if}
             </p>
-            <div class="pt-2 border-t border-surface-700/40 text-center">
-              <button
-                type="button"
+            <div class="pt-2 border-t border-surface-700/40 space-y-1.5">
+              <Button
+                variant="tonal"
                 onclick={() => openMagisterSsoPanel()}
-                class="text-xs text-primary-400 hover:text-primary-300"
+                class="w-full py-3 text-sm font-medium"
               >
-                Log in via je school (Google/Microsoft)
-              </button>
+                Log in via je school
+              </Button>
+              <p class="text-xs text-gray-500 text-center leading-relaxed">
+                Werkt met Microsoft, Google of een andere schoollogin van je
+                school.
+              </p>
             </div>
             <div
               class="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs text-gray-500"

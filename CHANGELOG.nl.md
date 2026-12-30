@@ -6,7 +6,7 @@ Deze changelog is voor leerlingen geschreven. Nieuwe versies staan bovenaan.
 
 ### Nieuw
 
-- **Inloggen via je school op de webversie.** Kies "Log in via je school (Google/Microsoft)" en log in met je Magisterschoolaccount (SSO). Op Windows en Linux helpt een klein hulpprogramma dat een code toont die je plakt. Gevorderd? Je kunt de code ook via de console ophalen. De desktop-app ondersteunt inloggen via school rechtstreeks.
+- **Inloggen via je school op de webversie.** Kies "Log in via je school" en log in met je Magisterschoolaccount (SSO), via Microsoft, Google of een andere schoollogin. Op Windows, Linux en macOS helpt een klein hulpprogramma dat een code toont die je plakt. Gevorderd? Je kunt de code ook via de console ophalen. Op een telefoon gebruik je de Friday-app of een computer. De desktop-app ondersteunt inloggen via school rechtstreeks.
 
 ### Opgelost
 

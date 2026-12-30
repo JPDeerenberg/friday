@@ -8,6 +8,7 @@
  */
 
 import MAGISTER_SSO_HELPER_CMD from "./sso-helper/friday-sso-login.cmd?raw";
+import MAGISTER_SSO_HELPER_COMMAND from "./sso-helper/friday-sso-login.command?raw";
 import MAGISTER_SSO_HELPER_SH from "./sso-helper/friday-sso-login.sh?raw";
 
 export const MAGISTER_SSO_ATTEMPT_KEY = "friday-magister-sso-attempt";
@@ -25,7 +26,7 @@ export interface MagisterSsoStart {
   url: string;
 }
 
-export type MagisterSsoHelperKind = "cmd" | "sh";
+export type MagisterSsoHelperKind = "cmd" | "sh" | "command";
 
 export const MAGISTER_SSO_HELPER_FILENAMES: Record<
   MagisterSsoHelperKind,
@@ -33,6 +34,7 @@ export const MAGISTER_SSO_HELPER_FILENAMES: Record<
 > = {
   cmd: "friday-sso-login.cmd",
   sh: "friday-sso-login.sh",
+  command: "friday-sso-login.command",
 };
 
 const RANDOM_ALPHABET =
@@ -272,6 +274,13 @@ export function buildMagisterSsoHelperScript(
       MAGISTER_SSO_HELPER_CMD,
       "$LoginUrl = ''",
       `$LoginUrl = '${url}'`,
+    );
+  }
+  if (kind === "command") {
+    return replaceAnchorLine(
+      MAGISTER_SSO_HELPER_COMMAND,
+      "LOGIN_URL=''",
+      `LOGIN_URL='${url}'`,
     );
   }
   return replaceAnchorLine(

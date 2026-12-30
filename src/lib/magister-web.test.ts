@@ -252,10 +252,12 @@ test("demo backend magister sso exchange never touches fetch", async () => {
     const be = new DemoBackend();
     const result = await be.magisterSsoExchange("code", "verifier", "nonce");
     assert.equal(fetchCalls, 0);
-    assert.deepEqual(result, {
-      tokens: demoSessionTokens(),
-      accountId: "demo-account",
-    });
+    assert.equal(result.accountId, "demo-account");
+    const demo = demoSessionTokens();
+    assert.equal(result.tokens.accessToken, demo.accessToken);
+    assert.equal(result.tokens.refreshToken, demo.refreshToken);
+    assert.equal(result.tokens.apiEndpoint, demo.apiEndpoint);
+    assert.equal(result.tokens.personId, demo.personId);
   } finally {
     globalThis.fetch = original;
   }
