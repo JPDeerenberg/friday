@@ -104,7 +104,7 @@ const syncCodec = await import("./sync-codec.ts");
 
 async function settle(): Promise<void> {
   for (let i = 0; i < 6; i++) await Promise.resolve();
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 20; i++) {
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }
@@ -391,15 +391,19 @@ describe("sync triggers (Phase 1.3)", () => {
     let syncRuns = 0;
     let pushes = 0;
     let syncError: unknown;
-    const calls = start(async () => {
-      syncRuns += 1;
-      try {
-        const result = await sync.runSync(1);
-        if (result.pushed > 0) pushes += 1;
-      } catch (err) {
-        syncError = err;
-        throw err;
-      }
+    let runPromise: Promise<void> | undefined;
+    const calls = start(() => {
+      runPromise = (async () => {
+        syncRuns += 1;
+        try {
+          const result = await sync.runSync(1);
+          if (result.pushed > 0) pushes += 1;
+        } catch (err) {
+          syncError = err;
+          throw err;
+        }
+      })();
+      return runPromise;
     });
     const outcome = stocksStore.buyShares(
       {
@@ -420,6 +424,9 @@ describe("sync triggers (Phase 1.3)", () => {
     assert.equal(calls.length, 0);
     await tick(1);
     assert.equal(calls.length, 1);
+    assert.ok(runPromise, "sync run did not start");
+    await runPromise;
+    await settle();
     assert.equal(syncRuns, 1);
     assert.equal(syncError, undefined, String(syncError));
     assert.equal(pushes, 1);
