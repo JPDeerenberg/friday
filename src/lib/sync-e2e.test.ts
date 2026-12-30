@@ -177,6 +177,55 @@ describe("sync 1.1: new device must not overwrite existing data", () => {
     }
   });
 
+  it("1.4: a failing notes apply still delivers XP and stock trades, reports the failure and keeps no meta for it", async () => {
+    const sim = new SyncHarness();
+    try {
+      sim.createDevice({ id: "a", syncDeviceId: "mmmm-a" });
+      assert.equal(
+        sim.awardXp("a", 1000, { id: "a-xp", kind: "mission" }).ok,
+        true,
+      );
+      const bought = sim.buyStock("a", {
+        ticker: "KPN",
+        priceMicro: 1 * MICRO_PER_EURO,
+        qtyMicro: 60 * MICRO_PER_SHARE,
+        date: "2026-12-10",
+        id: "trade:a-kpn",
+        t: Date.UTC(2026, 11, 10, 10, 0, 0),
+        device: "a",
+        allowStale: true,
+      });
+      assert.equal(bought.ok, true, JSON.stringify(bought));
+      assert.equal(sim.sync("a").ok, true);
+      const remote = await sim.readRemoteDoc();
+      assert.ok(remote);
+      const entries = remote.entries.map((entry) =>
+        entry.key === "notes.state"
+          ? { ...entry, value: { content: "x".repeat(6500) } }
+          : entry,
+      );
+      assert.ok(entries.some((entry) => entry.key === "notes.state"));
+      await sim.setRemoteDoc(entries, { updatedAt: remote.updatedAt + 1 });
+
+      sim.createDevice({ id: "b", syncDeviceId: "aaaa-b" });
+      const run = sim.sync("b");
+      assert.equal(run.ok, true, run.error);
+      assert.match(run.status.message, /notities/i);
+      assert.ok(run.result?.failedSteps?.includes("notities"));
+
+      const snapB = sim.snapshot("b", ["startPage"]);
+      assert.ok(
+        (snapB.ledger as Array<{ id: string }>).some((e) => e.id === "a-xp"),
+      );
+      assert.equal((snapB.trades as unknown[]).length, 1);
+      assert.ok(snapB.xp > 0);
+      assert.equal(snapB.notes.includes("xxxx"), false);
+      assert.equal(snapB.meta["notes.state"], undefined);
+    } finally {
+      sim.cleanup();
+    }
+  });
+
   it("union data (xp.ledger.*, stocks.trades.*) ends up as the union on both sides after two syncs", async () => {
     const sim = new SyncHarness();
     try {

@@ -755,80 +755,195 @@ function saveSyncBackupIfMissing(
   }
 }
 
-async function applyEntries(entries: SyncEntry[]): Promise<{
+interface SyncApplyResult {
   ledgerConflicts: number;
   stockConflicts: number;
   skippedPlan: number;
-}> {
-  let planSettings: unknown = null;
-  const settingsPatchRaw: Record<string, unknown> = {};
-  let friendsState: FriendsState | null = null;
-  let questState: QuestState | null = null;
-  let casinoState: unknown = null;
-  let cardsState: unknown = null;
-  let letterScanState: unknown = null;
-  let aiState: AiConfig | null = null;
-  let notesState: AiNotes | null = null;
-  let chatsState: ChatsPayload | null = null;
-  let calendar: Record<string, unknown> | null = null;
-  let gradeCombos: GradeCombination[] | null = null;
-  const uiCaches: Array<{ storageKey: string; value: unknown }> = [];
-  let skippedPlan = 0;
+  failedKeys: Set<string>;
+  failedSteps: string[];
+}
 
-  // runSync already drops disabled categories before calling applyEntries.
-  const todoEntries = partitionTodoSyncEntries(entries);
-  // XP ledger segments (`xp.ledger.<deviceId>`, quests category): gather the
-  // raw entries now, merge them after the quests blob below. Deleted
-  // segments are ignored — segments are append-only and collect never
-  // emits a tombstone for one. Values are sanitized again inside
-  // mergeRemoteLedger, so a malformed segment value cannot poison the store.
-  const remoteLedgerEntries: LedgerEntry[] = [];
-  let hasLedgerSegments = false;
-  const stockEntries: SyncEntry[] = [];
+async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
+  const failedKeys = new Set<string>();
+  const failedSteps: string[] = [];
+  const failStep = (label: string, stepEntries: SyncEntry[], err: unknown) => {
+    for (const entry of stepEntries) failedKeys.add(entry.key);
+    if (!failedSteps.includes(label)) failedSteps.push(label);
+    console.warn(
+      `[sync] onderdeel niet toegepast (${label}):`,
+      err instanceof Error ? err.message : "onbekende fout",
+    );
+  };
+
   let ledgerConflicts = 0;
   let stockConflicts = 0;
+  let skippedPlan = 0;
 
-  const planEntries = entries.filter(
-    (entry) => entry.key.startsWith("plan.") && entry.key !== "plan.settings",
+  // Balance-affecting state first, each step isolated so one failure cannot
+  // leave the wallet / stock portfolio behind.
+  const questEntry = entries.find(
+    (entry) => !entry.deleted && entry.key === "quests.state",
   );
-  const planMap =
-    planEntries.length > 0
-      ? new Map((await getAllAiScheduleItems()).map((i) => [i.id, i]))
-      : null;
-  let planChanged = false;
-
-  for (const entry of entries) {
-    if (
-      entry.category === "quests" &&
-      entry.key.startsWith("xp.ledger.") &&
-      !entry.deleted
-    ) {
-      hasLedgerSegments = true;
-      if (Array.isArray(entry.value)) {
-        remoteLedgerEntries.push(...(entry.value as LedgerEntry[]));
-      }
-    }
-    if (entry.category === "stocks" && !entry.deleted) {
-      stockEntries.push(entry);
+  let safeQuest: QuestState | null = null;
+  if (questEntry) {
+    try {
+      safeQuest = questEntry.value
+        ? sanitizeQuestState(
+            questEntry.value as QuestState,
+            new Date(trustedNowMs()),
+          )
+        : null;
+      if (safeQuest) quests.set(safeQuest);
+    } catch (err) {
+      failStep("quests", [questEntry], err);
     }
   }
 
-  for (const entry of entries) {
-    if (entry.deleted) {
-      if (entry.key.startsWith("plan.") && entry.key !== "plan.settings") {
+  const ledgerEntries = entries.filter(
+    (entry) =>
+      !entry.deleted &&
+      entry.category === "quests" &&
+      entry.key.startsWith("xp.ledger."),
+  );
+  if (ledgerEntries.length > 0) {
+    try {
+      const remoteLedgerEntries: LedgerEntry[] = [];
+      for (const entry of ledgerEntries) {
+        if (Array.isArray(entry.value)) {
+          remoteLedgerEntries.push(...(entry.value as LedgerEntry[]));
+        }
+      }
+      // Blob first, ledger second: mergeRemoteLedger publishes the union and
+      // immediately re-derives state.xp, so the blob's (possibly stale) xp
+      // never survives a pull that carried segments.
+      const merged = mergeRemoteLedger(remoteLedgerEntries);
+      if (merged.conflicts.length > 0) {
+        console.warn(
+          "[sync] xp-ledger: conflicten samengevoegd",
+          merged.conflicts.map((c) => c.id),
+        );
+        ledgerConflicts += merged.conflicts.length;
+      }
+      if (!merged.verified) {
+        console.warn(
+          "[sync] xp-ledger: keten niet bevestigd (entries zijn behouden)",
+        );
+      }
+    } catch (err) {
+      failStep("XP", ledgerEntries, err);
+    }
+  } else if (safeQuest && questEntry) {
+    try {
+      // Peer sent no segments (old version): the blob applied above, but the
+      // wallet this device's own ledger already proves still wins locally.
+      rederiveQuestXp();
+    } catch (err) {
+      failStep("quests", [questEntry], err);
+    }
+  }
+
+  const stockEntries = entries.filter(
+    (entry) => !entry.deleted && entry.category === "stocks",
+  );
+  if (stockEntries.length > 0) {
+    try {
+      // Union-merge stock trade events by trade id; XP effects are already
+      // ledger entries (`stock:<tradeId>`), so replay never pays twice.
+      const mergedStocks = mergeRemoteStockEntries(stockEntries);
+      if (mergedStocks.conflicts.length > 0) {
+        console.warn(
+          "[sync] stocks: conflicten samengevoegd",
+          mergedStocks.conflicts.map((c) => c.id),
+        );
+        stockConflicts += mergedStocks.conflicts.length;
+      }
+    } catch (err) {
+      failStep("aandelen", stockEntries, err);
+    }
+  }
+
+  const isBalanceEntry = (entry: SyncEntry): boolean =>
+    entry.key === "quests.state" ||
+    (entry.category === "quests" && entry.key.startsWith("xp.ledger.")) ||
+    entry.category === "stocks";
+  const others = entries.filter(
+    (entry) =>
+      !isBalanceEntry(entry) &&
+      (!entry.deleted ||
+        entry.key.startsWith("plan.") ||
+        entry.category === "todos"),
+  );
+
+  const runStep = async (
+    label: string,
+    stepEntries: SyncEntry[],
+    fn: () => Promise<void> | void,
+  ) => {
+    if (stepEntries.length === 0) return;
+    try {
+      await fn();
+    } catch (err) {
+      failStep(label, stepEntries, err);
+    }
+  };
+
+  // Settings + local UI caches (one category).
+  const settingsEntries = others.filter(
+    (entry) =>
+      !entry.deleted &&
+      (entry.key.startsWith("settings.") ||
+        LOCAL_UI_CACHE_KEYS.some((cache) => cache.syncKey === entry.key)),
+  );
+  await runStep("instellingen", settingsEntries, () => {
+    const patchRaw: Record<string, unknown> = {};
+    const uiCaches: Array<{ storageKey: string; value: unknown }> = [];
+    for (const entry of settingsEntries) {
+      if (entry.key.startsWith("settings.")) {
+        const key = entry.key.slice("settings.".length);
+        if (isSyncedSettingKey(key)) patchRaw[key] = entry.value;
+      } else {
+        const uiCache = LOCAL_UI_CACHE_KEYS.find(
+          (cache) => cache.syncKey === entry.key,
+        );
+        if (uiCache) {
+          uiCaches.push({ storageKey: uiCache.storageKey, value: entry.value });
+        }
+      }
+    }
+    const settingsPatch = filterSyncedSettingsPatch(patchRaw);
+    if (Object.keys(settingsPatch).length > 0) {
+      userSettings.update((s) => ({
+        ...s,
+        ...(settingsPatch as Partial<typeof s>),
+      }));
+    }
+    for (const cache of uiCaches) applyUiCache(cache.storageKey, cache.value);
+  });
+
+  // Plan items + plan.settings.
+  const planEntries = others.filter((entry) => entry.key.startsWith("plan."));
+  await runStep("plan", planEntries, async () => {
+    const planSettingsEntry = planEntries.find(
+      (entry) => !entry.deleted && entry.key === "plan.settings",
+    );
+    const itemEntries = planEntries.filter(
+      (entry) => entry.key !== "plan.settings",
+    );
+    const planMap =
+      itemEntries.length > 0
+        ? new Map(
+            (await getAllAiScheduleItems()).map((item) => [item.id, item]),
+          )
+        : null;
+    let planChanged = false;
+    for (const entry of itemEntries) {
+      if (entry.deleted) {
         if (planMap) {
           planMap.delete(entry.key.slice("plan.".length));
           planChanged = true;
         }
+        continue;
       }
-      continue;
-    }
-    if (entry.key.startsWith("settings.")) {
-      const key = entry.key.slice("settings.".length);
-      if (isSyncedSettingKey(key)) settingsPatchRaw[key] = entry.value;
-    } else if (entry.key === "plan.settings") {
-      planSettings = entry.value;
-    } else if (entry.key.startsWith("plan.")) {
       const clean = sanitizePlanSyncItem(entry.value);
       if (clean && planMap) {
         planMap.set(clean.id, clean);
@@ -840,189 +955,145 @@ async function applyEntries(entries: SyncEntry[]): Promise<{
           entry.key,
         );
       }
-    } else if (entry.key === "friends.state") {
-      friendsState = entry.value as FriendsState;
-    } else if (entry.key === "quests.state") {
-      questState = entry.value as QuestState;
-    } else if (entry.key === "casino.state") {
-      casinoState = entry.value;
-    } else if (entry.key === "cards.state") {
-      cardsState = entry.value;
-    } else if (entry.key === "letterScan.state") {
-      letterScanState = entry.value;
-    } else if (entry.key === "ai.state") {
-      aiState = entry.value as AiConfig;
-    } else if (entry.key === "notes.state") {
-      notesState = entry.value as AiNotes;
-    } else if (entry.key === "chats.state") {
-      chatsState = entry.value as ChatsPayload;
-    } else if (entry.key === "calendar.overrides") {
-      calendar =
-        entry.value && typeof entry.value === "object"
-          ? (entry.value as Record<string, unknown>)
-          : null;
-    } else if (entry.key === "grades.combinations") {
-      gradeCombos = entry.value as GradeCombination[];
-    } else {
-      // Local UI caches (ui.bronnenCurrent, ui.bronnenPath, ui.gradesUi) are
-      // written straight to localStorage; they are never part of userSettings.
-      const uiCache = LOCAL_UI_CACHE_KEYS.find((c) => c.syncKey === entry.key);
-      if (uiCache)
-        uiCaches.push({ storageKey: uiCache.storageKey, value: entry.value });
     }
-  }
+    if (planSettingsEntry && planSettingsEntry.value) {
+      userSettings.update((s) => ({
+        ...s,
+        aiSchedule: planSettingsEntry.value as typeof s.aiSchedule,
+      }));
+    }
+    if (planChanged && planMap) {
+      await replaceAiScheduleItems([...planMap.values()]);
+    }
+  });
 
-  // Prepare/sanitize all values before mutating anything, so a malformed
-  // remote value cannot throw halfway through the apply.
-  const settingsPatch = filterSyncedSettingsPatch(settingsPatchRaw);
-  const safeFriends = sanitizeState(friendsState);
-  const safeQuest = questState
-    ? sanitizeQuestState(questState, new Date(trustedNowMs()))
-    : null;
-  const safeCasino = casinoState ? sanitizeCasinoState(casinoState) : null;
-  const safeCards = sanitizeGradeRevealState(cardsState);
-  const safeLetterScan = Array.isArray(letterScanState)
-    ? letterScanState.filter(
-        (d): d is Record<string, unknown> =>
-          !!d && typeof d === "object" && typeof (d as any).token === "string",
-      )
-    : null;
+  const singleValue = (key: string): SyncEntry | undefined =>
+    others.find((entry) => !entry.deleted && entry.key === key);
 
-  let aiConfigApplied: {
-    base_url: string;
-    model: string;
-    enabled: boolean;
-    provider: AiConfig["provider"];
-    use_data_access: boolean;
-    ai_notes_ai_can_edit: boolean;
-    ai_notes_use_in_chats: boolean;
-  } | null = null;
-  if (aiState && typeof aiState.model === "string" && aiState.model) {
-    aiConfigApplied = {
-      base_url: aiState.base_url || "",
-      model: aiState.model,
-      enabled: aiState.enabled === true,
-      provider: aiState.provider,
-      use_data_access: aiState.use_data_access !== false,
-      ai_notes_ai_can_edit: aiState.ai_notes_ai_can_edit !== false,
-      ai_notes_use_in_chats: aiState.ai_notes_use_in_chats !== false,
-    };
-  }
+  const friendsEntry = singleValue("friends.state");
+  await runStep("vrienden", friendsEntry ? [friendsEntry] : [], () => {
+    if (!friendsEntry) return;
+    const safeFriends = sanitizeState(friendsEntry.value as FriendsState);
+    if (safeFriends) friends.set(safeFriends);
+  });
 
-  let notesWrite: { content: string; revision: number } | null = null;
-  if (notesState && typeof notesState.content === "string") {
+  const casinoEntry = singleValue("casino.state");
+  await runStep("casino", casinoEntry ? [casinoEntry] : [], () => {
+    if (!casinoEntry) return;
+    const safeCasino = sanitizeCasinoState(casinoEntry.value);
+    if (safeCasino) casino.set(safeCasino);
+  });
+
+  const cardsEntry = singleValue("cards.state");
+  await runStep("kaarten", cardsEntry ? [cardsEntry] : [], () => {
+    if (!cardsEntry) return;
+    const safeCards = sanitizeGradeRevealState(cardsEntry.value);
+    if (safeCards) gradeRevealState.set(safeCards);
+  });
+
+  const letterScanEntry = singleValue("letterScan.state");
+  await runStep("cijferlijst", letterScanEntry ? [letterScanEntry] : [], () => {
+    if (!letterScanEntry) return;
+    const safeLetterScan = Array.isArray(letterScanEntry.value)
+      ? letterScanEntry.value.filter(
+          (d): d is Record<string, unknown> =>
+            !!d &&
+            typeof d === "object" &&
+            typeof (d as any).token === "string",
+        )
+      : null;
+    if (!safeLetterScan) return;
+    letterScan.set(safeLetterScan as any);
+    try {
+      localStorage.setItem("letter_grade_scan", JSON.stringify(safeLetterScan));
+    } catch {
+      // Blocked storage: the in-memory store still applies.
+    }
+  });
+
+  const aiEntry = singleValue("ai.state");
+  await runStep("AI-instellingen", aiEntry ? [aiEntry] : [], async () => {
+    if (!aiEntry) return;
+    const aiState = aiEntry.value as AiConfig | null;
+    if (!aiState || typeof aiState.model !== "string" || !aiState.model) return;
+    // Never sync the API key: an empty key tells the store/backend to keep
+    // the key that already exists on this device.
+    await setAiConfig(
+      "",
+      aiState.base_url || "",
+      aiState.model,
+      aiState.enabled === true,
+      aiState.provider,
+      aiState.use_data_access !== false,
+      aiState.ai_notes_ai_can_edit !== false,
+      aiState.ai_notes_use_in_chats !== false,
+    );
+  });
+
+  const notesEntry = singleValue("notes.state");
+  await runStep("notities", notesEntry ? [notesEntry] : [], async () => {
+    if (!notesEntry) return;
+    const notesState = notesEntry.value as AiNotes | null;
+    if (!notesState || typeof notesState.content !== "string") return;
     const current = await getNotes();
-    if (current.content !== notesState.content) {
-      notesWrite = { content: notesState.content, revision: current.revision };
-    }
-  }
+    if (current.content === notesState.content) return;
+    await saveNotes(notesState.content, current.revision);
+  });
 
-  let chatsToWrite: ChatsPayload["conversations"] = [];
-  if (chatsState && Array.isArray(chatsState.conversations)) {
+  const chatsEntry = singleValue("chats.state");
+  await runStep("AI-gesprekken", chatsEntry ? [chatsEntry] : [], async () => {
+    if (!chatsEntry) return;
+    const chatsState = chatsEntry.value as ChatsPayload | null;
+    if (!chatsState || !Array.isArray(chatsState.conversations)) return;
     const localConversations = await dbListConversations();
     for (const { conversation, messages } of chatsState.conversations) {
       if (!conversation || !Array.isArray(messages)) continue;
       const local = localConversations.find((c) => c.id === conversation.id);
       if (!local || local.updated_at <= conversation.updated_at) {
-        chatsToWrite.push({ conversation, messages });
+        await dbPutConversation(conversation);
+        for (const message of messages) await dbAddMessage(message);
       }
     }
-  }
+  });
 
-  const todoNext =
-    todoEntries.length > 0
-      ? applySyncEntriesToTodos(getTodosSnapshot(), todoEntries)
-      : null;
-  const planNext = planChanged && planMap ? [...planMap.values()] : null;
+  const calendarEntry = singleValue("calendar.overrides");
+  await runStep(
+    "agenda-aanpassingen",
+    calendarEntry ? [calendarEntry] : [],
+    () => {
+      if (!calendarEntry) return;
+      const calendar =
+        calendarEntry.value && typeof calendarEntry.value === "object"
+          ? (calendarEntry.value as Record<string, unknown>)
+          : null;
+      if (calendar) {
+        writeJson("calendar_overrides", compactCalendarOverrides(calendar));
+      }
+    },
+  );
 
-  // Non-balance mutations first.
-  if (Object.keys(settingsPatch).length > 0 || planSettings) {
-    userSettings.update((s) => ({
-      ...s,
-      ...(settingsPatch as Partial<typeof s>),
-      ...(planSettings
-        ? { aiSchedule: planSettings as typeof s.aiSchedule }
-        : {}),
-    }));
-  }
-  if (planNext) await replaceAiScheduleItems(planNext);
-  if (safeFriends) friends.set(safeFriends);
-  if (safeCasino) casino.set(safeCasino);
-  if (safeCards) gradeRevealState.set(safeCards);
-  if (safeLetterScan) {
-    letterScan.set(safeLetterScan as any);
-    try {
-      localStorage.setItem("letter_grade_scan", JSON.stringify(safeLetterScan));
-    } catch {}
-  }
-  if (aiConfigApplied) {
-    // Never sync the API key: an empty key tells the store/backend to keep
-    // the key that already exists on this device.
-    await setAiConfig(
-      "",
-      aiConfigApplied.base_url,
-      aiConfigApplied.model,
-      aiConfigApplied.enabled,
-      aiConfigApplied.provider,
-      aiConfigApplied.use_data_access,
-      aiConfigApplied.ai_notes_ai_can_edit,
-      aiConfigApplied.ai_notes_use_in_chats,
-    );
-  }
-  if (notesWrite) {
-    await saveNotes(notesWrite.content, notesWrite.revision);
-  }
-  if (calendar) {
-    writeJson("calendar_overrides", compactCalendarOverrides(calendar));
-  }
-  if (gradeCombos) saveCombinations(gradeCombos);
-  for (const { conversation, messages } of chatsToWrite) {
-    await dbPutConversation(conversation);
-    for (const message of messages) await dbAddMessage(message);
-  }
-  if (todoNext) await replaceTodosForSync(todoNext);
-  for (const cache of uiCaches) applyUiCache(cache.storageKey, cache.value);
+  const gradesEntry = singleValue("grades.combinations");
+  await runStep("cijfercombinaties", gradesEntry ? [gradesEntry] : [], () => {
+    if (!gradesEntry) return;
+    saveCombinations(gradesEntry.value as GradeCombination[]);
+  });
 
-  // Balance-affecting state last, synchronously, so an earlier I/O failure
-  // cannot leave a changed wallet / stock portfolio behind.
-  if (safeQuest) quests.set(safeQuest);
-  if (hasLedgerSegments) {
-    // Blob first, ledger second: mergeRemoteLedger publishes the union and
-    // immediately re-derives state.xp, so the blob's (possibly stale) xp
-    // never survives a pull that carried segments. Same-id collisions are
-    // resolved deterministically inside mergeLedgers; surface their count
-    // through the normal sync-conflict reporting in runSync.
-    const merged = mergeRemoteLedger(remoteLedgerEntries);
-    if (merged.conflicts.length > 0) {
-      console.warn(
-        "[sync] xp-ledger: conflicten samengevoegd",
-        merged.conflicts.map((c) => c.id),
-      );
-      ledgerConflicts += merged.conflicts.length;
-    }
-    if (!merged.verified) {
-      console.warn(
-        "[sync] xp-ledger: keten niet bevestigd (entries zijn behouden)",
-      );
-    }
-  } else if (safeQuest) {
-    // Peer sent no segments (old version): the blob applied above, but the
-    // wallet this device's own ledger already proves still wins locally.
-    rederiveQuestXp();
-  }
-  if (stockEntries.length > 0) {
-    // Union-merge stock trade events by trade id; XP effects are already
-    // ledger entries (`stock:<tradeId>`), so replay never pays twice.
-    const mergedStocks = mergeRemoteStockEntries(stockEntries);
-    if (mergedStocks.conflicts.length > 0) {
-      console.warn(
-        "[sync] stocks: conflicten samengevoegd",
-        mergedStocks.conflicts.map((c) => c.id),
-      );
-      stockConflicts += mergedStocks.conflicts.length;
-    }
-  }
-  return { ledgerConflicts, stockConflicts, skippedPlan };
+  // Todos (opt-in category, including deletion tombstones).
+  const todoEntries = partitionTodoSyncEntries(
+    entries.filter((entry) => entry.category === "todos"),
+  );
+  await runStep("taken", todoEntries, async () => {
+    const todoNext = applySyncEntriesToTodos(getTodosSnapshot(), todoEntries);
+    await replaceTodosForSync(todoNext);
+  });
+
+  return {
+    ledgerConflicts,
+    stockConflicts,
+    skippedPlan,
+    failedKeys,
+    failedSteps,
+  };
 }
 
 function syncEventRange(date: string): { start: string; end: string } {
@@ -1545,6 +1616,8 @@ async function executeSync(
     let ledgerConflicts = 0;
     let stockConflicts = 0;
     let skippedPlan = 0;
+    let failedKeys = new Set<string>();
+    let failedSteps: string[] = [];
     const entriesToApply = fromRemote.filter(
       (entry) => settings.categories[entry.category]?.enabled !== false,
     );
@@ -1563,6 +1636,8 @@ async function executeSync(
       ledgerConflicts = applied.ledgerConflicts;
       stockConflicts = applied.stockConflicts;
       skippedPlan = applied.skippedPlan;
+      failedKeys = applied.failedKeys;
+      failedSteps = applied.failedSteps;
       conflicts += ledgerConflicts + stockConflicts;
     }
 
@@ -1570,7 +1645,11 @@ async function executeSync(
     // that was not applied (disabled category or failed step) must not make
     // the local value look like a user edit on the next run.
     const fromRemoteKeys = new Set(fromRemote.map((entry) => entry.key));
-    const appliedRemoteKeys = new Set(entriesToApply.map((entry) => entry.key));
+    const appliedRemoteKeys = new Set(
+      entriesToApply
+        .filter((entry) => !failedKeys.has(entry.key))
+        .map((entry) => entry.key),
+    );
     const nextMeta: SyncMeta = { ...local.meta };
     for (const key of pruned.prunedKeys) delete nextMeta[key];
     for (const entry of merged) {
@@ -1616,6 +1695,7 @@ async function executeSync(
       pushed,
       conflicts,
       entries: merged.length,
+      ...(failedSteps.length > 0 ? { failedSteps } : {}),
     };
     if (skippedPlan > 0) {
       console.warn(
@@ -1635,7 +1715,11 @@ async function executeSync(
           : unchanged
             ? "Alles is al up-to-date."
             : `Bijgewerkt: ${result.pulled} ontvangen.`
-      }${conflicts > 0 ? ` ${conflicts} item(s) overschreven op basis van de nieuwste wijziging.` : ""}`,
+      }${conflicts > 0 ? ` ${conflicts} item(s) overschreven op basis van de nieuwste wijziging.` : ""}${
+        failedSteps.length > 0
+          ? ` Niet toegepast: ${failedSteps.join(", ")}.`
+          : ""
+      }`,
       at: settings.lastSyncAt,
       lastResult: result,
       errorKind: null,

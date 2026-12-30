@@ -171,7 +171,7 @@ async function snapshotIndexedDb(): Promise<IdbDbSnap[]> {
       };
     }
     db.close();
-    out.push({ name: info.name, version: info.version, stores });
+    out.push({ name: info.name, version: info.version ?? 1, stores });
   }
   return out;
 }
@@ -199,7 +199,8 @@ async function restoreIndexedDb(snapshot: IdbDbSnap[]): Promise<void> {
         for (const [storeName, storeSnap] of Object.entries(dbSnap.stores)) {
           const store = tx.objectStore(storeName);
           for (const rec of storeSnap.records) {
-            if (storeSnap.keyPath == null) store.put(rec.value, rec.key);
+            if (storeSnap.keyPath == null)
+              store.put(rec.value, rec.key as IDBValidKey);
             else store.put(rec.value);
           }
         }

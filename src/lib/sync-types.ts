@@ -105,6 +105,8 @@ export const SYNCED_SETTING_KEYS = [
   "notifyDeadlines",
   "notifyCalendar",
   "notifyAutoDnd",
+  "notifyDndLeadMinutes",
+  "notifyDndIncludeOther",
   // Update popup preference (owned by updates.ts, not always in DEFAULT_SETTINGS)
   "updateNotifications",
 ] as const;
@@ -305,4 +307,6 @@ export interface SyncResult {
   pushed: number;
   conflicts: number;
   entries: number;
+  /** Dutch labels of categories whose apply step failed this round. */
+  failedSteps?: string[];
 }
