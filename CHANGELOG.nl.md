@@ -2,6 +2,29 @@
 
 Deze changelog is voor leerlingen geschreven. Nieuwe versies staan bovenaan.
 
+## 2.31.0
+
+### Nieuw
+
+- **Herinneringen op iPhone.** Je krijgt nu lokale meldingen voor deadlines en toetsen, ook als de app niet open staat. Nieuwe cijfers en berichten komen niet binnen zolang de app dicht is.
+- **Betere Niet Storen op Android.** Friday heeft een eigen regel, je kiest zelf hoeveel minuten vooraf (0, 2, 5 of 10; standaard 2), kunt toetsen en andere afspraken meenemen, kijkt 7 dagen vooruit en ziet wanneer Niet Storen weer begint.
+- **Sync-logboek.** In Instellingen → Synchronisatie zie je wat er gesynchroniseerd is, met een knop om het log te kopiëren.
+- **Snellere synchronisatie.** Lokale wijzigingen worden binnen ongeveer 15 seconden automatisch gesynchroniseerd.
+- **Achtergrondmeldingen op desktop.** Je kunt de achtergrondservice installeren en de status ervan bekijken in Instellingen.
+- **AppImage start betrouwbaar bij inloggen.** De autostart gebruikt nu een stabiele kopie van de app.
+
+### Opgelost
+
+- **Nieuw apparaat overschrijft je sync niet meer.** Bestaande gegevens blijven behouden.
+- **Geen dubbele meldingen meer.** Identieke items worden niet opnieuw toegepast of gemeld.
+- **Eén mislukte stap blokkeert de rest niet meer.** XP en aandelen worden altijd bijgewerkt.
+- **Vrienden, kaarten, casino en missies** voegen gelijktijdige wijzigingen van meerdere apparaten samen.
+- **Onleesbare sync veilig afgehandeld.** De sync stopt dan netjes en losse halve schrijfacties worden opgeruimd.
+- **Aandelenkoersen** laden nu ook voor aandelen die je via sync hebt gekregen.
+- **Betrouwbaardere meldingen op Android.** Meldingen komen ook in Doze door, alle deadlines worden getoond met vaste ID's, verborgen cijferwaarden lekken nooit mee, een cijfer dat even verborgen en daarna weer terug is blijft stil en cijfers zonder CijferId worden herkend.
+- **Niet Storen de hele dag betrouwbaar**, met opgeruimde regels.
+- **Duidelijkere instellingentekst op iPhone.**
+
 ## 2.30.0
 
 ### Nieuw
