@@ -9,7 +9,11 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { isDemoMode } from "./demo-mode.ts";
-import { loadNotesRecord, saveNotesRecord } from "./web-ai-notes-store.ts";
+import {
+  dispatchNotesChanged,
+  loadNotesRecord,
+  saveNotesRecord,
+} from "./web-ai-notes-store.ts";
 
 export const NOTES_MAX_CHARS = 6000;
 export const NOTES_HISTORY_LIMIT = 10;
@@ -264,7 +268,9 @@ export async function saveNotes(
     content: clean,
     expected_revision: expectedRevision,
   });
-  return toSnapshot(normalizeNotes(out));
+  const snapshot = toSnapshot(normalizeNotes(out));
+  dispatchNotesChanged(snapshot.revision);
+  return snapshot;
 }
 
 export async function restoreNotesRevision(
@@ -285,7 +291,9 @@ export async function restoreNotesRevision(
     return toSnapshot(notes);
   }
   const out = await invoke("restore_ai_notes_revision", { revision });
-  return toSnapshot(normalizeNotes(out));
+  const snapshot = toSnapshot(normalizeNotes(out));
+  dispatchNotesChanged(snapshot.revision);
+  return snapshot;
 }
 
 export async function clearNotes(): Promise<NotesSnapshot> {
@@ -300,7 +308,9 @@ export async function clearNotes(): Promise<NotesSnapshot> {
     return toSnapshot(notes);
   }
   const out = await invoke("clear_ai_notes");
-  return toSnapshot(normalizeNotes(out));
+  const snapshot = toSnapshot(normalizeNotes(out));
+  dispatchNotesChanged(snapshot.revision);
+  return snapshot;
 }
 
 // ─── Web AI path (updated_by = "ai"; desktop AI path lives in Rust) ─────────

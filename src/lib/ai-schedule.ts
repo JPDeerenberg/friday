@@ -162,7 +162,11 @@ export async function createAiScheduleItem(
   item: AiScheduleItem,
 ): Promise<AiScheduleItem> {
   if (isWeb()) return webCreateItem(item);
-  return invoke("create_ai_schedule_item", { item });
+  const created = await invoke<AiScheduleItem>("create_ai_schedule_item", {
+    item,
+  });
+  dispatchScheduleChanged();
+  return created;
 }
 
 async function webSaveAll(items: AiScheduleItem[]): Promise<void> {
@@ -254,7 +258,11 @@ export async function updateAiScheduleItem(
     await webSaveAll(items);
     return updated;
   }
-  return invoke("update_ai_schedule_item", { item });
+  const updated = await invoke<AiScheduleItem>("update_ai_schedule_item", {
+    item,
+  });
+  dispatchScheduleChanged();
+  return updated;
 }
 
 export async function deleteAiScheduleItem(id: string): Promise<void> {
@@ -268,7 +276,8 @@ export async function deleteAiScheduleItem(id: string): Promise<void> {
     recordMutation("delete_ai_schedule_item", id, before, null);
     return;
   }
-  return invoke("delete_ai_schedule_item", { id });
+  await invoke("delete_ai_schedule_item", { id });
+  dispatchScheduleChanged();
 }
 
 export async function completeAiScheduleItem(id: string): Promise<void> {
@@ -285,7 +294,8 @@ export async function completeAiScheduleItem(id: string): Promise<void> {
     recordMutation("complete_ai_schedule_item", id, before, { ...item });
     return;
   }
-  return invoke("complete_ai_schedule_item", { id });
+  await invoke("complete_ai_schedule_item", { id });
+  dispatchScheduleChanged();
 }
 
 export async function dismissAiScheduleItem(id: string): Promise<void> {
@@ -300,7 +310,8 @@ export async function dismissAiScheduleItem(id: string): Promise<void> {
     recordMutation("dismiss_ai_schedule_item", id, before, { ...item });
     return;
   }
-  return invoke("dismiss_ai_schedule_item", { id });
+  await invoke("dismiss_ai_schedule_item", { id });
+  dispatchScheduleChanged();
 }
 
 export async function getMergedSchedule(
@@ -352,13 +363,15 @@ export async function updateAiSchedule(
   settings?: AiScheduleSettingsInput,
 ): Promise<AiScheduleItem[]> {
   if (isWeb()) return webPerformUpdate(settings);
-  return invoke("update_ai_schedule", {
+  const items = await invoke<AiScheduleItem[]>("update_ai_schedule", {
     bedtime: settings?.bedtime ?? null,
     wakeTime: settings?.wakeTime ?? null,
     blockedTimes: settings?.blockedTimes ?? null,
     afterSchoolBufferMin: settings?.afterSchoolBufferMin ?? null,
     planInSchoolGaps: settings?.planInSchoolGaps ?? null,
   });
+  dispatchScheduleChanged();
+  return items;
 }
 
 async function webPerformUpdate(
@@ -665,11 +678,13 @@ export async function setHomeworkDuration(
     await webSaveAll(items);
     return fresh;
   }
-  return invoke("set_homework_duration", {
+  const item = await invoke<AiScheduleItem>("set_homework_duration", {
     assignmentId,
     estimatedMinutes,
     urgency: urgency ?? null,
   });
+  dispatchScheduleChanged();
+  return item;
 }
 
 export function getWeekWindow(): { start: string; end: string } {

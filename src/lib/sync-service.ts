@@ -120,6 +120,15 @@ import {
   type SyncStatus,
 } from "./sync-types.ts";
 import { classifySyncError, nextBackoffDelayMs } from "./sync-health.ts";
+import {
+  clearSyncTriggerBackoff,
+  isSyncTriggerBackoffActive,
+  noteSyncTriggerFailure,
+  noteSyncTriggerRunStarted,
+  startSyncTriggers,
+  stopSyncTriggers,
+  withSyncTriggersSuppressed,
+} from "./sync-triggers.ts";
 import type { Conversation, StoredMessage } from "./ai-chats.ts";
 import type { AiScheduleItem } from "./ai-schedule-types.ts";
 import type { CalendarEvent } from "./types.ts";
@@ -1444,28 +1453,12 @@ async function writeRemoteDoc(
 }
 
 let consecutiveFailures = 0;
-let retryTimer: ReturnType<typeof setTimeout> | null = null;
-
-function clearRetryTimer(): void {
-  if (retryTimer) clearTimeout(retryTimer);
-  retryTimer = null;
-}
-
-function scheduleRetry(personId: number, delayMs: number): void {
-  clearRetryTimer();
-  retryTimer = setTimeout(
-    () => {
-      retryTimer = null;
-      void autoSyncOnce(personId);
-    },
-    Math.max(0, delayMs),
-  );
-}
 
 async function executeSync(
   personId: number,
   direction: "both" | "push" | "pull",
 ): Promise<SyncResult> {
+  noteSyncTriggerRunStarted();
   syncStatus.set({
     state: "syncing",
     message: "Synchroniseren…",
@@ -1647,7 +1640,9 @@ async function executeSync(
         replaced[entry.key] = previous.deleted ? null : previous.value;
       }
       saveSyncBackupIfMissing(replaced, now);
-      const applied = await applyEntries(entriesToApply);
+      const applied = await withSyncTriggersSuppressed(() =>
+        applyEntries(entriesToApply),
+      );
       ledgerConflicts = applied.ledgerConflicts;
       stockConflicts = applied.stockConflicts;
       skippedPlan = applied.skippedPlan;
@@ -1683,26 +1678,29 @@ async function executeSync(
     }
 
     // Deferred local compaction only after the sync round succeeded.
-    if (local.droppedPlanIds.length > 0) {
-      try {
-        const dropped = new Set(local.droppedPlanIds);
-        const current = await getAllAiScheduleItems();
-        const kept = current.filter((item) => !dropped.has(item.id));
-        if (kept.length !== current.length) await replaceAiScheduleItems(kept);
-      } catch (e) {
-        console.warn("[sync] plan opruimen na sync mislukt", e);
+    await withSyncTriggersSuppressed(async () => {
+      if (local.droppedPlanIds.length > 0) {
+        try {
+          const dropped = new Set(local.droppedPlanIds);
+          const current = await getAllAiScheduleItems();
+          const kept = current.filter((item) => !dropped.has(item.id));
+          if (kept.length !== current.length)
+            await replaceAiScheduleItems(kept);
+        } catch (e) {
+          console.warn("[sync] plan opruimen na sync mislukt", e);
+        }
       }
-    }
-    if (local.pruneTodosRequested) {
-      try {
-        const allTodos = await getAllTodosIncludingTombstones();
-        const pruned = pruneTombstones(allTodos, trustedNowMs());
-        if (pruned.length !== allTodos.length)
-          await replaceTodosForSync(pruned);
-      } catch (e) {
-        console.warn("[sync] todo-tombstones opruimen na sync mislukt", e);
+      if (local.pruneTodosRequested) {
+        try {
+          const allTodos = await getAllTodosIncludingTombstones();
+          const pruned = pruneTombstones(allTodos, trustedNowMs());
+          if (pruned.length !== allTodos.length)
+            await replaceTodosForSync(pruned);
+        } catch (e) {
+          console.warn("[sync] todo-tombstones opruimen na sync mislukt", e);
+        }
       }
-    }
+    });
     saveMeta(nextMeta);
 
     const result: SyncResult = {
@@ -1721,7 +1719,7 @@ async function executeSync(
     settings.lastError = null;
     saveSyncSettings(settings);
     consecutiveFailures = 0;
-    clearRetryTimer();
+    clearSyncTriggerBackoff();
     syncStatus.set({
       state: "ok",
       message: `${
@@ -1750,8 +1748,10 @@ async function executeSync(
       console.warn("[sync] XP-sync-gate openen mislukt", e);
     }
     if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent(SYNC_DB_KEY));
-      window.dispatchEvent(new CustomEvent("friday:ai-schedule-changed"));
+      await withSyncTriggersSuppressed(() => {
+        window.dispatchEvent(new CustomEvent(SYNC_DB_KEY));
+        window.dispatchEvent(new CustomEvent("friday:ai-schedule-changed"));
+      });
     }
     return result;
   } catch (err) {
@@ -1776,13 +1776,8 @@ async function executeSync(
       retryDelayMs,
       consecutiveFailures,
     });
-    if (
-      info.retryable &&
-      retryDelayMs != null &&
-      lastPerson != null &&
-      failedSettings.enabled
-    ) {
-      scheduleRetry(lastPerson, retryDelayMs);
+    if (failedSettings.enabled) {
+      noteSyncTriggerFailure(info.retryable ? retryDelayMs : null);
     }
     throw err;
   } finally {
@@ -1852,7 +1847,7 @@ async function autoSyncOnce(personId: number): Promise<void> {
   try {
     await runSync(personId);
   } catch {
-    // syncStatus carries the mapped Dutch error; retry timer already armed.
+    // syncStatus carries the mapped Dutch error; triggers armed the retry.
   }
 }
 
@@ -1860,6 +1855,12 @@ async function autoSyncOnce(personId: number): Promise<void> {
 export function scheduleAutoSync(personId: number | null): void {
   if (personId == null) return;
   lastPerson = personId;
+  startSyncTriggers({
+    personId,
+    run: () => autoSyncOnce(personId),
+    canRun: () => autoSyncAllowed(),
+    getLastSyncAt: () => loadSyncSettings().lastSyncAt,
+  });
   if (autoTimer) clearTimeout(autoTimer);
   autoTimer = setTimeout(() => {
     if (lastPerson == null) return;
@@ -1874,14 +1875,14 @@ export function scheduleAutoSync(personId: number | null): void {
       if (!settings.enabled) return;
       if ((settings.encrypted || settings.remoteEncrypted) && !syncKey) return;
       if (typeof document !== "undefined" && document.hidden) return;
-      if (retryTimer) return;
+      if (isSyncTriggerBackoffActive()) return;
       void autoSyncOnce(lastPerson);
     }, 10 * 60_000);
   }
   if (typeof window !== "undefined" && !onlineListener) {
     onlineListener = () => {
       if (lastPerson == null) return;
-      if (retryTimer) clearRetryTimer();
+      clearSyncTriggerBackoff();
       if (autoTimer) clearTimeout(autoTimer);
       autoTimer = setTimeout(() => {
         if (lastPerson != null) void autoSyncOnce(lastPerson);
@@ -1897,7 +1898,7 @@ export function stopAutoSync(): void {
   autoTimer = null;
   if (autoInterval) clearInterval(autoInterval);
   autoInterval = null;
-  clearRetryTimer();
+  stopSyncTriggers();
   if (onlineListener && typeof window !== "undefined") {
     window.removeEventListener("online", onlineListener);
     onlineListener = null;

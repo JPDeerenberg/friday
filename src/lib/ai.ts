@@ -290,6 +290,18 @@ export async function getAiConfig(): Promise<AiConfig> {
   }
 }
 
+export const AI_CONFIG_CHANGED_EVENT = "friday:ai-config-changed";
+
+function dispatchAiConfigChanged(): void {
+  if (
+    typeof window === "undefined" ||
+    typeof window.dispatchEvent !== "function"
+  ) {
+    return;
+  }
+  window.dispatchEvent(new CustomEvent(AI_CONFIG_CHANGED_EVENT));
+}
+
 /**
  * Set the AI configuration.
  */
@@ -320,9 +332,10 @@ export async function setAiConfig(
       notesUseInChats: notesUseInChats ?? true,
       aiMode: aiMode ?? "auto",
     });
+    dispatchAiConfigChanged();
     return;
   }
-  return invoke("set_ai_config", {
+  await invoke("set_ai_config", {
     apiKey,
     baseUrl,
     model,
@@ -333,6 +346,7 @@ export async function setAiConfig(
     aiNotesUseInChats: notesUseInChats ?? true,
     aiMode: aiMode ?? "auto",
   });
+  dispatchAiConfigChanged();
 }
 
 /**

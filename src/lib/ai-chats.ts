@@ -26,7 +26,18 @@ export const CHARS_PER_TOKEN = 3.5;
 /** Tool-result preview kept per call (~500 chars or key facts). */
 export const TRACE_PREVIEW_CHARS = 500;
 export const DEFAULT_CONVERSATION_TITLE = "Nieuwe chat";
+export const AI_CHATS_CHANGED_EVENT = "friday:ai-chats-changed";
 const LAST_CONVERSATION_KEY = "friday-ai-last-conversation";
+
+function dispatchChatsChanged(): void {
+  if (
+    typeof window === "undefined" ||
+    typeof window.dispatchEvent !== "function"
+  ) {
+    return;
+  }
+  window.dispatchEvent(new CustomEvent(AI_CHATS_CHANGED_EVENT));
+}
 
 export interface Conversation {
   id: string;
@@ -114,6 +125,7 @@ export async function createConversation(
   if (!memoryMode) {
     try {
       await dbPutConversation(conv);
+      dispatchChatsChanged();
       return conv;
     } catch {
       memoryMode = true;
@@ -121,6 +133,7 @@ export async function createConversation(
   }
   memConversations.set(conv.id, conv);
   memMessages.set(conv.id, []);
+  dispatchChatsChanged();
   return conv;
 }
 
@@ -129,12 +142,14 @@ async function writeConversation(conv: Conversation): Promise<void> {
   if (!memoryMode) {
     try {
       await dbPutConversation(conv);
+      dispatchChatsChanged();
       return;
     } catch {
       memoryMode = true;
     }
   }
   memConversations.set(conv.id, conv);
+  dispatchChatsChanged();
 }
 
 export async function getConversation(
@@ -158,6 +173,7 @@ export async function deleteConversation(id: string): Promise<void> {
   if (!memoryMode) {
     try {
       await dbDeleteConversation(id);
+      dispatchChatsChanged();
       return;
     } catch {
       memoryMode = true;
@@ -166,6 +182,7 @@ export async function deleteConversation(id: string): Promise<void> {
   memConversations.delete(id);
   memMessages.delete(id);
   lastMessageAt.delete(id);
+  dispatchChatsChanged();
 }
 
 export async function clearAllConversations(): Promise<void> {
@@ -185,6 +202,7 @@ export async function clearAllConversations(): Promise<void> {
   } catch {
     // Non-browser (tests) — nothing to clear.
   }
+  dispatchChatsChanged();
 }
 
 export async function setConversationSummary(
@@ -254,6 +272,7 @@ export async function appendMessage(
     const conv = await getConversation(conversationId);
     if (conv) await writeConversation(conv);
   }
+  dispatchChatsChanged();
   return stored;
 }
 
