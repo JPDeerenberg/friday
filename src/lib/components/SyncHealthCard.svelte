@@ -136,7 +136,7 @@
     if ($personId == null || manualBusy) return;
     manualBusy = true;
     try {
-      await runSync($personId);
+      await runSync($personId, { trigger: "manual" });
     } catch {
       // syncStatus already carries the calm Dutch message.
     } finally {

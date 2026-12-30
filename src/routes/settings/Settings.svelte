@@ -100,6 +100,7 @@
   import ColorSwatchPicker from "#lib/components/ColorSwatchPicker.svelte";
   import Switch from "#lib/components/Switch.svelte";
   import SyncHealthCard from "#lib/components/SyncHealthCard.svelte";
+  import SyncLogCard from "#lib/components/SyncLogCard.svelte";
   import DashboardLayoutEditor from "#lib/components/settings/DashboardLayoutEditor.svelte";
   import UpdatePrefs from "#lib/components/settings/UpdatePrefs.svelte";
   import McpLanAccess from "#lib/components/settings/McpLanAccess.svelte";
@@ -260,7 +261,7 @@
           return;
         }
       }
-      await runSync($personId, { direction });
+      await runSync($personId, { direction, trigger: "manual" });
     } catch {
       // syncStatus already carries the error message
     } finally {
@@ -3797,6 +3798,7 @@
                         )}
                       </p>
                     {/if}
+                    <SyncLogCard />
                   </div>
                 {:else if section.isMcp}
                   <div class="space-y-4">

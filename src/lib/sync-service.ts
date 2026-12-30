@@ -122,6 +122,7 @@ import {
 import { classifySyncError, nextBackoffDelayMs } from "./sync-health.ts";
 import {
   clearSyncTriggerBackoff,
+  getLastSyncTriggerReason,
   isSyncTriggerBackoffActive,
   noteSyncTriggerFailure,
   noteSyncTriggerRunStarted,
@@ -129,6 +130,13 @@ import {
   stopSyncTriggers,
   withSyncTriggersSuppressed,
 } from "./sync-triggers.ts";
+import {
+  appendSyncLogRun,
+  groupSyncKeys,
+  shortDeviceId,
+  type SyncLogTrigger,
+} from "./sync-log.ts";
+import { APP_VERSION } from "./updates.ts";
 import type { Conversation, StoredMessage } from "./ai-chats.ts";
 import type { AiScheduleItem } from "./ai-schedule-types.ts";
 import type { CalendarEvent } from "./types.ts";
@@ -1457,6 +1465,7 @@ let consecutiveFailures = 0;
 async function executeSync(
   personId: number,
   direction: "both" | "push" | "pull",
+  trigger: SyncLogTrigger,
 ): Promise<SyncResult> {
   noteSyncTriggerRunStarted();
   syncStatus.set({
@@ -1469,7 +1478,29 @@ async function executeSync(
     retryDelayMs: null,
     consecutiveFailures,
   });
+  const startedAt = Date.now();
+  const logDeviceId = shortDeviceId(loadSyncSettings().deviceId);
   let leaseHeld = false;
+  let logged = false;
+  let docFound = false;
+  let sentEntries: SyncEntry[] = [];
+  let receivedEntries: SyncEntry[] = [];
+  let failedSteps: string[] = [];
+  const recordLog = (steps: string[]) => {
+    if (logged) return;
+    logged = true;
+    appendSyncLogRun({
+      at: startedAt,
+      trigger,
+      direction,
+      docFound,
+      sent: groupSyncKeys(sentEntries),
+      received: groupSyncKeys(receivedEntries),
+      failedSteps: steps,
+      deviceId: logDeviceId,
+      appVersion: APP_VERSION,
+    });
+  };
   try {
     const settings = loadSyncSettings();
     if (!settings.enabled) throw new Error("Synchronisatie staat uit.");
@@ -1543,6 +1574,7 @@ async function executeSync(
         remote.doc.docId.startsWith(`${docPrefix}-`))
         ? remote.doc
         : null;
+    docFound = remoteDoc != null;
 
     let merged = local.entries;
     let fromRemote: SyncEntry[] = [];
@@ -1587,6 +1619,8 @@ async function executeSync(
         (entry) => !pruned.prunedKeys.has(entry.key),
       );
     }
+    sentEntries = direction === "pull" ? [] : local.entries;
+    receivedEntries = fromRemote;
 
     let pushed = 0;
     const unchanged =
@@ -1625,7 +1659,7 @@ async function executeSync(
     let stockConflicts = 0;
     let skippedPlan = 0;
     let failedKeys = new Set<string>();
-    let failedSteps: string[] = [];
+    failedSteps = [];
     const entriesToApply = fromRemote.filter(
       (entry) => settings.categories[entry.category]?.enabled !== false,
     );
@@ -1753,9 +1787,15 @@ async function executeSync(
         window.dispatchEvent(new CustomEvent("friday:ai-schedule-changed"));
       });
     }
+    recordLog(failedSteps);
     return result;
   } catch (err) {
     const info = classifySyncError(err);
+    recordLog(
+      failedSteps.includes(info.kind)
+        ? failedSteps
+        : [...failedSteps, info.kind],
+    );
     const failedAt = Date.now();
     consecutiveFailures = info.retryable ? consecutiveFailures + 1 : 0;
     const retryDelayMs = info.retryable
@@ -1788,9 +1828,10 @@ async function executeSync(
 /** Pull remote changes, merge, apply and push the merged document. */
 export async function runSync(
   personId: number,
-  opts: { direction?: "both" | "push" | "pull" } = {},
+  opts: { direction?: "both" | "push" | "pull"; trigger?: SyncLogTrigger } = {},
 ): Promise<SyncResult> {
   const direction = opts.direction ?? "both";
+  const trigger = opts.trigger ?? getLastSyncTriggerReason() ?? "manual";
   while (running) {
     if (runningPerson === personId && runningDirection === direction) {
       return running;
@@ -1807,7 +1848,7 @@ export async function runSync(
       runningDirection = null;
     }
   }
-  const task = executeSync(personId, direction);
+  const task = executeSync(personId, direction, trigger);
   running = task;
   runningPerson = personId;
   runningDirection = direction;
@@ -1841,11 +1882,14 @@ function autoSyncAllowed(): boolean {
   return true;
 }
 
-async function autoSyncOnce(personId: number): Promise<void> {
+async function autoSyncOnce(
+  personId: number,
+  trigger: SyncLogTrigger = "auto",
+): Promise<void> {
   if (lastPerson !== personId) return;
   if (!autoSyncAllowed()) return;
   try {
-    await runSync(personId);
+    await runSync(personId, { trigger });
   } catch {
     // syncStatus carries the mapped Dutch error; triggers armed the retry.
   }
@@ -1857,14 +1901,14 @@ export function scheduleAutoSync(personId: number | null): void {
   lastPerson = personId;
   startSyncTriggers({
     personId,
-    run: () => autoSyncOnce(personId),
+    run: (reason) => autoSyncOnce(personId, reason),
     canRun: () => autoSyncAllowed(),
     getLastSyncAt: () => loadSyncSettings().lastSyncAt,
   });
   if (autoTimer) clearTimeout(autoTimer);
   autoTimer = setTimeout(() => {
     if (lastPerson == null) return;
-    void autoSyncOnce(lastPerson);
+    void autoSyncOnce(lastPerson, "auto");
   }, 3000);
   if (!autoInterval) {
     autoInterval = setInterval(() => {
@@ -1876,7 +1920,7 @@ export function scheduleAutoSync(personId: number | null): void {
       if ((settings.encrypted || settings.remoteEncrypted) && !syncKey) return;
       if (typeof document !== "undefined" && document.hidden) return;
       if (isSyncTriggerBackoffActive()) return;
-      void autoSyncOnce(lastPerson);
+      void autoSyncOnce(lastPerson, "auto");
     }, 10 * 60_000);
   }
   if (typeof window !== "undefined" && !onlineListener) {
@@ -1885,7 +1929,7 @@ export function scheduleAutoSync(personId: number | null): void {
       clearSyncTriggerBackoff();
       if (autoTimer) clearTimeout(autoTimer);
       autoTimer = setTimeout(() => {
-        if (lastPerson != null) void autoSyncOnce(lastPerson);
+        if (lastPerson != null) void autoSyncOnce(lastPerson, "auto");
       }, 2000);
     };
     window.addEventListener("online", onlineListener);
