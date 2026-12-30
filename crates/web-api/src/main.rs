@@ -7,6 +7,7 @@
 //! Routes (same-origin `/api` prefix; set `VITE_API_URL` for split hosting):
 //! - `GET  /health`
 //! - `POST /api/auth/login`    password-form login → token set (rate-limited)
+//! - `POST /api/auth/sso/exchange` browser SSO code exchange → token set (rate-limited)
 //! - `POST /api/auth/refresh`  refresh_token grant → fresh token set
 //! - `POST /api/auth/logout`   no-op acknowledgement (stateless)
 //! - `ANY  /api/magister/*`    Tier-A generic proxy
@@ -217,6 +218,7 @@ async fn index() -> impl IntoResponse {
         "endpoints": {
             "health": "GET /health",
             "login": "POST /api/auth/login",
+            "sso_exchange": "POST /api/auth/sso/exchange",
             "schools": "GET /api/auth/schools?q=...",
             "refresh": "POST /api/auth/refresh",
             "proxy": "ANY /api/magister/*",
@@ -304,6 +306,73 @@ async fn login(
             // Passwords, tokens and cookies never flow through here.
             eprintln!("[{cref}] login failed ({}): {}", e.status().as_u16(), e.log_detail());
             error_json(e.status(), e.message(), &cref)
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SsoExchangeBody {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    code_verifier: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
+}
+
+/// Stateless Magister browser-SSO code exchange. The browser verifies the
+/// redirect `state`; this route validates PKCE/nonce inputs before touching
+/// the network or consuming the per-IP login budget, then returns the same
+/// token shape as `/api/auth/login`.
+#[axum::debug_handler]
+async fn sso_exchange(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Result<Json<SsoExchangeBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        let cref = new_ref();
+        return error_json(StatusCode::BAD_REQUEST, auth::SSO_INCOMPLETE_MESSAGE, &cref);
+    };
+    let code = body.code.unwrap_or_default();
+    let code_verifier = body.code_verifier.unwrap_or_default();
+    let nonce = body.nonce.unwrap_or_default();
+    if !auth::valid_sso_exchange(&code, &code_verifier, &nonce) {
+        let cref = new_ref();
+        return error_json(StatusCode::BAD_REQUEST, auth::SSO_INCOMPLETE_MESSAGE, &cref);
+    }
+
+    let ip = client_ip(&headers, addr);
+    let blocked = {
+        let mut limits = state.limits.lock().await;
+        limits
+            .login_ip
+            .check_with_retry(&format!("magister-sso-ip:{ip}"))
+            .err()
+    };
+    if let Some(retry) = blocked {
+        return rate_limited(
+            retry,
+            "Te veel inlogpogingen, probeer het later opnieuw.",
+            "magister-sso-ip",
+        );
+    }
+
+    match auth::sso_exchange(&state.no_redirect, &code, &code_verifier, &nonce).await {
+        Ok(ok) => (StatusCode::OK, Json(serde_json::to_value(&ok).unwrap())).into_response(),
+        Err(e) => {
+            let status = e.status();
+            let cref = new_ref();
+            // Static reason only: no codes, verifiers, nonces, tokens or
+            // upstream error bodies ever reach the logs.
+            eprintln!(
+                "[{cref}] magister sso exchange failed (HTTP {}): {}",
+                status.as_u16(),
+                e.reason()
+            );
+            error_json(status, e.message(), &cref)
         }
     }
 }
@@ -628,6 +697,7 @@ fn build_router(state: AppState, cors: CorsLayer) -> Router {
     // Auth: tiny bodies, no-store + hardening headers on every response.
     let auth_routes = Router::new()
         .route("/api/auth/login", post(login))
+        .route("/api/auth/sso/exchange", post(sso_exchange))
         .route("/api/auth/schools", get(schools::schools))
         .route("/api/auth/refresh", post(refresh))
         .route("/api/auth/logout", post(logout))
@@ -857,6 +927,58 @@ mod ref_tests {
             .unwrap();
         // 413 comes from the body-limit layer before any Magister I/O.
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn sso_exchange_route_rejects_malformed_requests_without_network() {
+        let app = test_app(CorsLayer::new());
+        let verifier = "a".repeat(64);
+        let code_marker = "sso-code-marker";
+        let nonce_marker = "NonceMarker12345678";
+        let cases = [
+            serde_json::json!({}),
+            serde_json::json!({"code": code_marker, "codeVerifier": verifier}),
+            serde_json::json!({"code": "has space", "codeVerifier": verifier, "nonce": nonce_marker}),
+            serde_json::json!({"codeVerifier": verifier, "nonce": nonce_marker}),
+            serde_json::json!({"code": code_marker, "codeVerifier": "short", "nonce": nonce_marker}),
+            serde_json::json!({"code": code_marker, "codeVerifier": verifier, "nonce": "short"}),
+            serde_json::json!({"code": code_marker, "codeVerifier": verifier, "nonce": "bad-nonce-marker!"}),
+            serde_json::json!({"code": "c".repeat(2049), "codeVerifier": verifier, "nonce": nonce_marker}),
+        ];
+        for body in cases {
+            let resp = app
+                .clone()
+                .oneshot(with_peer(post_json(
+                    "/api/auth/sso/exchange",
+                    serde_json::to_vec(&body).unwrap(),
+                )))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["error"], auth::SSO_INCOMPLETE_MESSAGE);
+            assert!(json["ref"].as_str().is_some());
+            assert!(!text.contains(code_marker));
+            assert!(!text.contains(nonce_marker));
+            assert!(!text.contains(&"a".repeat(43)));
+            assert!(!text.contains(&"c".repeat(43)));
+        }
+
+        // Malformed JSON also answers 400 with the static message, never echo.
+        let marker_body = b"{bad-json-marker".to_vec();
+        let resp = app
+            .clone()
+            .oneshot(with_peer(post_json("/api/auth/sso/exchange", marker_body)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["error"], auth::SSO_INCOMPLETE_MESSAGE);
+        assert!(!text.contains("bad-json-marker"));
     }
 
     #[tokio::test]

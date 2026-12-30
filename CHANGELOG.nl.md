@@ -2,6 +2,16 @@
 
 Deze changelog is voor leerlingen geschreven. Nieuwe versies staan bovenaan.
 
+## 2.32.0
+
+### Nieuw
+
+- **Inloggen via je school op de webversie.** Kies "Log in via je school (Google/Microsoft)" en log in met je Magisterschoolaccount (SSO). Op Windows en Linux helpt een klein hulpprogramma dat een code toont die je plakt. Gevorderd? Je kunt de code ook via de console ophalen. De desktop-app ondersteunt inloggen via school rechtstreeks.
+
+### Opgelost
+
+- **Duidelijkere foutmeldingen bij inloggen.** Bij SSO-scholen of een verkeerd wachtwoord zie je nu een heldere melding wat er mis is.
+
 ## 2.31.0
 
 ### Nieuw
@@ -143,4 +153,3 @@ De grote opruim- en verbeterupdate: Friday is kleiner, veiliger en werkt op meer
 - **Huiswerk-sync haalt alleen wat nodig is.** Nieuw huiswerk en bijlagen krijgen voorrang; een mislukte pagina gooit de rest niet meer weg.
 - **Geen dubbele of verouderde AI-planningen** meer voor huiswerk dat al klaar is.
 - **Diverse kleine fixes** aan agenda, cijfers, berichten, vrienden en de app-link.
-

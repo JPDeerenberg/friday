@@ -57,3 +57,45 @@ export function formatMagisterSchoolError(error: unknown): string {
   if (typeof error === "string" && error.trim()) return error.trim();
   return "Scholen ophalen mislukt. Probeer het opnieuw.";
 }
+
+/**
+ * Turn a Magister login error into Dutch next-step text. 400/401 messages
+ * from our web-api (SSO expired, school not found, forced password change)
+ * are already user-facing, so pass them through verbatim before the legacy
+ * regex mapping.
+ */
+export function formatMagisterLoginError(error: unknown): string {
+  if (error && typeof error === "object") {
+    const { status, message } = error as {
+      status?: unknown;
+      message?: unknown;
+    };
+    if (
+      (status === 400 || status === 401) &&
+      typeof message === "string" &&
+      message.trim()
+    ) {
+      return message.trim();
+    }
+  }
+  const e = error as
+    | { withRef?: () => unknown; message?: unknown; toString?: () => string }
+    | null
+    | undefined;
+  const text = String(e?.withRef?.() ?? e?.message ?? e?.toString?.() ?? "");
+  if (/\b429\b|te veel|too many|rate.?limit/i.test(text)) {
+    return "Te veel inlogpogingen. Wacht een minuut en probeer het opnieuw.";
+  }
+  if (/school|niet gevonden|\b404\b/i.test(text)) {
+    return "Deze school is niet gevonden. Controleer de schoolnaam.";
+  }
+  if (/wachtwoord|ongeldig|invalid|unauthorized|\b401\b/i.test(text)) {
+    return "Gebruikersnaam of wachtwoord is niet juist.";
+  }
+  if (
+    /bereikbaar|unavailable|\b50[234]\b|timeout|netwerk|network/i.test(text)
+  ) {
+    return "Magister of de server is even niet bereikbaar. Probeer het over een minuut opnieuw.";
+  }
+  return text || "Inloggen mislukt.";
+}

@@ -18,6 +18,7 @@ import {
   setActiveProvider,
 } from "./provider.ts";
 import { getSomtodaySessionSummary } from "./somtoday-api.ts";
+import { clearMagisterSsoAttempt } from "./magister-sso.ts";
 import { studentIdToPersonId } from "./somtoday-web.ts";
 import * as tierB from "./web-tier-b.ts";
 import {
@@ -412,6 +413,11 @@ export async function logout(): Promise<void> {
     });
   } finally {
     __clearSomtodayPersonIdCache();
+    try {
+      clearMagisterSsoAttempt();
+    } catch {
+      // Best-effort: a blocked sessionStorage must not fail logout.
+    }
     setActiveProvider("magister");
   }
 }

@@ -8,12 +8,16 @@
 
 use std::collections::HashMap;
 
-use magister_core::auth::AuthFlow;
+use magister_core::auth::{AuthError, AuthFlow};
 use magister_core::cookies::Jar;
 use magister_core::jsparser;
 use magister_core::tokens::TokenSet;
 
 const ACCOUNTS: &str = "https://accounts.magister.net";
+const SSO_SIGN_ON_MESSAGE: &str = "Deze school logt in via single sign-on. Log in via je school.";
+pub const SSO_INCOMPLETE_MESSAGE: &str = "De Magister-login is onvolledig. Open de login opnieuw.";
+const SSO_EXPIRED_MESSAGE: &str =
+    "De Magister-login is verlopen of al gebruikt. Open de login opnieuw.";
 
 /// User-facing failure. Messages are Dutch, static, and secret-free.
 #[derive(Debug)]
@@ -50,6 +54,16 @@ impl LoginError {
             LoginError::BadRequest(m) | LoginError::Unauthorized(m) => m.to_string(),
             LoginError::UpstreamThrottled => "upstream throttled".to_string(),
             LoginError::Upstream(d) => d.clone(),
+        }
+    }
+
+    /// Static secret-free label for server logs.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            LoginError::BadRequest(_) => "bad_request",
+            LoginError::Unauthorized(_) => "unauthorized",
+            LoginError::UpstreamThrottled => "upstream_throttled",
+            LoginError::Upstream(_) => "upstream",
         }
     }
 
@@ -247,6 +261,28 @@ fn valid_tenant_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+fn is_pkce_charset(value: &str) -> bool {
+    value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-'))
+}
+
+pub fn valid_sso_code(value: &str) -> bool {
+    (1..=2048).contains(&value.len()) && is_pkce_charset(value)
+}
+
+pub fn valid_sso_verifier(value: &str) -> bool {
+    (43..=128).contains(&value.len()) && is_pkce_charset(value)
+}
+
+pub fn valid_sso_nonce(value: &str) -> bool {
+    (16..=128).contains(&value.len()) && value.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+pub fn valid_sso_exchange(code: &str, code_verifier: &str, nonce: &str) -> bool {
+    valid_sso_code(code) && valid_sso_verifier(code_verifier) && valid_sso_nonce(nonce)
+}
+
 fn parse_tenant_search_id(search_text: &str) -> Result<String, LoginError> {
     let search: serde_json::Value = serde_json::from_str(search_text)
         .map_err(|_| LoginError::Unauthorized("School niet gevonden."))?;
@@ -351,9 +387,7 @@ pub async fn password_login(
                 .map(|s| !s.is_empty())
                 .unwrap_or(false);
             if idps > 0 && !has_authcode {
-                return Err(LoginError::BadRequest(
-                    "Deze school logt in via single sign-on — gebruik de desktop-app.",
-                ));
+                return Err(LoginError::BadRequest(SSO_SIGN_ON_MESSAGE));
             }
             if has_authcode {
                 // Lucky path: session already carries an authcode, skip JS scrape.
@@ -402,6 +436,105 @@ pub async fn password_login(
         password,
     )
     .await
+}
+
+/// Stateless browser SSO code exchange for Magister. The browser already
+/// verified the redirect `state`; PKCE + nonce bind the code and id_token to
+/// that login attempt. No secret is logged or stored.
+pub async fn sso_exchange(
+    http: &reqwest::Client,
+    code: &str,
+    code_verifier: &str,
+    nonce: &str,
+) -> Result<LoginOk, LoginError> {
+    let auth = AuthFlow {
+        code_verifier: code_verifier.to_string(),
+        state: String::new(),
+        nonce: nonce.to_string(),
+    };
+    let redirect_url = format!("m6loapp://oauth2redirect/?code={code}");
+    let tok = auth
+        .exchange_code(&redirect_url)
+        .await
+        .map_err(|error| match error {
+            AuthError::TokenExchangeFailed(_) => LoginError::Unauthorized(SSO_EXPIRED_MESSAGE),
+            _ => LoginError::Upstream("sso token exchange failed".into()),
+        })?;
+    auth.verify_id_token_nonce(&tok.id_token)
+        .map_err(|_| LoginError::Upstream("sso id token invalid".into()))?;
+    if tok.refresh_token.as_deref().unwrap_or_default().is_empty() {
+        return Err(LoginError::Upstream("sso refresh token missing".into()));
+    }
+    let api_url = AuthFlow::discover_api_endpoint(&tok.access_token)
+        .await
+        .map_err(|_| LoginError::Upstream("sso discovery failed".into()))?;
+    let mut sess = Session {
+        client: http.clone(),
+        jar: Jar::default(),
+    };
+    let (account_id, person_id) = resolve_account(&mut sess, &api_url, &tok.access_token).await?;
+    let mut ts = TokenSet::from_response(&tok, &api_url);
+    ts.person_id = Some(person_id);
+    ts.account_uuid = Some(account_id.clone());
+    Ok(LoginOk::from_token_set(ts, account_id))
+}
+
+async fn resolve_account(
+    sess: &mut Session,
+    api_url: &str,
+    token: &str,
+) -> Result<(String, i64), LoginError> {
+    let current: serde_json::Value = sess
+        .get_with(&format!("{api_url}/sessions/current"), &[], Some(token))
+        .await?
+        .json()
+        .await?;
+    let account_href = current["links"]["account"]["href"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let account_id = account_href
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    if account_id.is_empty() {
+        return Err(LoginError::Upstream("account lookup failed".into()));
+    }
+    let acc: serde_json::Value = sess
+        .get_with(
+            &format!("{api_url}/accounts/{account_id}"),
+            &[],
+            Some(token),
+        )
+        .await?
+        .json()
+        .await?;
+    let person_id: i64 = if let Some(h) = acc["links"]["leerling"]["href"].as_str() {
+        h.rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .parse()
+            .unwrap_or(0)
+    } else if let Some(h) = acc["links"]["ouder"]["href"].as_str() {
+        let parent_id = h.rsplit('/').next().unwrap_or_default();
+        let kids: serde_json::Value = sess
+            .get_with(
+                &format!("{api_url}/personen/{parent_id}/kinderen"),
+                &[],
+                Some(token),
+            )
+            .await?
+            .json()
+            .await?;
+        kids["Items"][0]["Id"].as_i64().unwrap_or(0)
+    } else {
+        0
+    };
+    if person_id == 0 {
+        return Err(LoginError::Upstream("person lookup failed".into()));
+    }
+    Ok((account_id, person_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -523,60 +656,7 @@ async fn finish_with_authcode(
     let app_token = fragment_access_token(&header_location(&r)?)
         .ok_or_else(|| LoginError::Upstream("app token missing".into()))?;
 
-    let current: serde_json::Value = sess
-        .get_with(
-            &format!("{api_url}/sessions/current"),
-            &[],
-            Some(&app_token),
-        )
-        .await?
-        .json()
-        .await?;
-    let account_href = current["links"]["account"]["href"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let account_id = account_href
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    if account_id.is_empty() {
-        return Err(LoginError::Upstream("account lookup failed".into()));
-    }
-    let acc: serde_json::Value = sess
-        .get_with(
-            &format!("{api_url}/accounts/{account_id}"),
-            &[],
-            Some(&app_token),
-        )
-        .await?
-        .json()
-        .await?;
-    let person_id: i64 = if let Some(h) = acc["links"]["leerling"]["href"].as_str() {
-        h.rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .parse()
-            .unwrap_or(0)
-    } else if let Some(h) = acc["links"]["ouder"]["href"].as_str() {
-        let parent_id = h.rsplit('/').next().unwrap_or_default();
-        let kids: serde_json::Value = sess
-            .get_with(
-                &format!("{api_url}/personen/{parent_id}/kinderen"),
-                &[],
-                Some(&app_token),
-            )
-            .await?
-            .json()
-            .await?;
-        kids["Items"][0]["Id"].as_i64().unwrap_or(0)
-    } else {
-        0
-    };
-    if person_id == 0 {
-        return Err(LoginError::Upstream("person lookup failed".into()));
-    }
+    let (account_id, person_id) = resolve_account(sess, &api_url, &app_token).await?;
 
     // 5. Spike-0 exchange: warm session cookies + M6LOAPP PKCE → refresh_token.
     // Attempt 1: desktop-identical. Attempt 2: with tenant acr + login hint.
@@ -686,6 +766,34 @@ mod tests {
             parse_tenant_search_id("not json"),
             Err(LoginError::Unauthorized(_))
         ));
+    }
+
+    #[test]
+    fn sso_validation_rules() {
+        assert!(valid_sso_code("ABCdef-._~019"));
+        assert!(!valid_sso_code(""));
+        assert!(!valid_sso_code(&"a".repeat(2049)));
+        assert!(!valid_sso_code("has space"));
+        assert!(!valid_sso_code("has/slash"));
+        assert!(valid_sso_verifier(&"a".repeat(43)));
+        assert!(valid_sso_verifier(&"a".repeat(128)));
+        assert!(!valid_sso_verifier(&"a".repeat(42)));
+        assert!(!valid_sso_verifier(&"a".repeat(129)));
+        assert!(!valid_sso_verifier(&format!("{}!", "a".repeat(43))));
+        assert!(valid_sso_nonce(&"A1".repeat(8)));
+        assert!(!valid_sso_nonce(&"A1".repeat(7)));
+        assert!(!valid_sso_nonce(&format!("{}!", "A1".repeat(8))));
+        assert!(valid_sso_exchange("abc", &"a".repeat(43), &"N".repeat(16)));
+        assert!(!valid_sso_exchange("abc", &"a".repeat(42), &"N".repeat(16)));
+    }
+
+    #[test]
+    fn sso_sign_on_message_mentions_single_sign_on() {
+        assert_eq!(
+            SSO_SIGN_ON_MESSAGE,
+            "Deze school logt in via single sign-on. Log in via je school."
+        );
+        assert!(SSO_SIGN_ON_MESSAGE.contains("single sign-on"));
     }
 
     #[test]

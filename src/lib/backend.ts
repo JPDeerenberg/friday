@@ -948,6 +948,84 @@ export class WebBackend implements Backend {
   }
 
   /**
+   * Complete a Magister browser SSO attempt: exchange the authorization code
+   * for tokens via `POST /auth/sso/exchange`. Health-check first so a sleeping
+   * free-tier server never receives a single-use code; then exactly one
+   * exchange POST (no automatic retry).
+   */
+  async magisterSsoExchange(
+    code: string,
+    codeVerifier: string,
+    nonce: string,
+  ): Promise<PasswordLoginResult> {
+    const healthy = await probeServerHealth(apiHealthUrl(this.base), {
+      force: true,
+    });
+    if (!healthy) throw new WebApiError(503, SERVER_STARTING_MESSAGE);
+    let res: Response;
+    try {
+      res = await apiFetch(
+        `${this.base}/auth/sso/exchange`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code, codeVerifier, nonce }),
+        },
+        { timeoutMs: 65_000, bypassBreaker: true },
+      );
+    } catch (e) {
+      if (e instanceof WebApiError) throw e;
+      throw new WebApiError(
+        0,
+        "De server is niet bereikbaar. Probeer het opnieuw.",
+      );
+    }
+    if (res.status === 404)
+      throw new WebApiError(404, "De server is nog niet bijgewerkt.");
+    if (!res.ok) {
+      const fallback = isServerStartingStatus(res.status)
+        ? SERVER_STARTING_MESSAGE
+        : res.status === 429
+          ? "Te veel inlogpogingen, probeer het later opnieuw."
+          : `Magister-login voltooien mislukt (HTTP ${res.status})`;
+      await throwApiError(res, fallback);
+    }
+    const payload = await parseJsonResponse(res);
+    const root =
+      payload && typeof payload === "object" && !Array.isArray(payload)
+        ? (payload as Record<string, unknown>)
+        : null;
+    const tokenValue = root?.["tokens"];
+    const tokenRecord =
+      tokenValue && typeof tokenValue === "object" && !Array.isArray(tokenValue)
+        ? (tokenValue as Record<string, unknown>)
+        : null;
+    const tokensValid =
+      !!tokenRecord &&
+      ["accessToken", "refreshToken", "expiresAt", "apiEndpoint"].every(
+        (key) => typeof tokenRecord[key] === "string",
+      ) &&
+      (tokenRecord["personId"] === undefined ||
+        tokenRecord["personId"] === null ||
+        typeof tokenRecord["personId"] === "number");
+    if (
+      !root ||
+      typeof root["accountId"] !== "string" ||
+      !tokenRecord ||
+      !tokensValid
+    ) {
+      throw new WebApiError(
+        502,
+        "Onverwacht antwoord van de server. Probeer het opnieuw.",
+      );
+    }
+    return {
+      tokens: tokenRecord as unknown as SessionTokens,
+      accountId: root["accountId"] as string,
+    };
+  }
+
+  /**
    * Runtime school list for the Somtoday web login. Safe GET, so cold-start
    * retries go through `withServerStartingRetry` (breaker state stays honest).
    */
@@ -1435,6 +1513,14 @@ export class DemoBackend extends WebBackend {
   override readonly kind = "web" as const;
 
   override async login(): Promise<PasswordLoginResult> {
+    return { tokens: demoSessionTokens(), accountId: "demo-account" };
+  }
+
+  override async magisterSsoExchange(
+    _code: string,
+    _codeVerifier: string,
+    _nonce: string,
+  ): Promise<PasswordLoginResult> {
     return { tokens: demoSessionTokens(), accountId: "demo-account" };
   }
 

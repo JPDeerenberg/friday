@@ -43,10 +43,22 @@
   import { sessionProvider, setActiveProvider } from "#lib/provider.ts";
   import {
     MAGISTER_SCHOOL_QUERY_MIN,
+    formatMagisterLoginError,
     formatMagisterSchoolError,
     magisterSchoolQueryReady,
     type MagisterSchool,
   } from "#lib/magister-web.ts";
+  import {
+    MAGISTER_SSO_HELPER_FILENAMES,
+    buildMagisterSsoHelperScript,
+    clearMagisterSsoAttempt,
+    createMagisterSsoStart,
+    loadMagisterSsoAttempt,
+    parseMagisterSsoPaste,
+    saveMagisterSsoAttempt,
+    type MagisterSsoHelperKind,
+  } from "#lib/magister-sso.ts";
+  import { probeWebServerHealth, type SessionTokens } from "#lib/backend.ts";
   import SomtodayProbe from "#lib/components/SomtodayProbe.svelte";
   import type { SomtodayProbeAuthEvent } from "#lib/somtoday-probe.ts";
   import {
@@ -692,23 +704,7 @@
 
   /** Turn provider/server errors into a Dutch next step. */
   function friendlyLoginError(e: any): string {
-    const raw = e?.withRef?.() ?? e?.message ?? e?.toString?.() ?? "";
-    const text = String(raw);
-    if (/\b429\b|te veel|too many|rate.?limit/i.test(text)) {
-      return "Te veel inlogpogingen. Wacht een minuut en probeer het opnieuw.";
-    }
-    if (/school|niet gevonden|\b404\b/i.test(text)) {
-      return "Deze school is niet gevonden. Controleer de schoolnaam.";
-    }
-    if (/wachtwoord|ongeldig|invalid|unauthorized|\b401\b/i.test(text)) {
-      return "Gebruikersnaam of wachtwoord is niet juist.";
-    }
-    if (
-      /bereikbaar|unavailable|\b50[234]\b|timeout|netwerk|network/i.test(text)
-    ) {
-      return "Magister of de server is even niet bereikbaar. Probeer het over een minuut opnieuw.";
-    }
-    return text || "Inloggen mislukt.";
+    return formatMagisterLoginError(e);
   }
   let magisterSchoolQuery = $state("");
   let magisterSchools = $state<MagisterSchool[]>([]);
@@ -724,6 +720,37 @@
   let username = $state("");
   let password = $state("");
   let showPassword = $state(false);
+
+  type MagisterSsoPlatform = "windows" | "mac" | "linux" | "mobile" | "other";
+
+  function detectMagisterSsoPlatform(): MagisterSsoPlatform {
+    if (typeof navigator === "undefined") return "other";
+    const ua = navigator.userAgent ?? "";
+    const platform =
+      (navigator as any).userAgentData?.platform || navigator.platform || "";
+    const both = `${platform} ${ua}`;
+    if (
+      /android|iphone|ipad|ipod|mobile/i.test(ua) ||
+      (/mac/i.test(platform) && navigator.maxTouchPoints > 1)
+    ) {
+      return "mobile";
+    }
+    if (/win/i.test(both)) return "windows";
+    if (/mac/i.test(both)) return "mac";
+    if (/linux/i.test(both)) return "linux";
+    return "other";
+  }
+
+  const magisterSsoPlatform = detectMagisterSsoPlatform();
+  let magisterSsoOpen = $state(false);
+  let magisterSsoPreparing = $state(false);
+  let magisterSsoExchanging = $state(false);
+  let magisterSsoPaste = $state("");
+  let magisterSsoError = $state("");
+  let magisterSsoStatus = $state("");
+  let magisterSsoNotice = $state("");
+  let magisterSsoLink = $state("");
+  let magisterSsoLinkCopied = $state(false);
 
   $effect(() => {
     const seq = ++magisterSchoolRequestSeq;
@@ -801,6 +828,21 @@
     magisterManualSchool = "";
   }
 
+  async function finishMagisterWebLogin(tokens: SessionTokens): Promise<void> {
+    clearMagisterSsoAttempt();
+    await saveWebSession(tokens);
+    password = "";
+    accountInfo.set(await webRequest("GET", "account?noCache=0"));
+    const pid = tokens.personId;
+    if (pid == null) throw new Error("Geen leerling gevonden bij dit account.");
+    personId.set(pid);
+    isLoggedIn.set(true);
+    try {
+      const pic = await webRequestBytes(`leerlingen/${pid}/foto`);
+      profilePicture.set(pic ? bytesToBase64(pic) : null);
+    } catch (_) {}
+  }
+
   async function startWebLogin() {
     const schoolName = magisterSchoolId
       ? magisterSchoolName
@@ -817,33 +859,167 @@
     error = "";
     startLoginTimer();
     try {
-      const { webBackend, saveWebSession, webRequest, webRequestBytes } =
-        await import("#lib/web-session.ts");
-      const be = webBackend();
-      const result = await be.login(
+      const result = await webBackend().login(
         schoolName,
         username.trim(),
         password,
         magisterSchoolId || undefined,
       );
-      await saveWebSession(result.tokens);
-      // Password is only in this function's scope — drop it immediately.
-      password = "";
-      accountInfo.set(await webRequest("GET", "account?noCache=0"));
-      const pid = result.tokens.personId;
-      if (pid == null)
-        throw new Error("Geen leerling gevonden bij dit account.");
-      personId.set(pid);
-      isLoggedIn.set(true);
-      try {
-        const pic = await webRequestBytes(`leerlingen/${pid}/foto`);
-        profilePicture.set(pic ? bytesToBase64(pic) : null);
-      } catch (_) {}
+      await finishMagisterWebLogin(result.tokens);
+      // Stay loading until the isLoggedIn effect clears it.
     } catch (e: any) {
-      error = friendlyLoginError(e);
+      const message = friendlyLoginError(e);
       loading = false;
+      if (/single[\s-]*sign[\s-]*on/i.test(message)) {
+        password = "";
+        openMagisterSsoPanel(message);
+      } else {
+        error = message;
+      }
     } finally {
       stopLoginTimer();
+    }
+  }
+
+  function openMagisterSsoPanel(notice = ""): void {
+    error = "";
+    magisterSsoOpen = true;
+    magisterSsoNotice = notice;
+    magisterSsoPaste = "";
+    magisterSsoError = "";
+    magisterSsoStatus = "";
+    magisterSsoLink = "";
+    magisterSsoLinkCopied = false;
+    clearMagisterSsoAttempt();
+    void probeWebServerHealth().catch(() => {});
+  }
+
+  function closeMagisterSsoPanel(): void {
+    magisterSsoOpen = false;
+    magisterSsoNotice = "";
+    magisterSsoPaste = "";
+    magisterSsoError = "";
+    magisterSsoStatus = "";
+    magisterSsoLink = "";
+    magisterSsoLinkCopied = false;
+    clearMagisterSsoAttempt();
+  }
+
+  async function downloadMagisterSsoHelper(): Promise<void> {
+    if (magisterSsoPlatform === "mobile") {
+      magisterSsoError = "Dit werkt alleen op een computer.";
+      return;
+    }
+    if (magisterSsoPlatform === "mac") {
+      magisterSsoError =
+        "Op macOS is er geen hulpprogramma. Gebruik de methode onder Gevorderd.";
+      return;
+    }
+    if (magisterSsoPreparing) return;
+    magisterSsoPreparing = true;
+    magisterSsoError = "";
+    magisterSsoNotice = "";
+    magisterSsoStatus = "";
+    try {
+      const kind: MagisterSsoHelperKind =
+        magisterSsoPlatform === "windows" ? "cmd" : "sh";
+      const { attempt, url } = await createMagisterSsoStart();
+      saveMagisterSsoAttempt(attempt);
+      const filename = MAGISTER_SSO_HELPER_FILENAMES[kind];
+      const script = buildMagisterSsoHelperScript(kind, url);
+      const blob = new Blob([script], {
+        type: "text/plain;charset=utf-8",
+      });
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      magisterSsoStatus = `${filename} gedownload. Open het bestand om in te loggen.`;
+    } catch (e) {
+      magisterSsoError = formatMagisterLoginError(e);
+    } finally {
+      magisterSsoPreparing = false;
+    }
+  }
+
+  async function copyMagisterSsoLink(): Promise<void> {
+    if (magisterSsoPreparing) return;
+    magisterSsoPreparing = true;
+    magisterSsoError = "";
+    magisterSsoNotice = "";
+    magisterSsoStatus = "";
+    magisterSsoLinkCopied = false;
+    try {
+      const { attempt, url } = await createMagisterSsoStart();
+      saveMagisterSsoAttempt(attempt);
+      magisterSsoLink = url;
+      try {
+        await navigator.clipboard.writeText(url);
+        magisterSsoLinkCopied = true;
+      } catch {
+        // Clipboard may be unavailable; the link stays visible and selectable.
+      }
+    } catch (e) {
+      magisterSsoError = formatMagisterLoginError(e);
+    } finally {
+      magisterSsoPreparing = false;
+    }
+  }
+
+  function onMagisterSsoPaste(e: ClipboardEvent): void {
+    const text = e.clipboardData?.getData("text") ?? "";
+    if (!text.trim()) return;
+    e.preventDefault();
+    magisterSsoPaste = text.trim();
+    void completeMagisterSso(text.trim());
+  }
+
+  async function completeMagisterSso(inputOverride?: string): Promise<void> {
+    if (magisterSsoExchanging || magisterSsoPreparing) return;
+    const input = inputOverride ?? magisterSsoPaste;
+    magisterSsoError = "";
+    magisterSsoStatus = "";
+    if (!input.trim()) {
+      magisterSsoError =
+        "Plak eerst de code of link die het hulpprogramma toont.";
+      return;
+    }
+    const attempt = loadMagisterSsoAttempt();
+    if (!attempt) {
+      magisterSsoPaste = "";
+      magisterSsoError =
+        "Deze inlogpoging is verlopen of ontbreekt. Download het hulpprogramma opnieuw.";
+      return;
+    }
+    let parsed: { code: string; state: string };
+    try {
+      parsed = parseMagisterSsoPaste(input, attempt.state);
+    } catch (e) {
+      magisterSsoError =
+        e instanceof Error && e.message.trim()
+          ? e.message.trim()
+          : "Ongeldige Magister-code of -link.";
+      return;
+    }
+    magisterSsoExchanging = true;
+    try {
+      const result = await webBackend().magisterSsoExchange(
+        parsed.code,
+        attempt.verifier,
+        attempt.nonce,
+      );
+      await finishMagisterWebLogin(result.tokens);
+      magisterSsoPaste = "";
+      magisterSsoLink = "";
+      magisterSsoStatus = "Magister-login geslaagd";
+    } catch (e) {
+      magisterSsoError = formatMagisterLoginError(e);
+    } finally {
+      magisterSsoExchanging = false;
     }
   }
 
@@ -1471,7 +1647,192 @@
       {:else}
         {#if !isTauri}
           <!-- Web build: school + username + password (no browser redirect to catch). -->
-          {#if !loading}
+          {#if magisterSsoOpen && !loading}
+            <div
+              class="rounded-xl border border-surface-600 bg-surface-900/70 p-3 space-y-3"
+            >
+              <p class="text-sm font-medium text-gray-200">
+                Met schoollogin werkt het gewone formulier niet. Doe dit:
+              </p>
+              <p class="text-xs text-gray-400 leading-relaxed">
+                Op een computer ondersteunt de Friday desktop-app schoollogin
+                rechtstreeks, zonder hulpprogramma.
+              </p>
+              {#if magisterSsoNotice}
+                <p
+                  class="rounded-lg bg-amber-500/10 border border-amber-500/20 px-3 py-2 text-xs text-amber-200"
+                >
+                  {magisterSsoNotice}
+                </p>
+              {/if}
+              <div class="space-y-2">
+                <p class="text-xs font-medium text-gray-300">
+                  Makkelijk (standaard)
+                </p>
+                {#if magisterSsoPlatform === "mobile"}
+                  <p class="text-xs text-gray-300 leading-relaxed">
+                    Dit werkt alleen op een computer. Log in via de Friday
+                    desktop-app of mobiele app.
+                  </p>
+                {:else if magisterSsoPlatform === "mac"}
+                  <ol
+                    class="text-xs text-gray-300 space-y-1.5 list-decimal pl-4 leading-relaxed"
+                  >
+                    <li>
+                      Op macOS is er geen hulpprogramma. Gebruik de methode
+                      onder <strong>Gevorderd</strong>.
+                    </li>
+                    <li>Plak de gekopieerde regel hieronder in Friday.</li>
+                  </ol>
+                {:else}
+                  <Button
+                    variant="tonal"
+                    onclick={downloadMagisterSsoHelper}
+                    disabled={magisterSsoPreparing}
+                    class="w-full"
+                  >
+                    {magisterSsoPreparing
+                      ? "Bezig..."
+                      : "Download hulpprogramma"}
+                  </Button>
+                  <p class="text-[11px] text-gray-500">
+                    Windows: friday-sso-login.cmd · Linux: friday-sso-login.sh
+                  </p>
+                  {#if magisterSsoPlatform === "linux"}
+                    <p class="text-[11px] text-amber-300/80 leading-relaxed">
+                      Op Linux kan m6loapp: op oudere xdg-utils (niet-GNOME/KDE)
+                      niet automatisch openen. Gebruik dan de methode onder
+                      <strong>Gevorderd</strong>.
+                    </p>
+                  {/if}
+                  <ol
+                    class="text-xs text-gray-300 space-y-1.5 list-decimal pl-4 leading-relaxed"
+                  >
+                    <li>Download het hulpprogramma.</li>
+                    <li>
+                      Voer het uit en log in. Het programma toont de code en
+                      kopieert die.
+                    </li>
+                    <li>Plak de code hieronder in Friday.</li>
+                  </ol>
+                {/if}
+              </div>
+              <details
+                class="rounded-lg border border-surface-700/60 bg-surface-950/40 p-3"
+              >
+                <summary
+                  class="cursor-pointer text-xs font-medium text-gray-300"
+                >
+                  Gevorderd
+                </summary>
+                <div class="space-y-2 pt-3">
+                  <Button
+                    variant="tonal"
+                    onclick={copyMagisterSsoLink}
+                    disabled={magisterSsoPreparing}
+                    class="w-full"
+                  >
+                    {magisterSsoPreparing ? "Bezig..." : "Kopieer loginlink"}
+                  </Button>
+                  {#if magisterSsoLink}
+                    <div class="space-y-1">
+                      <input
+                        type="text"
+                        readonly
+                        value={magisterSsoLink}
+                        aria-label="Magister loginlink"
+                        class="w-full px-2 py-1.5 rounded-lg bg-surface-950 border border-surface-600 text-gray-300 text-[11px] font-mono"
+                      />
+                      {#if magisterSsoLinkCopied}
+                        <p class="text-[11px] text-emerald-300">
+                          Loginlink gekopieerd.
+                        </p>
+                      {:else}
+                        <p class="text-[11px] text-gray-500">
+                          Kopiëren naar het klembord lukte niet; selecteer en
+                          kopieer de link hierboven.
+                        </p>
+                      {/if}
+                    </div>
+                  {/if}
+                  <ol
+                    class="text-xs text-gray-400 space-y-1.5 list-decimal pl-4 leading-relaxed"
+                  >
+                    <li>Open een leeg tabblad en druk op F12.</li>
+                    <li>Kies <strong>Console</strong>.</li>
+                    <li>Zet <strong>Preserve log</strong> aan.</li>
+                    <li>
+                      Plak de loginlink in de console, druk op Enter en log in.
+                    </li>
+                    <li>
+                      Kopieer de regel met
+                      <code class="bg-surface-950 px-1 rounded">
+                        m6loapp://
+                      </code>
+                      (of de
+                      <code class="bg-surface-950 px-1 rounded">
+                        location:
+                      </code>-header onder <strong>Network</strong>) en plak die
+                      hieronder in Friday.
+                    </li>
+                  </ol>
+                </div>
+              </details>
+              <div class="space-y-2">
+                <label
+                  for="magister-sso-paste"
+                  class="block text-xs text-gray-400"
+                >
+                  Plak hier de code of link
+                </label>
+                <textarea
+                  id="magister-sso-paste"
+                  rows="3"
+                  bind:value={magisterSsoPaste}
+                  onpaste={onMagisterSsoPaste}
+                  onkeydown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void completeMagisterSso();
+                    }
+                  }}
+                  placeholder="m6loapp://... of de code van het hulpprogramma"
+                  class="w-full px-3 py-2 rounded-lg bg-surface-950 border border-surface-600 text-gray-200 placeholder-gray-600 focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500/50 text-[11px] font-mono"
+                ></textarea>
+                <p class="text-[11px] text-amber-300/80">
+                  Deel deze code met niemand. De code verloopt snel; plak hem
+                  meteen.
+                </p>
+                <Button
+                  onclick={() => void completeMagisterSso()}
+                  disabled={magisterSsoExchanging ||
+                    magisterSsoPreparing ||
+                    !magisterSsoPaste.trim()}
+                  class="w-full"
+                >
+                  {magisterSsoExchanging ? "Bezig..." : "Inloggen voltooien"}
+                </Button>
+              </div>
+              {#if magisterSsoStatus}
+                <p class="text-xs text-emerald-300">{magisterSsoStatus}</p>
+              {/if}
+              {#if magisterSsoError}
+                <div
+                  class="p-2.5 rounded-lg bg-red-500/10 border border-red-500/20 text-xs text-red-400"
+                >
+                  {magisterSsoError}
+                </div>
+              {/if}
+            </div>
+            <button
+              type="button"
+              onclick={closeMagisterSsoPanel}
+              disabled={magisterSsoExchanging}
+              class="mt-3 w-full text-xs text-gray-400 hover:text-gray-200 disabled:opacity-40"
+            >
+              Inloggen met wachtwoord
+            </button>
+          {:else if !loading}
             <div class="space-y-3">
               <div>
                 <label
@@ -1634,6 +1995,15 @@
                 wordt niet opgeslagen.
               {/if}
             </p>
+            <div class="pt-2 border-t border-surface-700/40 text-center">
+              <button
+                type="button"
+                onclick={() => openMagisterSsoPanel()}
+                class="text-xs text-primary-400 hover:text-primary-300"
+              >
+                Log in via je school (Google/Microsoft)
+              </button>
+            </div>
             <div
               class="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs text-gray-500"
             >
