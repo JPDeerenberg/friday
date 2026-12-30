@@ -2,7 +2,7 @@
   "name": "13-assignments-deadline-far",
   "nowMs": 1796558400000,
   "previous": {
-    "version": 1,
+    "version": 2,
     "assignments": [
       {
         "Id": 1,
@@ -26,7 +26,7 @@
   "expected": {
     "events": [],
     "state": {
-      "version": 1,
+      "version": 2,
       "assignments": [
         {
           "Id": 1,

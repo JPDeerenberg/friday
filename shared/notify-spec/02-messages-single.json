@@ -2,7 +2,7 @@
   "name": "02-messages-single",
   "nowMs": 1796558400000,
   "previous": {
-    "version": 1,
+    "version": 2,
     "messages": [
       {
         "id": 1,
@@ -70,7 +70,7 @@
       }
     ],
     "state": {
-      "version": 1,
+      "version": 2,
       "messages": [
         {
           "id": 1,

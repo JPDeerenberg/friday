@@ -46,6 +46,7 @@ test("shared notify-spec contains the required cases", () => {
     "grades-opened",
     "hidden-grade-returns",
     "hidden-grade-expires",
+    "missing-cijferid",
     "calendar-midnight-window",
   ]) {
     assert.ok(names.includes(needle), `missing fixture ${needle}`);

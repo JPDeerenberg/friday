@@ -2,7 +2,7 @@
   "name": "11-assignments-new",
   "nowMs": 1796558400000,
   "previous": {
-    "version": 1,
+    "version": 2,
     "assignments": [
       {
         "Id": 1,
@@ -40,7 +40,7 @@
       }
     ],
     "state": {
-      "version": 1,
+      "version": 2,
       "assignments": [
         {
           "Id": 1,

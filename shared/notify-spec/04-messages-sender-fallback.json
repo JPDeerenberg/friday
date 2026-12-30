@@ -2,7 +2,7 @@
   "name": "04-messages-sender-fallback",
   "nowMs": 1796558400000,
   "previous": {
-    "version": 1,
+    "version": 2,
     "messages": [
       {
         "id": 1,
@@ -49,7 +49,7 @@
       }
     ],
     "state": {
-      "version": 1,
+      "version": 2,
       "messages": [
         {
           "id": 1,

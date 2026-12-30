@@ -1,0 +1,75 @@
+{
+  "name": "27-grade-missing-cijferid-fallback",
+  "nowMs": 1796558400000,
+  "previous": {
+    "version": 2,
+    "grades": [
+      {
+        "CijferId": 1,
+        "CijferStr": "7,5",
+        "CijferKolom": {
+          "KolomOmschrijving": "toets 1"
+        },
+        "Vak": {
+          "Omschrijving": "Wiskunde",
+          "Afkorting": "WI"
+        }
+      }
+    ],
+    "calendarSyncedAt": 1796554800000,
+    "lastSync": 1796554800000
+  },
+  "current": {
+    "grades": [
+      {
+        "CijferId": 1,
+        "CijferStr": "7,5",
+        "CijferKolom": {
+          "KolomOmschrijving": "toets 1"
+        },
+        "Vak": {
+          "Omschrijving": "Wiskunde",
+          "Afkorting": "WI"
+        }
+      },
+      {
+        "CijferStr": "9,1",
+        "CijferKolom": {
+          "KolomOmschrijving": "toets 2"
+        },
+        "Vak": {
+          "Omschrijving": "Wiskunde",
+          "Afkorting": "WI"
+        },
+        "DatumIngevoerd": "2026-12-06"
+      }
+    ]
+  },
+  "options": {},
+  "expected": {
+    "events": [
+      {
+        "type": "grade",
+        "page": "grades",
+        "id": "k:Wiskunde|toets 2|2026-12-06",
+        "title": "Nieuw cijfer",
+        "body": "Open Friday om je cijfer te bekijken",
+        "relevance": 15
+      }
+    ],
+    "state": {
+      "version": 2,
+      "grades": [
+        {
+          "CijferId": 1
+        },
+        {
+          "Key": "k:Wiskunde|toets 2|2026-12-06"
+        }
+      ],
+      "calendarSyncedAt": 1796554800000,
+      "notifiedDeadlines": {},
+      "lastSync": 1796558400000
+    }
+  }
+}

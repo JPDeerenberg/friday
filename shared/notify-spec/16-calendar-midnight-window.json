@@ -2,7 +2,7 @@
   "name": "16-calendar-midnight-window",
   "nowMs": 1796511900000,
   "previous": {
-    "version": 1,
+    "version": 2,
     "calendar": [
       {
         "Id": 1,
@@ -88,7 +88,7 @@
       }
     ],
     "state": {
-      "version": 1,
+      "version": 2,
       "calendar": [
         {
           "Id": 1,

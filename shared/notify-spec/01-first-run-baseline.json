@@ -63,7 +63,7 @@
   "expected": {
     "events": [],
     "state": {
-      "version": 1,
+      "version": 2,
       "messages": [
         {
           "id": 1,

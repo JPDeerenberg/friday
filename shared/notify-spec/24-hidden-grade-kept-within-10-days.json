@@ -2,7 +2,7 @@
   "name": "24-hidden-grade-kept-within-10-days",
   "nowMs": 1796558400000,
   "previous": {
-    "version": 1,
+    "version": 2,
     "grades": [],
     "missingGrades": {
       "1": 1795694400001
@@ -31,7 +31,7 @@
   "expected": {
     "events": [],
     "state": {
-      "version": 1,
+      "version": 2,
       "grades": [
         {
           "CijferId": 1

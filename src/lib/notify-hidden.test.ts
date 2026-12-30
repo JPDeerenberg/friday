@@ -27,7 +27,7 @@ function sentinelGrade(id: number) {
 
 function baseline(overrides: Partial<NotifyBaseline>): NotifyBaseline {
   return {
-    version: 1,
+    version: 2,
     calendarSyncedAt: NOW - 3600_000,
     lastSync: NOW - 3600_000,
     ...overrides,
@@ -173,4 +173,33 @@ test("first run with hidden grades is silent and stores ids only", () => {
   assert.equal(result.events.length, 0);
   assert.deepEqual(result.state.grades, [{ CijferId: 5 }]);
   assertNoSentinels(result);
+});
+
+test("unrevealed fallback grade hides value and ignores numeric opened ids", () => {
+  const valueSentinel = "SENTINEL-FALLBACK-8,76";
+  const fallback = {
+    CijferStr: valueSentinel,
+    CijferKolom: { KolomOmschrijving: "toets 2" },
+    Vak: { Omschrijving: "Wiskunde" },
+    DatumIngevoerd: "2026-12-06",
+  };
+  const hidden = diffNotify(
+    baseline({ grades: [] }),
+    { grades: [fallback] },
+    NOW,
+    { gradeReveal: true, openedGradeIds: [2] },
+  );
+  assert.equal(hidden.events.length, 1);
+  assert.equal(hidden.events[0].body, "Open Friday om je cijfer te bekijken");
+  assert.ok(!JSON.stringify(hidden).includes(valueSentinel));
+  assert.deepEqual(hidden.state.grades, [
+    { Key: "k:Wiskunde|toets 2|2026-12-06" },
+  ]);
+  const revealed = diffNotify(
+    hidden.state,
+    { grades: [fallback] },
+    NOW + 1000,
+    { gradeReveal: false },
+  );
+  assert.equal(revealed.events.length, 0);
 });

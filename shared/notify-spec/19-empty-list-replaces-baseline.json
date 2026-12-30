@@ -2,7 +2,7 @@
   "name": "19-empty-list-replaces-baseline",
   "nowMs": 1796558400000,
   "previous": {
-    "version": 1,
+    "version": 2,
     "messages": [
       {
         "id": 1,
@@ -24,7 +24,7 @@
   "expected": {
     "events": [],
     "state": {
-      "version": 1,
+      "version": 2,
       "messages": [],
       "calendarSyncedAt": 1796554800000,
       "notifiedDeadlines": {},

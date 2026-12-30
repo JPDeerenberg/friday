@@ -418,7 +418,7 @@ test("userSettings mapping clamps interval and hours", () => {
 test("IndexedDB state round-trips per person and clears on logout", async () => {
   await clearNotifyState();
   const state: NotifyBaseline = {
-    version: 1,
+    version: 2,
     messages: [message(1)],
     notifiedDeadlines: {},
     lastSync: NOW,

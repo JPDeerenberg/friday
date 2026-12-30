@@ -5,9 +5,11 @@
 //! Hidden-grade safety (N-3):
 //! - While `gradeReveal` is on (fail-closed default), an unopened grade never
 //!   exposes its value or course/column detail in title/body.
-//! - Persisted baseline grades are stripped to `{CijferId}` only.
-//! - Grade ids missing from a successful fetch stay remembered for 10 days
-//!   (`missingGrades`) so a school-hidden returning grade is not announced
+//! - Persisted baseline grades keep only their identity: `{CijferId}` when
+//!   present, otherwise a `{Key}` fallback (subject + column + DatumIngevoerd),
+//!   matching Android `NotifyCore.gradeKey`.
+//! - Grade identities missing from a successful fetch stay remembered for 10
+//!   days (`missingGrades`) so a school-hidden returning grade is not announced
 //!   twice.
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,8 @@ use crate::time::{add_days, parse_magister_date, today_amsterdam_ms, utc_iso_sec
 const DEADLINE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const ONE_DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const HIDDEN_GRADE_TTL_MS: i64 = 10 * 24 * 60 * 60 * 1000;
+/// Current persisted state schema: v2 adds grade identity fallback keys.
+pub const STATE_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalendarChange {
@@ -83,6 +87,7 @@ pub struct NotifyEvent {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct NotifyBaseline {
+    /// Legacy v1 states are migrated by seeding the grade baseline silently.
     #[serde(default = "default_version")]
     pub version: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,7 +115,7 @@ pub struct NotifyBaseline {
 impl Default for NotifyBaseline {
     fn default() -> Self {
         Self {
-            version: default_version(),
+            version: STATE_VERSION,
             messages: None,
             grades: None,
             assignments: None,
@@ -125,6 +130,7 @@ impl Default for NotifyBaseline {
     }
 }
 
+/// Legacy states without a version field are treated as v1 and migrated.
 fn default_version() -> u8 {
     1
 }
@@ -208,7 +214,7 @@ pub struct DiffResult {
 
 pub fn empty_baseline(now_ms: i64) -> NotifyBaseline {
     NotifyBaseline {
-        version: 1,
+        version: STATE_VERSION,
         last_sync: Some(now_ms),
         ..Default::default()
     }
@@ -310,15 +316,44 @@ fn extract_course_name(grade: &Value) -> String {
     str_field(grade, "vakNaam")
 }
 
+fn extract_grade_column(grade: &Value) -> String {
+    if let Some(kolom) = field(grade, "CijferKolom") {
+        if kolom.is_object() {
+            let desc = opt_string_field(kolom, "KolomOmschrijving", "");
+            if !desc.is_empty() {
+                return desc;
+            }
+            return opt_string_field(kolom, "KolomNaam", "");
+        }
+    }
+    str_field(grade, "omschrijving")
+}
+
+/// Mirrors Android `NotifyCore.gradeKey`: id when present, else k:subject|column|date.
+fn grade_key(grade: &Value) -> String {
+    let id = num_field(grade, "CijferId");
+    if id > 0 {
+        return id.to_string();
+    }
+    let stored = str_field(grade, "Key");
+    if !stored.is_empty() {
+        return stored;
+    }
+    let subject = extract_course_name(grade).trim().to_string();
+    let column = extract_grade_column(grade).trim().to_string();
+    let datum = str_field(grade, "DatumIngevoerd").trim().to_string();
+    format!("k:{subject}|{column}|{datum}")
+}
+
 fn sanitize_grades_for_state(grades: &[Value]) -> Vec<Value> {
     grades
         .iter()
-        .filter_map(|g| {
+        .map(|g| {
             let id = num_field(g, "CijferId");
             if id > 0 {
-                Some(json!({ "CijferId": id }))
+                json!({ "CijferId": id })
             } else {
-                None
+                json!({ "Key": grade_key(g) })
             }
         })
         .collect()
@@ -346,15 +381,10 @@ fn reconcile_missing_grades(
     current_grades: &[Value],
     now_ms: i64,
 ) -> BTreeMap<String, i64> {
-    let current_ids: HashSet<i64> = current_grades
-        .iter()
-        .map(|g| num_field(g, "CijferId"))
-        .filter(|id| *id > 0)
-        .collect();
+    let current_keys: HashSet<String> = current_grades.iter().map(grade_key).collect();
     let mut next = BTreeMap::new();
     for (key, since) in valid_previous_missing {
-        let id = key.parse::<i64>().unwrap_or(0);
-        if current_ids.contains(&id) {
+        if current_keys.contains(key) {
             continue;
         }
         if now_ms.saturating_sub(*since) > HIDDEN_GRADE_TTL_MS {
@@ -364,11 +394,10 @@ fn reconcile_missing_grades(
     }
     if let Some(previous_grades) = previous_grades {
         for g in previous_grades {
-            let id = num_field(g, "CijferId");
-            if id <= 0 || current_ids.contains(&id) {
+            let key = grade_key(g);
+            if current_keys.contains(&key) {
                 continue;
             }
-            let key = id.to_string();
             next.entry(key).or_insert(now_ms);
         }
     }
@@ -379,31 +408,23 @@ fn detect_new_grades<'a>(
     previous: Option<&Vec<Value>>,
     current: &'a [Value],
     valid_previous_missing: &BTreeMap<String, i64>,
+    seed_silently: bool,
 ) -> Vec<&'a Value> {
     let Some(previous) = previous else {
         return Vec::new();
     };
-    if current.is_empty() {
+    if current.is_empty() || seed_silently {
         return Vec::new();
     }
-    let mut seen: HashSet<i64> = previous
-        .iter()
-        .map(|g| num_field(g, "CijferId"))
-        .filter(|id| *id > 0)
-        .collect();
+    let mut seen: HashSet<String> = previous.iter().map(grade_key).collect();
     for key in valid_previous_missing.keys() {
-        if let Ok(id) = key.parse::<i64>() {
-            if id > 0 {
-                seen.insert(id);
-            }
+        if !key.is_empty() {
+            seen.insert(key.clone());
         }
     }
     current
         .iter()
-        .filter(|g| {
-            let id = num_field(g, "CijferId");
-            id > 0 && !seen.contains(&id)
-        })
+        .filter(|g| !seen.contains(&grade_key(g)))
         .collect()
 }
 
@@ -752,8 +773,11 @@ pub fn diff_notify(
     let prev_assignments = previous.and_then(|p| p.assignments.as_ref());
     let prev_calendar = previous.and_then(|p| p.calendar.as_ref());
 
+    // v1->v2 migration seeds only the grade baseline once so already-existing
+    // recent grades without CijferId never flood notifications.
+    let seed_grades_silently = previous.is_some_and(|p| p.version < STATE_VERSION);
     let mut state = NotifyBaseline {
-        version: 1,
+        version: STATE_VERSION,
         messages: prev_messages.cloned(),
         grades: prev_grades.cloned(),
         assignments: prev_assignments.cloned(),
@@ -819,7 +843,12 @@ pub fn diff_notify(
         } else {
             Some(next_missing)
         };
-        let fresh = detect_new_grades(prev_grades, grades, &valid_prev_missing);
+        let fresh = detect_new_grades(
+            prev_grades,
+            grades,
+            &valid_prev_missing,
+            seed_grades_silently,
+        );
         grade_count = fresh.len() as i64;
         if let Some(first) = fresh.first() {
             let first = *first;
@@ -852,7 +881,7 @@ pub fn diff_notify(
             events.push(NotifyEvent {
                 event_type: "grade".into(),
                 page: "grades".into(),
-                id: Some(first_id.to_string()),
+                id: Some(grade_key(first)),
                 title,
                 body,
                 relevance: None,
@@ -985,7 +1014,7 @@ mod tests {
         let course_sentinel = "SENTINEL-RUST-VAK";
         let column_sentinel = "SENTINEL-RUST-KOLOM";
         let previous: NotifyBaseline = serde_json::from_value(json!({
-            "version": 1,
+            "version": 2,
             "grades": [{"CijferId": 1}],
             "calendarSyncedAt": 1,
             "notifiedDeadlines": {},
@@ -1018,6 +1047,154 @@ mod tests {
             result.state.grades,
             Some(vec![json!({"CijferId": 1}), json!({"CijferId": 2})])
         );
+    }
+
+    #[test]
+    fn missing_cijferid_fallback_identity_notifies_once_without_value_leak() {
+        let value_sentinel = "SENTINEL-FALLBACK-9,87";
+        let previous: NotifyBaseline = serde_json::from_value(json!({
+            "version": STATE_VERSION,
+            "grades": [{"CijferId": 1}],
+            "calendarSyncedAt": 1,
+            "notifiedDeadlines": {},
+            "lastSync": 1
+        }))
+        .unwrap();
+        let fallback = json!({
+            "CijferStr": value_sentinel,
+            "CijferKolom": {"KolomOmschrijving": "toets 2"},
+            "Vak": {"Omschrijving": "Wiskunde", "Afkorting": "WI"},
+            "DatumIngevoerd": "2026-12-06"
+        });
+        let current: NotifySections = serde_json::from_value(json!({
+            "grades": [
+                {"CijferId": 1, "CijferStr": "7,5"},
+                fallback.clone()
+            ]
+        }))
+        .unwrap();
+        let result = diff_notify(Some(&previous), &current, 10, &DiffOptions::default());
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(!text.contains(value_sentinel), "leaked value: {text}");
+        assert_eq!(result.events.len(), 1);
+        assert_eq!(
+            result.events[0].id.as_deref(),
+            Some("k:Wiskunde|toets 2|2026-12-06")
+        );
+        assert_eq!(
+            result.events[0].body,
+            "Open Friday om je cijfer te bekijken"
+        );
+        assert_eq!(
+            result.state.grades,
+            Some(vec![
+                json!({"CijferId": 1}),
+                json!({"Key": "k:Wiskunde|toets 2|2026-12-06"})
+            ])
+        );
+
+        // Same identity across runs, even when the value changes.
+        let mut changed = fallback;
+        changed["CijferStr"] = json!("9,9");
+        let current2: NotifySections = serde_json::from_value(json!({
+            "grades": [{"CijferId": 1}, changed]
+        }))
+        .unwrap();
+        let second = diff_notify(Some(&result.state), &current2, 20, &DiffOptions::default());
+        assert!(second.events.is_empty());
+        assert_eq!(second.state.grades, result.state.grades);
+    }
+
+    #[test]
+    fn missing_cijferid_fallback_uses_vaknaam_and_omschrijving() {
+        let previous: NotifyBaseline = serde_json::from_value(json!({
+            "version": STATE_VERSION,
+            "grades": [],
+            "notifiedDeadlines": {},
+            "lastSync": 1
+        }))
+        .unwrap();
+        let current: NotifySections = serde_json::from_value(json!({
+            "grades": [{
+                "CijferId": 0,
+                "CijferStr": "6,0",
+                "vakNaam": "Frans",
+                "omschrijving": "mondeling",
+                "DatumIngevoerd": "2026-12-06"
+            }]
+        }))
+        .unwrap();
+        let options = DiffOptions {
+            grade_reveal: false,
+            opened_grade_ids: Vec::new(),
+        };
+        let result = diff_notify(Some(&previous), &current, 10, &options);
+        assert_eq!(
+            result.events[0].id.as_deref(),
+            Some("k:Frans|mondeling|2026-12-06")
+        );
+        assert_eq!(result.events[0].body, "Frans: 6,0");
+        assert_eq!(
+            result.state.grades,
+            Some(vec![json!({"Key": "k:Frans|mondeling|2026-12-06"})])
+        );
+    }
+
+    #[test]
+    fn v1_state_migration_seeds_only_grades_silently() {
+        let previous: NotifyBaseline = serde_json::from_value(json!({
+            "version": 1,
+            "messages": [{"id": 1, "onderwerp": "oud", "van": {"naam": "Test"}}],
+            "grades": [{"CijferId": 1}],
+            "notifiedDeadlines": {},
+            "lastSync": 1
+        }))
+        .unwrap();
+        let current: NotifySections = serde_json::from_value(json!({
+            "messages": [
+                {"id": 1, "onderwerp": "oud", "van": {"naam": "Test"}},
+                {"id": 2, "onderwerp": "nieuw", "van": {"naam": "Test"}}
+            ],
+            "grades": [
+                {"CijferId": 1, "CijferStr": "7,5"},
+                {"CijferId": 2, "CijferStr": "8,0"},
+                {
+                    "CijferStr": "9,1",
+                    "CijferKolom": {"KolomOmschrijving": "toets 3"},
+                    "Vak": {"Omschrijving": "Wiskunde"},
+                    "DatumIngevoerd": "2026-12-06"
+                }
+            ]
+        }))
+        .unwrap();
+        let result = diff_notify(Some(&previous), &current, 10, &DiffOptions::default());
+        assert_eq!(result.state.version, STATE_VERSION);
+        assert_eq!(result.events.len(), 1);
+        assert_eq!(result.events[0].event_type, "message");
+        assert_eq!(
+            result.state.grades,
+            Some(vec![
+                json!({"CijferId": 1}),
+                json!({"CijferId": 2}),
+                json!({"Key": "k:Wiskunde|toets 3|2026-12-06"})
+            ])
+        );
+
+        let after: NotifySections = serde_json::from_value(json!({
+            "grades": [
+                {"CijferId": 1},
+                {"CijferId": 2},
+                {
+                    "CijferStr": "9,1",
+                    "CijferKolom": {"KolomOmschrijving": "toets 3"},
+                    "Vak": {"Omschrijving": "Wiskunde"},
+                    "DatumIngevoerd": "2026-12-06"
+                }
+            ]
+        }))
+        .unwrap();
+        let next = diff_notify(Some(&result.state), &after, 20, &DiffOptions::default());
+        assert!(next.events.is_empty());
     }
 
     #[test]

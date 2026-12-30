@@ -29,10 +29,16 @@ export interface RawMessage {
 export interface RawGrade {
   CijferId?: number | null;
   CijferStr?: string | null;
-  CijferKolom?: { KolomOmschrijving?: string | null } | null;
+  CijferKolom?: {
+    KolomOmschrijving?: string | null;
+    KolomNaam?: string | null;
+  } | null;
   omschrijving?: string | null;
   Vak?: { Omschrijving?: string | null; Afkorting?: string | null } | null;
   vakNaam?: string | null;
+  DatumIngevoerd?: string | null;
+  /** Fallback identity persisted in seen-state when CijferId is missing/<=0. */
+  Key?: string | null;
 }
 
 export interface RawAssignment {
@@ -88,9 +94,13 @@ export interface NotifyEvent {
   changes?: NotifyCalendarChange[];
 }
 
+/** Current persisted state schema: v2 adds grade identity fallback keys. */
+export const NOTIFY_STATE_VERSION = 2 as const;
+
 /** Persisted seen-state per person, stored in IndexedDB `friday-notify`. */
 export interface NotifyBaseline {
-  version: 1;
+  /** Legacy v1 states are migrated by seeding the grade baseline silently. */
+  version: 1 | 2;
   messages?: RawMessage[];
   grades?: RawGrade[];
   assignments?: RawAssignment[];
@@ -195,35 +205,55 @@ function extractCourseName(grade: RawGrade): string {
   return str(grade.vakNaam);
 }
 
+function extractColumnName(grade: RawGrade): string {
+  const kolom = grade.CijferKolom;
+  if (kolom && typeof kolom === "object" && !Array.isArray(kolom)) {
+    const desc = optString(kolom.KolomOmschrijving, "");
+    if (desc) return desc;
+    return str(kolom.KolomNaam);
+  }
+  return str(grade.omschrijving);
+}
+
+/** Mirrors Android `NotifyCore.gradeKey`: id when present, else k:subject|column|date. */
+function gradeKey(grade: RawGrade): string {
+  const id = num(grade.CijferId);
+  if (id > 0) return String(id);
+  const stored = typeof grade.Key === "string" ? grade.Key : "";
+  if (stored) return stored;
+  const subject = extractCourseName(grade).trim();
+  const column = extractColumnName(grade).trim();
+  const datum = str(grade.DatumIngevoerd).trim();
+  return `k:${subject}|${column}|${datum}`;
+}
+
 function detectNewGrades(
   previous: RawGrade[] | undefined,
   current: RawGrade[],
   missing: Record<string, number>,
+  seedSilently: boolean,
 ): RawGrade[] {
   if (current.length === 0 || previous === undefined) return [];
-  const seenIds = new Set(
-    previous.map((g) => num(g.CijferId)).filter((id) => id > 0),
-  );
+  if (seedSilently) return [];
+  const seenKeys = new Set(previous.map((g) => gradeKey(g)));
   // Previously seen but temporarily hidden by school: returning is not new.
   for (const key of Object.keys(missing)) {
-    const id = Number(key);
-    if (Number.isFinite(id) && id > 0) seenIds.add(id);
+    if (key) seenKeys.add(key);
   }
-  return current.filter((g) => {
-    const id = num(g.CijferId);
-    return id > 0 && !seenIds.has(id);
-  });
+  return current.filter((g) => !seenKeys.has(gradeKey(g)));
 }
 
 /**
- * Baseline stores only grade ids: no grade values/course/column detail belong
- * in persisted seen-state (N-10). Keeps array length/shape predictable across
- * the TS engine and the Rust notifier.
+ * Baseline stores only grade identities: no grade values belong in persisted
+ * seen-state (N-10). Grades with CijferId keep `{CijferId}`; recent grades
+ * without one keep their `{Key}` fallback identity (mirrors Android v2).
  */
 function sanitizeGradesForState(grades: RawGrade[]): RawGrade[] {
-  return grades
-    .map((g) => ({ CijferId: num(g.CijferId) }))
-    .filter((g) => (g.CijferId ?? 0) > 0);
+  return grades.map((g) => {
+    const id = num(g.CijferId);
+    if (id > 0) return { CijferId: id };
+    return { Key: gradeKey(g) };
+  });
 }
 
 function pruneMissingGrades(
@@ -249,19 +279,16 @@ function reconcileMissingGrades(
   currentGrades: RawGrade[],
   nowMs: number,
 ): Record<string, number> {
-  const currentIds = new Set(
-    currentGrades.map((g) => num(g.CijferId)).filter((id) => id > 0),
-  );
+  const currentKeys = new Set(currentGrades.map((g) => gradeKey(g)));
   const next: Record<string, number> = {};
   for (const [key, since] of Object.entries(previousMissing)) {
-    if (currentIds.has(Number(key))) continue;
+    if (currentKeys.has(key)) continue;
     if (nowMs - since > HIDDEN_GRADE_TTL_MS) continue;
     next[key] = since;
   }
   for (const g of previousGrades ?? []) {
-    const id = num(g.CijferId);
-    if (id <= 0 || currentIds.has(id)) continue;
-    const key = String(id);
+    const key = gradeKey(g);
+    if (currentKeys.has(key)) continue;
     if (!(key in next)) next[key] = nowMs;
   }
   return next;
@@ -663,8 +690,14 @@ export function diffNotify(
   );
   const prevCalendar = previousSection<RawCalendarEvent>(previous, "calendar");
 
+  const previousVersion =
+    previous && typeof previous.version === "number" ? previous.version : 1;
+  // v1->v2 migration seeds only the grade baseline once so already-existing
+  // recent grades without CijferId never flood notifications.
+  const seedGradesSilently =
+    previous !== null && previousVersion < NOTIFY_STATE_VERSION;
   const state: NotifyBaseline = {
-    version: 1,
+    version: NOTIFY_STATE_VERSION,
     messages: prevMessages,
     grades: prevGrades,
     assignments: prevAssignments,
@@ -717,7 +750,12 @@ export function diffNotify(
     );
     if (Object.keys(nextMissing).length > 0) state.missingGrades = nextMissing;
     else delete state.missingGrades;
-    const fresh = detectNewGrades(prevGrades, current.grades, validPrevMissing);
+    const fresh = detectNewGrades(
+      prevGrades,
+      current.grades,
+      validPrevMissing,
+      seedGradesSilently,
+    );
     gradeCount = fresh.length;
     if (fresh.length > 0) {
       const first = fresh[0];
@@ -737,7 +775,7 @@ export function diffNotify(
       events.push({
         type: "grade",
         page: "grades",
-        id: String(firstId),
+        id: gradeKey(first),
         title,
         body,
       });
@@ -804,5 +842,9 @@ export function diffNotify(
 
 /** A fresh, empty baseline (used by tests and diagnostics). */
 export function emptyBaseline(nowMs: number): NotifyBaseline {
-  return { version: 1, notifiedDeadlines: {}, lastSync: nowMs };
+  return {
+    version: NOTIFY_STATE_VERSION,
+    notifiedDeadlines: {},
+    lastSync: nowMs,
+  };
 }

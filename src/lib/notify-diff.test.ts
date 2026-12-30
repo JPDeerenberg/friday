@@ -72,7 +72,7 @@ function baselineWith(
   now = NOW - 60 * 60 * 1000,
 ): NotifyBaseline {
   return {
-    version: 1,
+    version: 2,
     ...overrides,
     calendarSyncedAt: overrides.calendarSyncedAt ?? now,
     lastSync: now,
@@ -158,6 +158,109 @@ test("grades: only unseen ids notify; texts match Android", () => {
   );
   assert.equal(batch.events[0].title, "2 nieuwe cijfers");
   assert.equal(batch.events[0].body, "Laatste: Wiskunde (9,1)");
+});
+
+test("grades without CijferId use the same identity fallback as Android", () => {
+  const fallback = {
+    CijferStr: "9,1",
+    CijferKolom: { KolomOmschrijving: "toets 2" },
+    Vak: { Omschrijving: "Wiskunde", Afkorting: "WI" },
+    DatumIngevoerd: "2026-12-06",
+  };
+  const previous = baselineWith({ grades: [grade(1)] });
+  const first = diffNotify(previous, { grades: [grade(1), fallback] }, NOW);
+  assert.equal(first.events.length, 1);
+  assert.equal(first.events[0].type, "grade");
+  assert.equal(first.events[0].id, "k:Wiskunde|toets 2|2026-12-06");
+  assert.equal(first.events[0].body, "Open Friday om je cijfer te bekijken");
+  assert.deepEqual(first.state.grades, [
+    { CijferId: 1 },
+    { Key: "k:Wiskunde|toets 2|2026-12-06" },
+  ]);
+
+  // Same identity on the next run, even if the grade value changed.
+  const second = diffNotify(
+    first.state,
+    { grades: [grade(1), { ...fallback, CijferStr: "9,5" }] },
+    NOW + 1000,
+  );
+  assert.equal(second.events.length, 0);
+  assert.deepEqual(second.state.grades, first.state.grades);
+});
+
+test("grades without CijferId fall back to vakNaam and omschrijving", () => {
+  const fallback = {
+    CijferId: 0,
+    CijferStr: "6,0",
+    vakNaam: "Frans",
+    omschrijving: "mondeling",
+    DatumIngevoerd: "2026-12-06",
+  };
+  const result = diffNotify(
+    baselineWith({ grades: [] }),
+    { grades: [fallback] },
+    NOW,
+    { gradeReveal: false },
+  );
+  assert.equal(result.events[0].id, "k:Frans|mondeling|2026-12-06");
+  assert.equal(result.events[0].body, "Frans: 6,0");
+  assert.deepEqual(result.state.grades, [
+    { Key: "k:Frans|mondeling|2026-12-06" },
+  ]);
+});
+
+test("v1 state seeds only the grade baseline silently on migration", () => {
+  const previous = baselineWith({
+    version: 1,
+    messages: [msg(1)],
+    grades: [grade(1)],
+  });
+  const fallback = {
+    CijferStr: "9,1",
+    CijferKolom: { KolomOmschrijving: "toets 3" },
+    Vak: { Omschrijving: "Wiskunde" },
+    DatumIngevoerd: "2026-12-06",
+  };
+  const migrated = diffNotify(
+    previous,
+    {
+      messages: [msg(1), msg(2, "Nieuw")],
+      grades: [grade(1), grade(2), fallback],
+    },
+    NOW,
+  );
+  assert.equal(migrated.state.version, 2);
+  assert.equal(migrated.events.length, 1);
+  assert.equal(migrated.events[0].type, "message");
+  assert.deepEqual(migrated.state.grades, [
+    { CijferId: 1 },
+    { CijferId: 2 },
+    { Key: "k:Wiskunde|toets 3|2026-12-06" },
+  ]);
+
+  const next = diffNotify(
+    migrated.state,
+    {
+      messages: [msg(1), msg(2, "Nieuw")],
+      grades: [grade(1), grade(2), fallback],
+    },
+    NOW + 1000,
+  );
+  assert.equal(next.events.length, 0);
+
+  const newFallback = {
+    ...fallback,
+    CijferKolom: { KolomOmschrijving: "toets 4" },
+  };
+  const afterMigration = diffNotify(
+    migrated.state,
+    {
+      grades: [grade(1), grade(2), fallback, newFallback],
+    },
+    NOW + 1000,
+  );
+  assert.equal(afterMigration.events.length, 1);
+  assert.equal(afterMigration.events[0].id, "k:Wiskunde|toets 4|2026-12-06");
 });
 
 test("assignments: a new item notifies once and is marked as seen", () => {
@@ -409,7 +512,7 @@ test("parseMagisterDate handles fractions, Z and offsets", () => {
 
 test("emptyBaseline is a valid first-run state", () => {
   const state = emptyBaseline(NOW);
-  assert.equal(state.version, 1);
+  assert.equal(state.version, 2);
   assert.deepEqual(state.notifiedDeadlines, {});
   assert.equal(state.lastSync, NOW);
   assert.ok(NOW > 0);
