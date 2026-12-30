@@ -9,6 +9,7 @@ import {
   splitGrades,
   toggleShowcase,
   getGradeRevealState,
+  getOwnCardsMeta,
   type GradeRevealState,
 } from "./grade-reveal.ts";
 import { buildCards } from "./cards.ts";
@@ -133,4 +134,22 @@ test("letter grades are never held back unless letters get cards", () => {
     split.hidden.map((g) => g.CijferId),
     [1],
   );
+});
+
+test("resetCollection drops opens metadata from state and own sidecar; re-open works", () => {
+  resetCollection();
+  const card = buildCards([mkGrade(12, "8,0")], { threshold: 5.5 }).get(12)!;
+  recordOpen(card);
+  assert.ok(getGradeRevealState().opens?.["12"]);
+  assert.ok(getOwnCardsMeta().opens["12"]);
+
+  resetCollection(Date.now() + 1000);
+  assert.equal(getGradeRevealState().opens, undefined);
+  assert.deepEqual(Object.keys(getOwnCardsMeta().opens), []);
+  assert.deepEqual(getGradeRevealState().opened, []);
+
+  recordOpen(card);
+  assert.ok(getGradeRevealState().opened.includes(12));
+  assert.ok(getGradeRevealState().opens?.["12"]);
+  assert.ok(getOwnCardsMeta().opens["12"]);
 });

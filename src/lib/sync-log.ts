@@ -247,6 +247,16 @@ function formatGroups(groups: Record<string, SyncLogKeyGroup>): string {
     .join("; ");
 }
 
+function safeLogDate(at: number): string {
+  const date = new Date(at);
+  if (!Number.isFinite(date.getTime())) return "ongeldige datum";
+  try {
+    return date.toISOString();
+  } catch {
+    return "ongeldige datum";
+  }
+}
+
 /** Plain-text log for "Kopieer logboek": keys and counts only, no values. */
 export function formatSyncLog(runs: readonly SyncLogRun[]): string {
   const safe = runs
@@ -258,7 +268,7 @@ export function formatSyncLog(runs: readonly SyncLogRun[]): string {
   ];
   for (const run of safe) {
     lines.push(
-      `[${new Date(run.at).toISOString()}] trigger=${run.trigger} direction=${run.direction} docFound=${run.docFound ? "ja" : "nee"} device=${run.deviceId} app=${run.appVersion}`,
+      `[${safeLogDate(run.at)}] trigger=${run.trigger} direction=${run.direction} docFound=${run.docFound ? "ja" : "nee"} device=${run.deviceId} app=${run.appVersion}`,
     );
     lines.push(`  verzonden: ${formatGroups(run.sent)}`);
     lines.push(`  ontvangen: ${formatGroups(run.received)}`);

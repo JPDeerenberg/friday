@@ -309,6 +309,17 @@ async function runAction(): Promise<unknown> {
         ) as any,
       );
       const { get } = await import("svelte/store");
+      let logAtOk: boolean | null = null;
+      const unsubscribe = sync.syncStatus.subscribe((status) => {
+        if (status.state !== "ok") return;
+        try {
+          const raw = localStorage.getItem("friday_sync_log_v1");
+          const runs = raw ? JSON.parse(raw) : [];
+          logAtOk = Array.isArray(runs) && runs.length > 0;
+        } catch {
+          logAtOk = false;
+        }
+      });
       try {
         const result = await sync.runSync(args.personId ?? 1, {
           direction: args.direction ?? "both",
@@ -317,6 +328,7 @@ async function runAction(): Promise<unknown> {
           ok: true,
           result,
           status: get(sync.syncStatus),
+          logAtOk,
           meta: JSON.parse(localStorage.getItem("friday_sync_meta_v1") ?? "{}"),
         };
       } catch (err) {
@@ -324,8 +336,11 @@ async function runAction(): Promise<unknown> {
           ok: false,
           error: err instanceof Error ? err.message : String(err),
           status: get(sync.syncStatus),
+          logAtOk,
           meta: JSON.parse(localStorage.getItem("friday_sync_meta_v1") ?? "{}"),
         };
+      } finally {
+        unsubscribe();
       }
     }
     case "updateSettings": {

@@ -499,6 +499,36 @@ describe("sync 1.1: new device must not overwrite existing data", () => {
     await assertTradeSyncRoundTrip("aaaa-b");
   });
 
+  it("fresh device matching all remote defaults receives 0/conflicts 0 and writes no backup", async () => {
+    const sim = new SyncHarness();
+    try {
+      sim.createDevice({
+        id: "a",
+        syncDeviceId: "zzzz-a",
+        xpDeviceId: "zzzz-a",
+      });
+      assert.equal(sim.sync("a").ok, true);
+      const aFriends = sim.snapshot("a").friends;
+      sim.createDevice({
+        id: "b",
+        syncDeviceId: "aaaa-b",
+        xpDeviceId: "aaaa-b",
+        localStorage: { friday_friends_v1: JSON.stringify(aFriends) },
+      });
+      const before = JSON.stringify(sim.readCalendar());
+      const run = sim.sync("b");
+      assert.equal(run.ok, true, run.error);
+      assert.equal(run.result?.pulled, 0);
+      assert.equal(run.result?.conflicts, 0);
+      assert.equal(run.result?.pushed, 0);
+      const snap = sim.snapshot("b");
+      assert.equal(snap.backup, null);
+      assert.equal(JSON.stringify(sim.readCalendar()), before);
+    } finally {
+      sim.cleanup();
+    }
+  });
+
   it("union data (xp.ledger.*, stocks.trades.*) ends up as the union on both sides after two syncs", async () => {
     const sim = new SyncHarness();
     try {
@@ -1118,6 +1148,11 @@ describe("sync review fixes (F1/F3/F4)", () => {
       const first = sim.sync("a");
       assert.equal(first.ok, true, first.error);
       assert.ok((first.result?.pushed ?? 0) > 0);
+      assert.equal(
+        first.logAtOk,
+        true,
+        "sync log must be written before publishing ok status",
+      );
       const logA1 = sim.snapshot("a").syncLog[0];
       assert.ok(logA1.sent?.settings?.keys.includes("settings.startPage"));
       assert.deepEqual(logA1.received, {});

@@ -68,6 +68,7 @@ export interface SyncRunResult {
   error?: string;
   result?: SyncResult;
   status: SyncStatus;
+  logAtOk?: boolean | null;
   meta: Record<string, unknown>;
 }
 

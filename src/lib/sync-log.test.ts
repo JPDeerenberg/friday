@@ -151,6 +151,16 @@ describe("sync log storage", () => {
     assert.equal(clean?.appVersion, "2.30.0-beta");
   });
 
+  it("formats corrupt or out-of-range timestamps without throwing", () => {
+    const text = formatSyncLog([
+      run({ at: 1e300 }),
+      run({ at: -1e300 }),
+      run({ at: 8_640_000_000_000_001 }),
+    ]);
+    assert.equal(text.match(/ongeldige datum/g)?.length, 3);
+    assert.ok(text.includes("trigger=manual direction=both"));
+  });
+
   it("formats a copyable log with keys, counts and no values", () => {
     const text = formatSyncLog([
       run(),

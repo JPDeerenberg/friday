@@ -2635,6 +2635,11 @@ async function executeSync(
     saveSyncSettings(settings);
     consecutiveFailures = 0;
     clearSyncTriggerBackoff();
+    // Persist the run log before publishing the ok status: SyncLogCard
+    // reloads localStorage when syncStatus.state changes to "ok".
+    sentEntries = pushedEntries;
+    receivedEntries = appliedEntries;
+    recordLog(failedSteps);
     syncStatus.set({
       state: "ok",
       message: `${
@@ -2668,9 +2673,6 @@ async function executeSync(
         window.dispatchEvent(new CustomEvent("friday:ai-schedule-changed"));
       });
     }
-    sentEntries = pushedEntries;
-    receivedEntries = appliedEntries;
-    recordLog(failedSteps);
     return result;
   } catch (err) {
     const info = classifySyncError(err);

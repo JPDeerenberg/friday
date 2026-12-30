@@ -130,18 +130,19 @@ export function mergeEntries(
       if (!alreadyApplied) fromRemote.push(entry);
       continue;
     }
+    // Same value/deleted/category: nothing to apply or report as a conflict,
+    // even when the device id would break a rev+clock tie or the local key is
+    // an unseen fresh default that matches the remote value. Keep the higher
+    // rev/clock in meta so the document converges without a rewrite loop.
+    if (samePayload(entry, current)) {
+      if (higherMeta(entry, current)) map.set(entry.key, entry);
+      continue;
+    }
     // A local key with no meta entry is a fresh default (or a newly added
     // setting), not a user edit: an existing remote value always wins.
     if (unseen.has(entry.key)) {
       map.set(entry.key, entry);
       fromRemote.push(entry);
-      continue;
-    }
-    // Same value/deleted/category: nothing to apply or report as a conflict,
-    // even when the device id would break a rev+clock tie. Keep the higher
-    // rev/clock in meta so the document converges without a rewrite loop.
-    if (samePayload(entry, current)) {
-      if (higherMeta(entry, current)) map.set(entry.key, entry);
       continue;
     }
     const join = opts.joinFor?.(entry.key);

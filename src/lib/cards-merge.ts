@@ -15,6 +15,10 @@ import {
 
 export const MAX_OPENED = 5000;
 export const MAX_SHOWCASE = 3;
+/** Bound per-card open metadata so long-lived collections stay within sync budget. */
+export const MAX_CARD_OPEN_META = 1000;
+/** Card reset tombstones are pruned by age; this bounds a huge reset burst too. */
+export const MAX_CARD_TOMBSTONES = MAX_OPENED;
 
 export interface CardOpenMeta {
   at: number;
@@ -153,6 +157,97 @@ export function sanitizeCardsMetaSegment(raw: unknown): CardsMetaSegment {
   return out;
 }
 
+function compareIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Cap opens metadata to the newest N entries (deterministic order). */
+export function capCardOpenMetaMap(
+  opens: Record<string, CardOpenMeta>,
+  limit: number = MAX_CARD_OPEN_META,
+): Record<string, CardOpenMeta> {
+  const entries = Object.entries(opens).sort(
+    (a, b) => a[1].at - b[1].at || compareIds(a[0], b[0]),
+  );
+  const kept = entries.slice(-Math.max(0, Math.floor(limit)));
+  kept.sort((a, b) => compareIds(a[0], b[0]));
+  return Object.fromEntries(kept);
+}
+
+function capRemovedMap(
+  removed: Record<string, number>,
+  limit: number = MAX_CARD_TOMBSTONES,
+): Record<string, number> {
+  const entries = Object.entries(removed).sort(
+    (a, b) => a[1] - b[1] || compareIds(a[0], b[0]),
+  );
+  const kept = entries.slice(-Math.max(0, Math.floor(limit)));
+  kept.sort((a, b) => compareIds(a[0], b[0]));
+  return Object.fromEntries(kept);
+}
+
+/**
+ * Prune + cap a cards.meta segment: expired tombstones, tombstones shadowing
+ * open metadata, and unbounded opens metadata. `keepOpenIds` optionally keeps
+ * opens metadata only for currently live opened ids.
+ */
+export function pruneCardsMetaSegment(
+  segment: CardsMetaSegment,
+  now: number,
+  keepOpenIds?: ReadonlySet<string>,
+): CardsMetaSegment {
+  const removed = capRemovedMap(pruneTombstones(segment.removed, now));
+  const filteredOpens: Record<string, CardOpenMeta> = {};
+  for (const [id, meta] of Object.entries(segment.opens)) {
+    if (keepOpenIds && !keepOpenIds.has(id)) continue;
+    const removedAt = removed[id] ?? 0;
+    if (removedAt > 0 && meta.at <= removedAt) continue;
+    filteredOpens[id] = meta;
+  }
+  return {
+    version: 1,
+    opens: capCardOpenMetaMap(filteredOpens),
+    removed,
+  };
+}
+
+/** Prune persisted reveal state: live-only metadata, capped opens/tombstones. */
+export function pruneGradeRevealState(
+  state: GradeRevealSyncState,
+  now: number,
+): GradeRevealSyncState {
+  const opened = state.opened.slice(-MAX_OPENED);
+  const live = new Set(opened.map(String));
+  const removed = capRemovedMap(pruneTombstones(state.tombstones, now));
+  const liveOpens: Record<string, CardOpenMeta> = {};
+  if (state.opens) {
+    for (const [id, meta] of Object.entries(state.opens)) {
+      if (!live.has(id)) continue;
+      const removedAt = removed[id] ?? 0;
+      if (removedAt > 0 && meta.at <= removedAt) continue;
+      liveOpens[id] = meta;
+    }
+  }
+  const opens = capCardOpenMetaMap(liveOpens);
+  const openedAt: Record<string, number> = {};
+  if (state.openedAt) {
+    for (const [id, at] of Object.entries(state.openedAt)) {
+      if (live.has(id)) openedAt[id] = at;
+    }
+  }
+  const out: GradeRevealSyncState = {
+    opened,
+    unlocked: { ...state.unlocked },
+    showcase: [...state.showcase],
+    tally: state.tally,
+  };
+  if (Object.keys(openedAt).length > 0) out.openedAt = openedAt;
+  if (Object.keys(opens).length > 0) out.opens = opens;
+  if (Object.keys(removed).length > 0) out.tombstones = removed;
+  if (state.showcaseAt !== undefined) out.showcaseAt = state.showcaseAt;
+  return out;
+}
+
 export function mergeCardsMetaSegments(
   aRaw: unknown,
   bRaw: unknown,
@@ -167,13 +262,14 @@ export function mergeCardsMetaSegments(
       if (merged) opens[id] = merged;
     }
   }
-  const sortedOpens: Record<string, CardOpenMeta> = {};
-  for (const id of Object.keys(opens).sort()) sortedOpens[id] = opens[id];
-  return {
-    version: 1,
-    opens: sortedOpens,
-    removed: pruneTombstones(unionTombstones(a.removed, b.removed), ctx.now),
-  };
+  return pruneCardsMetaSegment(
+    {
+      version: 1,
+      opens,
+      removed: unionTombstones(a.removed, b.removed),
+    },
+    ctx.now,
+  );
 }
 
 export function sanitizeGradeRevealSyncState(
@@ -309,9 +405,8 @@ export function mergeGradeRevealStates(
 ): GradeRevealSyncState | null {
   const a = sanitizeGradeRevealSyncState(aRaw);
   const b = sanitizeGradeRevealSyncState(bRaw);
-  if (!a && !b) return null;
-  if (!a) return b;
-  if (!b) return a;
+  if (!a) return b ? pruneGradeRevealState(b, ctx.now) : null;
+  if (!b) return pruneGradeRevealState(a, ctx.now);
 
   const opens: Record<string, CardOpenMeta> = {};
   for (const state of [a, b]) {
@@ -324,10 +419,14 @@ export function mergeGradeRevealStates(
     for (const [id, meta] of Object.entries(ctx.meta.opens))
       addOpen(opens, id, meta);
   }
-  const removed = pruneTombstones(
-    unionTombstones(a.tombstones, b.tombstones, ctx.meta?.removed),
+  const removed = pruneCardsMetaSegment(
+    {
+      version: 1,
+      opens: {},
+      removed: unionTombstones(a.tombstones, b.tombstones, ctx.meta?.removed),
+    },
     ctx.now,
-  );
+  ).removed;
 
   const aOpened = new Set(a.opened);
   const bOpened = new Set(b.opened);
@@ -407,8 +506,13 @@ export function mergeGradeRevealStates(
   for (const entry of kept) {
     openedAt[String(entry.id)] = entry.openAt;
   }
-  const sortedOpens: Record<string, CardOpenMeta> = {};
-  for (const id of Object.keys(opens).sort()) sortedOpens[id] = opens[id];
+  const liveOpens: Record<string, CardOpenMeta> = {};
+  for (const entry of kept) {
+    if (entry.meta) liveOpens[String(entry.id)] = entry.meta;
+  }
+  // Only metadata for currently live opened cards travels; removed/reset
+  // details are dropped immediately, and the map is capped deterministically.
+  const retainedOpens = capCardOpenMetaMap(liveOpens);
   const out: GradeRevealSyncState = {
     opened,
     unlocked: sortedUnlocked,
@@ -416,7 +520,7 @@ export function mergeGradeRevealStates(
     tally,
   };
   if (Object.keys(openedAt).length > 0) out.openedAt = openedAt;
-  if (Object.keys(opens).length > 0) out.opens = sortedOpens;
+  if (Object.keys(retainedOpens).length > 0) out.opens = retainedOpens;
   if (Object.keys(removed).length > 0) out.tombstones = removed;
   if (showcaseSource.showcaseAt !== undefined) {
     out.showcaseAt = Math.max(

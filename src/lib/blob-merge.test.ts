@@ -26,8 +26,12 @@ import {
 import {
   cardOpenMetaFromCard,
   emptyCardsMeta,
+  MAX_CARD_OPEN_META,
+  MAX_CARD_TOMBSTONES,
   mergeCardsMetaSegments,
   mergeGradeRevealStates,
+  pruneCardsMetaSegment,
+  pruneGradeRevealState,
   sanitizeCardsMetaSegment,
   type CardsMetaSegment,
 } from "./cards-merge.ts";
@@ -547,6 +551,92 @@ describe("cards blob merge (1.8)", () => {
     assert.ok(merged.opens["2"]);
     assert.equal(merged.removed["9"], 80);
   });
+
+  it("prunes removed card details from state and sidecars immediately", () => {
+    const a = {
+      ...baseState(),
+      opened: [1, 2],
+      opens: { "1": cardMeta(1, 100), "2": cardMeta(2, 200) },
+    };
+    const merged = mergeGradeRevealStates(a, baseState(), {
+      now: 1000,
+      aNewer: true,
+      aFallbackAt: 10,
+      bFallbackAt: 10,
+      meta: { opens: {}, removed: { "1": 150 } },
+    })!;
+    assert.deepEqual(merged.opened, [2]);
+    assert.equal((merged.opens as any)?.["1"], undefined);
+    assert.ok((merged.opens as any)?.["2"]);
+    assert.equal(merged.tally.total, 1);
+    assert.equal(merged.tombstones?.["1"], 150);
+
+    const sidecar = mergeCardsMetaSegments(
+      {
+        version: 1,
+        opens: { "1": cardMeta(1, 100), "2": cardMeta(2, 200) },
+        removed: {},
+      },
+      { version: 1, opens: {}, removed: { "1": 150 } },
+      { now: 1000, aNewer: true, aFallbackAt: 10, bFallbackAt: 10 },
+    );
+    assert.equal(sidecar.opens["1"], undefined);
+    assert.ok(sidecar.opens["2"]);
+    assert.equal(sidecar.removed["1"], 150);
+  });
+
+  it("caps opens metadata and tombstones deterministically", () => {
+    const total = MAX_CARD_OPEN_META + 5;
+    const opens: Record<string, any> = {};
+    const opened: number[] = [];
+    for (let i = 1; i <= total; i++) {
+      opens[String(i)] = cardMeta(i, 1000 + i);
+      opened.push(i);
+    }
+    const merged = mergeGradeRevealStates(baseState(), baseState(), {
+      now: 1_000_000,
+      aNewer: true,
+      aFallbackAt: 10,
+      bFallbackAt: 10,
+      meta: { opens, removed: {} },
+    })!;
+    assert.equal(merged.opened.length, total);
+    assert.equal(merged.tally.total, total);
+    assert.equal(Object.keys(merged.opens ?? {}).length, MAX_CARD_OPEN_META);
+    assert.equal((merged.opens as any)?.["1"], undefined);
+    assert.ok((merged.opens as any)?.[String(total)]);
+
+    const removed: Record<string, number> = {};
+    for (let i = 1; i <= MAX_CARD_TOMBSTONES + 5; i++) removed[String(i)] = i;
+    const seg = pruneCardsMetaSegment(
+      { version: 1, opens: { "1": cardMeta(1, 100) }, removed },
+      1_000_000,
+    );
+    assert.equal(Object.keys(seg.removed).length, MAX_CARD_TOMBSTONES);
+    assert.equal(seg.removed["1"], undefined);
+    assert.equal(
+      seg.removed[String(MAX_CARD_TOMBSTONES + 5)],
+      MAX_CARD_TOMBSTONES + 5,
+    );
+  });
+
+  it("pruneGradeRevealState drops non-live metadata and preserves live caps", () => {
+    const state = {
+      ...baseState(),
+      opened: [1, 2],
+      opens: {
+        "1": cardMeta(1, 100),
+        "2": cardMeta(2, 200),
+        "3": cardMeta(3, 300),
+      },
+      openedAt: { "1": 100, "2": 200, "3": 300 },
+      tombstones: { "3": 400 },
+    };
+    const pruned = pruneGradeRevealState(state, 1000);
+    assert.deepEqual(Object.keys(pruned.opens ?? {}), ["1", "2"]);
+    assert.deepEqual(Object.keys(pruned.openedAt ?? {}), ["1", "2"]);
+    assert.equal(pruned.tombstones?.["3"], 400);
+  });
 });
 
 function casinoSegment(
@@ -807,6 +897,49 @@ describe("mergeEntries join integration (1.8)", () => {
     // Winner is remote and unchanged; it is applied but not counted as a conflict.
     assert.equal(res2.fromRemote.length, 1);
     assert.equal(res2.conflicts, 1);
+  });
+
+  it("unseen equal payload is not applied/conflicted and keeps the higher meta", () => {
+    const local = entry("settings.startPage", "dashboard", {
+      category: "settings",
+      rev: 1,
+      updatedAt: 0,
+      clock: 1,
+      device: "aaaa",
+    });
+    const remoteSame = entry("settings.startPage", "dashboard", {
+      category: "settings",
+      rev: 2,
+      updatedAt: 50,
+      clock: 5,
+      device: "bbbb",
+    });
+    const res = mergeEntries(
+      [local],
+      [remoteSame],
+      new Set(["settings.startPage"]),
+    );
+    assert.equal(res.fromRemote.length, 0);
+    assert.equal(res.conflicts, 0);
+    assert.equal(res.merged[0].value, "dashboard");
+    assert.equal(res.merged[0].rev, 2);
+    assert.equal(res.merged[0].clock, 5);
+
+    const remoteDifferent = entry("settings.startPage", "grades", {
+      category: "settings",
+      rev: 2,
+      updatedAt: 50,
+      clock: 5,
+      device: "bbbb",
+    });
+    const changed = mergeEntries(
+      [local],
+      [remoteDifferent],
+      new Set(["settings.startPage"]),
+    );
+    assert.equal(changed.fromRemote.length, 1);
+    assert.equal(changed.conflicts, 0);
+    assert.equal(changed.merged[0].value, "grades");
   });
 
   it("keeps remote-wins for unseen keys without joining and skips already-applied remote-only sidecars", () => {

@@ -28,6 +28,8 @@ import {
 } from "./cards.ts";
 import {
   cardOpenMetaFromCard,
+  pruneCardsMetaSegment,
+  pruneGradeRevealState,
   sanitizeCardsMetaSegment,
   sanitizeGradeRevealSyncState,
   type CardOpenMeta,
@@ -104,12 +106,13 @@ function writeOwnCardsMeta(): void {
 }
 
 /** This device's own cards.meta.<deviceId> segment (own opens + removals). */
-export function getOwnCardsMeta(): CardsMetaSegment {
-  const meta = readOwnCardsMeta();
+export function getOwnCardsMeta(now: number = Date.now()): CardsMetaSegment {
+  const pruned = pruneCardsMetaSegment(readOwnCardsMeta(), now);
+  ownCardsMeta = pruned;
   return {
     version: 1,
-    opens: { ...meta.opens },
-    removed: { ...meta.removed },
+    opens: { ...pruned.opens },
+    removed: { ...pruned.removed },
   };
 }
 
@@ -130,7 +133,7 @@ export function loadGradeRevealState(): GradeRevealState {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const clean = sanitizeGradeRevealState(JSON.parse(raw));
-      if (clean) return clean;
+      if (clean) return pruneGradeRevealState(clean, Date.now());
     }
     const legacy = localStorage.getItem(LEGACY_KEY);
     if (legacy) {
@@ -255,19 +258,24 @@ export function recordOpen(
     delete own.removed[key];
     const tombstones = { ...(state.tombstones ?? {}) };
     delete tombstones[key];
-    const next: GradeRevealState = {
-      ...state,
-      opened: opened.length > MAX_OPENED ? opened.slice(-MAX_OPENED) : opened,
-      tally,
-      unlocked,
-      openedAt: { ...(state.openedAt ?? {}), [key]: openAt },
-      opens: { ...(state.opens ?? {}), [key]: meta },
-    };
-    if (Object.keys(tombstones).length > 0) next.tombstones = tombstones;
-    else delete next.tombstones;
+    const next: GradeRevealState = pruneGradeRevealState(
+      {
+        ...state,
+        opened: opened.length > MAX_OPENED ? opened.slice(-MAX_OPENED) : opened,
+        tally,
+        unlocked,
+        openedAt: { ...(state.openedAt ?? {}), [key]: openAt },
+        opens: { ...(state.opens ?? {}), [key]: meta },
+        ...(Object.keys(tombstones).length > 0 ? { tombstones } : {}),
+      },
+      Date.now(),
+    );
     return next;
   });
-  if (openedNow) writeOwnCardsMeta();
+  if (openedNow) {
+    ownCardsMeta = pruneCardsMetaSegment(own, Date.now());
+    writeOwnCardsMeta();
+  }
   return { newlyUnlocked, openedNow };
 }
 
@@ -310,17 +318,21 @@ export function resetCollection(now: number = Date.now()): void {
     tombstones[key] = Math.max(tombstones[key] ?? 0, now);
     own.removed[key] = Math.max(own.removed[key] ?? 0, now);
   }
+  // Resetting drops all open details immediately; a later re-open records
+  // fresh metadata. Tombstones remain until the 90-day retention prune.
+  own.opens = {};
+  ownCardsMeta = pruneCardsMetaSegment(own, now);
   writeOwnCardsMeta();
-  const next: GradeRevealState = {
-    opened: [],
-    unlocked: {},
-    showcase: [],
-    tally: emptyTally(),
-  };
-  if (Object.keys(tombstones).length > 0) next.tombstones = tombstones;
-  if (current.opens && Object.keys(current.opens).length > 0) {
-    next.opens = current.opens;
-  }
+  const next: GradeRevealState = pruneGradeRevealState(
+    {
+      opened: [],
+      unlocked: {},
+      showcase: [],
+      tally: emptyTally(),
+      ...(Object.keys(tombstones).length > 0 ? { tombstones } : {}),
+    },
+    now,
+  );
   gradeRevealState.set(next);
   resetCollectionNotice.set(RESET_COLLECTION_NOTE);
 }
