@@ -88,6 +88,8 @@ export interface SnapshotResult {
   meta: Record<string, unknown>;
   syncSettings: Record<string, unknown> | null;
   backup: unknown;
+  orphans: { version?: number; records?: unknown[] } | null;
+  syncLog: any[];
 }
 
 export class SyncHarness {
@@ -184,6 +186,10 @@ export class SyncHarness {
       personId?: number;
       direction?: "both" | "push" | "pull";
       failCalendar?: string[];
+      calendarFault?: {
+        storeThenFailCreate?: boolean;
+        failDelete?: boolean;
+      };
     } = {},
   ): SyncRunResult {
     return this.run(device, "sync", opts);

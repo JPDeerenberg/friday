@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { SyncHarness, E2E_SYNC_DATE } from "./sync-e2e-harness.ts";
 import { MICRO_PER_EURO, MICRO_PER_SHARE } from "./stocks.ts";
-import { encodeSyncDoc } from "./sync-codec.ts";
+import { encodeSyncDoc, parseSyncChunk } from "./sync-codec.ts";
 import type { SyncDoc } from "./sync-types.ts";
 import { dailyQuests, dayKey } from "./quests.ts";
 
@@ -898,6 +898,260 @@ describe("sync 1.8: whole-object blobs merge instead of LWW", () => {
       const keys = after.entries.map((e) => e.key);
       assert.ok(keys.includes("friends.tombstones"));
       assert.ok(keys.includes("cards.meta.mmmm-a"));
+    } finally {
+      sim.cleanup();
+    }
+  });
+});
+
+function variedText(length: number, seed = 0x1234abcd): string {
+  const alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  let s = seed >>> 0;
+  let out = "";
+  for (let i = 0; i < length; i++) {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    out += alphabet[s % alphabet.length];
+  }
+  return out;
+}
+
+describe("sync review fixes (F1/F3/F4)", () => {
+  it("F1: our orphan partial write is cleaned up next sync; foreign damaged chunks still abort", async () => {
+    const sim = new SyncHarness();
+    try {
+      sim.createDevice({
+        id: "a",
+        syncDeviceId: "mmmm-a",
+        xpDeviceId: "mmmm-a",
+        settings: { startPage: "calendar" },
+      });
+      // Large varied notes force a multi-chunk document (>1 chunk).
+      sim.saveNotes("a", variedText(4000));
+      const failed = sim.sync("a", {
+        calendarFault: { storeThenFailCreate: true },
+      });
+      assert.equal(failed.ok, false);
+      const orphanEvents = sim.readCalendar().filter((e) => {
+        const chunk = parseSyncChunk(e.Inhoud ?? "");
+        return !!chunk;
+      });
+      assert.equal(
+        orphanEvents.length,
+        1,
+        "first create was stored then acked late",
+      );
+      const orphanChunk = parseSyncChunk(orphanEvents[0].Inhoud ?? "")!;
+      assert.ok(orphanChunk.total > 1, "document must have multiple chunks");
+      const orphanDocId = orphanChunk.docId;
+      const afterFail = sim.snapshot("a");
+      assert.ok(
+        ((afterFail.orphans?.records as unknown[]) ?? []).length > 0,
+        "orphan attempt must be recorded locally",
+      );
+
+      const retry = sim.sync("a");
+      assert.equal(retry.ok, true, retry.error);
+      const remote = await sim.readRemoteDoc();
+      assert.ok(remote);
+      assert.ok(
+        remote.entries.some((entry) => entry.key === "settings.startPage"),
+      );
+      const leftover = sim.readCalendar().filter((event) => {
+        const chunk = parseSyncChunk(event.Inhoud ?? "");
+        return chunk?.docId === orphanDocId;
+      });
+      assert.equal(leftover.length, 0, "orphan chunk must be cleaned up");
+      const afterRetry = sim.snapshot("a");
+      assert.equal(
+        ((afterRetry.orphans?.records as unknown[]) ?? []).length,
+        0,
+      );
+
+      // Foreign (never-recorded) undecodable chunks still abort and are not deleted.
+      const foreignChunks = await encodeSyncDoc(
+        {
+          version: 2,
+          docId: "friday-1-foreign",
+          schoolYear: E2E_SYNC_DATE.slice(0, 4),
+          device: "foreign",
+          updatedAt: 123,
+          entries: [],
+        },
+        null,
+        20,
+      );
+      sim.setRawSyncChunkEvents(foreignChunks.slice(0, -1), E2E_SYNC_DATE);
+      const before = JSON.stringify(sim.readCalendar());
+      const bad = sim.sync("a");
+      assert.equal(bad.ok, false);
+      assert.match(
+        `${bad.error} ${bad.status.message}`,
+        /onleesbaar|onvolledig/i,
+      );
+      assert.equal(JSON.stringify(sim.readCalendar()), before);
+    } finally {
+      sim.cleanup();
+    }
+  });
+
+  it("F3: invalid/ignored remote values are not treated as applied and save no meta", async () => {
+    const sim = new SyncHarness();
+    try {
+      sim.createDevice({
+        id: "a",
+        syncDeviceId: "mmmm-a",
+        xpDeviceId: "mmmm-a",
+        categories: { todos: { enabled: true } },
+      });
+      const badKeys = [
+        "friends.state",
+        "friends.tombstones",
+        "cards.state",
+        "cards.meta.dev",
+        "casino.state",
+        "casino.base",
+        "casino.stats.dev",
+        "letterScan.state",
+        "ai.state",
+        "notes.state",
+        "chats.state",
+        "calendar.overrides",
+        "grades.combinations",
+        "settings.mcpToken",
+        "ui.gradesUi",
+        "todo:bad",
+      ];
+      const entry = (key: string, category: any, value: unknown) => ({
+        key,
+        category,
+        rev: 1,
+        updatedAt: 1000,
+        device: "seed",
+        clock: 1,
+        value,
+      });
+      const entries = [
+        entry("settings.startPage", "settings", "grades"),
+        entry("friends.state", "friends", "garbage"),
+        entry("friends.tombstones", "friends", "not-a-map"),
+        entry("cards.state", "cards", { opened: "nope" }),
+        entry("cards.meta.dev", "cards", ["not", "an", "object"]),
+        entry("casino.state", "casino", ["bad"]),
+        entry("casino.base", "casino", "bad"),
+        entry("casino.stats.dev", "casino", { hands: "many" }),
+        entry("letterScan.state", "letterScan", { bad: true }),
+        entry("ai.state", "ai", { model: 42 }),
+        entry("notes.state", "notes", { content: 123 }),
+        entry("chats.state", "chats", { conversations: "nope" }),
+        entry("calendar.overrides", "calendar", ["not", "object"]),
+        entry("grades.combinations", "grades", [{ id: 1 }]),
+        entry("settings.mcpToken", "settings", "secret"),
+        entry("ui.gradesUi", "settings", 42),
+        entry("todo:bad", "todos", { bad: true }),
+      ];
+      await sim.setRemoteDoc(entries, { updatedAt: 1000 });
+      const run = sim.sync("a");
+      assert.equal(run.ok, true, run.error);
+      const snap = sim.snapshot("a", ["startPage", "mcpToken"]);
+      assert.equal(snap.settings.startPage, "grades");
+      assert.ok(snap.meta["settings.startPage"]);
+      for (const key of badKeys) {
+        assert.equal(
+          snap.meta[key],
+          undefined,
+          `${key} must not get meta for an ignored value`,
+        );
+      }
+      // Local state stayed intact instead of being corrupted.
+      assert.equal(snap.friends.friends.length, 0);
+      assert.deepEqual(snap.cards.opened, []);
+      assert.equal(snap.casino.stats.hands, 0);
+      assert.ok(snap.notes.includes("## Over mij"));
+      assert.equal(snap.settings.mcpToken, "");
+
+      // A follow-up unchanged sync must not push a spurious local edit and
+      // must not report skipped keys as received/applied in the log.
+      const before = JSON.stringify(sim.readCalendar());
+      const second = sim.sync("a");
+      assert.equal(second.ok, true, second.error);
+      assert.equal(second.result?.pushed, 0);
+      assert.equal(JSON.stringify(sim.readCalendar()), before);
+      const snap2 = sim.snapshot("a");
+      for (const key of badKeys) {
+        assert.equal(snap2.meta[key], undefined);
+      }
+      const latestLog = snap2.syncLog?.[0];
+      assert.ok(latestLog);
+      assert.deepEqual(latestLog.sent, {});
+      assert.deepEqual(latestLog.received, {});
+      // The first sync's log should list startPage as received, not the bad keys.
+      const firstLog = snap2.syncLog?.[snap2.syncLog.length - 1];
+      assert.ok(
+        firstLog?.received?.settings?.keys.includes("settings.startPage"),
+      );
+      for (const key of badKeys) {
+        const listed = Object.values(firstLog.received ?? {}).some((g: any) =>
+          g.keys?.includes(key),
+        );
+        assert.equal(listed, false, `${key} must not be logged as received`);
+      }
+    } finally {
+      sim.cleanup();
+    }
+  });
+
+  it("F4: sync log sent/received reflect actual push/apply, not all local keys", async () => {
+    const sim = new SyncHarness();
+    try {
+      sim.createDevice({
+        id: "a",
+        syncDeviceId: "zzzz-a",
+        xpDeviceId: "zzzz-a",
+        settings: { startPage: "calendar" },
+      });
+      sim.createDevice({
+        id: "b",
+        syncDeviceId: "aaaa-b",
+        xpDeviceId: "aaaa-b",
+      });
+      const first = sim.sync("a");
+      assert.equal(first.ok, true, first.error);
+      assert.ok((first.result?.pushed ?? 0) > 0);
+      const logA1 = sim.snapshot("a").syncLog[0];
+      assert.ok(logA1.sent?.settings?.keys.includes("settings.startPage"));
+      assert.deepEqual(logA1.received, {});
+
+      // Unchanged sync: nothing sent, nothing received.
+      const second = sim.sync("a");
+      assert.equal(second.ok, true);
+      assert.equal(second.result?.pushed, 0);
+      const logA2 = sim.snapshot("a").syncLog[0];
+      assert.deepEqual(logA2.sent, {});
+      assert.deepEqual(logA2.received, {});
+
+      // Fresh B pulls A's document without pushing.
+      const firstB = sim.sync("b");
+      assert.equal(firstB.ok, true, firstB.error);
+      assert.equal(firstB.result?.pushed, 0);
+      const logB1 = sim.snapshot("b").syncLog[0];
+      assert.deepEqual(logB1.sent, {});
+      assert.ok(logB1.received?.settings?.keys.includes("settings.startPage"));
+
+      // Failed push: nothing sent, nothing received.
+      sim.updateSettings("b", { compactView: true });
+      const failed = sim.sync("b", { failCalendar: ["create"] });
+      assert.equal(failed.ok, false);
+      const logB2 = sim.snapshot("b").syncLog[0];
+      assert.deepEqual(logB2.sent, {});
+      assert.deepEqual(logB2.received, {});
+
+      // Pull direction never logs local keys as sent.
+      sim.updateSettings("b", { showSummary: false });
+      const pulled = sim.sync("b", { direction: "pull" });
+      assert.equal(pulled.ok, true, pulled.error);
+      const logB3 = sim.snapshot("b").syncLog[0];
+      assert.deepEqual(logB3.sent, {});
     } finally {
       sim.cleanup();
     }

@@ -36,7 +36,7 @@ import {
 import { getAiConfig, setAiConfig, type AiConfig } from "./ai.ts";
 import { userSettings, letterScan } from "./stores.ts";
 import { friends } from "./friends-store.ts";
-import { mergeFriendsStates } from "./friends-state.ts";
+import { mergeFriendsStates, sanitizeState } from "./friends-state.ts";
 import {
   deviceId as xpDeviceId,
   ledgerWallet,
@@ -66,7 +66,11 @@ import {
   type CasinoBase,
   type CasinoSegment,
 } from "./casino-merge.ts";
-import { getOwnCardsMeta, gradeRevealState } from "./grade-reveal.ts";
+import {
+  getOwnCardsMeta,
+  gradeRevealState,
+  sanitizeGradeRevealState,
+} from "./grade-reveal.ts";
 import {
   emptyCardsMeta,
   mergeCardsMetaSegments,
@@ -87,6 +91,7 @@ import {
   applySyncEntriesToTodos,
   partitionTodoSyncEntries,
   pruneTombstones,
+  syncEntryToTodo,
   todosToSyncEntries,
 } from "./todos.ts";
 import {
@@ -140,6 +145,7 @@ import {
   SYNC_DESCRIPTION,
   SYNC_LOCATION,
   SYNC_META_KEY,
+  SYNC_ORPHANS_KEY,
   SYNC_SETTINGS_KEY,
   type SyncCategory,
   type SyncDoc,
@@ -834,12 +840,112 @@ interface SyncApplyResult {
   stockConflicts: number;
   skippedPlan: number;
   failedKeys: Set<string>;
+  skippedKeys: Set<string>;
   failedSteps: string[];
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidTombstoneMap(value: unknown): value is Record<string, number> {
+  return (
+    isPlainObject(value) &&
+    Object.values(value).every(
+      (at) => typeof at === "number" && Number.isFinite(at) && at >= 0,
+    )
+  );
+}
+
+const CASINO_STAT_KEYS = [
+  "hands",
+  "wins",
+  "losses",
+  "pushes",
+  "blackjacks",
+  "net",
+  "bestWin",
+  "streak",
+  "bestStreak",
+] as const;
+
+const CASINO_NONNEGATIVE_KEYS = new Set([
+  "hands",
+  "wins",
+  "losses",
+  "pushes",
+  "blackjacks",
+  "bestWin",
+  "bestStreak",
+]);
+
+function isValidCasinoStatsShape(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if (!CASINO_STAT_KEYS.some((key) => key in value)) return false;
+  return CASINO_STAT_KEYS.every((key) => {
+    if (!(key in value)) return true;
+    const field = value[key];
+    if (typeof field !== "number" || !Number.isFinite(field)) return false;
+    return !CASINO_NONNEGATIVE_KEYS.has(key) || field >= 0;
+  });
+}
+
+function isValidCasinoStateShape(value: unknown): boolean {
+  return isPlainObject(value) && isValidCasinoStatsShape(value.stats);
+}
+
+function isValidCasinoSegmentShape(value: unknown): boolean {
+  if (!isPlainObject(value) || !isValidCasinoStatsShape(value)) return false;
+  if (value.device !== undefined && typeof value.device !== "string")
+    return false;
+  if (
+    value.lastHandAt !== undefined &&
+    (typeof value.lastHandAt !== "number" || !Number.isFinite(value.lastHandAt))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isValidCardsMetaShape(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if (value.opens !== undefined && !isPlainObject(value.opens)) return false;
+  if (value.removed !== undefined && !isPlainObject(value.removed))
+    return false;
+  const clean = sanitizeCardsMetaSegment(value);
+  const rawOpens = value.opens ? Object.keys(value.opens).length : 0;
+  const rawRemoved = value.removed ? Object.keys(value.removed).length : 0;
+  return (
+    Object.keys(clean.opens).length === rawOpens &&
+    Object.keys(clean.removed).length === rawRemoved
+  );
+}
+
+function isValidGradeCombinations(value: unknown): value is GradeCombination[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (item) =>
+        isPlainObject(item) &&
+        typeof item.id === "string" &&
+        typeof item.name === "string" &&
+        Array.isArray(item.subjectNames) &&
+        item.subjectNames.every((s) => typeof s === "string"),
+    )
+  );
 }
 
 async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
   const failedKeys = new Set<string>();
+  const skippedKeys = new Set<string>();
+  const appliedKeys = new Set<string>();
   const failedSteps: string[] = [];
+  const markSkipped = (...stepEntries: SyncEntry[]) => {
+    for (const entry of stepEntries) skippedKeys.add(entry.key);
+  };
+  const markApplied = (...stepEntries: SyncEntry[]) => {
+    for (const entry of stepEntries) appliedKeys.add(entry.key);
+  };
   const failStep = (label: string, stepEntries: SyncEntry[], err: unknown) => {
     for (const entry of stepEntries) failedKeys.add(entry.key);
     if (!failedSteps.includes(label)) failedSteps.push(label);
@@ -860,20 +966,25 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
   );
   let questApplied = false;
   if (questEntry) {
-    try {
-      const nowMs = trustedNowMs();
-      const merged = mergeQuestStates(get(quests), questEntry.value, {
-        now: nowMs,
-        aNewer: false,
-        aFallbackAt: questEntry.updatedAt,
-        bFallbackAt: questEntry.updatedAt,
-        xp: 0,
-      });
-      const wallet = ledgerWallet(get(xpLedger), merged.season);
-      quests.set({ ...merged, xp: wallet });
-      questApplied = true;
-    } catch (err) {
-      failStep("quests", [questEntry], err);
+    if (!isPlainObject(questEntry.value)) {
+      markSkipped(questEntry);
+    } else {
+      try {
+        const nowMs = trustedNowMs();
+        const merged = mergeQuestStates(get(quests), questEntry.value, {
+          now: nowMs,
+          aNewer: false,
+          aFallbackAt: questEntry.updatedAt,
+          bFallbackAt: questEntry.updatedAt,
+          xp: 0,
+        });
+        const wallet = ledgerWallet(get(xpLedger), merged.season);
+        quests.set({ ...merged, xp: wallet });
+        questApplied = true;
+        markApplied(questEntry);
+      } catch (err) {
+        failStep("quests", [questEntry], err);
+      }
     }
   }
 
@@ -883,13 +994,16 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
       entry.category === "quests" &&
       entry.key.startsWith("xp.ledger."),
   );
-  if (ledgerEntries.length > 0) {
+  const validLedgerEntries = ledgerEntries.filter((entry) => {
+    if (Array.isArray(entry.value)) return true;
+    markSkipped(entry);
+    return false;
+  });
+  if (validLedgerEntries.length > 0) {
     try {
       const remoteLedgerEntries: LedgerEntry[] = [];
-      for (const entry of ledgerEntries) {
-        if (Array.isArray(entry.value)) {
-          remoteLedgerEntries.push(...(entry.value as LedgerEntry[]));
-        }
+      for (const entry of validLedgerEntries) {
+        remoteLedgerEntries.push(...(entry.value as LedgerEntry[]));
       }
       // Blob first, ledger second: mergeRemoteLedger publishes the union and
       // immediately re-derives state.xp, so the blob's (possibly stale) xp
@@ -907,10 +1021,12 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
           "[sync] xp-ledger: keten niet bevestigd (entries zijn behouden)",
         );
       }
+      markApplied(...validLedgerEntries);
     } catch (err) {
-      failStep("XP", ledgerEntries, err);
+      failStep("XP", validLedgerEntries, err);
     }
-  } else if (questApplied && questEntry) {
+  }
+  if (questApplied && questEntry && validLedgerEntries.length === 0) {
     try {
       // Peer sent no segments (old version): the blob applied above, but the
       // wallet this device's own ledger already proves still wins locally.
@@ -920,9 +1036,14 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
     }
   }
 
-  const stockEntries = entries.filter(
+  const stockCandidates = entries.filter(
     (entry) => !entry.deleted && entry.category === "stocks",
   );
+  const stockEntries = stockCandidates.filter((entry) => {
+    if (Array.isArray(entry.value)) return true;
+    markSkipped(entry);
+    return false;
+  });
   if (stockEntries.length > 0) {
     try {
       // Union-merge stock trade events by trade id; XP effects are already
@@ -935,6 +1056,7 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
         );
         stockConflicts += mergedStocks.conflicts.length;
       }
+      markApplied(...stockEntries);
     } catch (err) {
       failStep("aandelen", stockEntries, err);
     }
@@ -974,17 +1096,36 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
   );
   await runStep("instellingen", settingsEntries, () => {
     const patchRaw: Record<string, unknown> = {};
-    const uiCaches: Array<{ storageKey: string; value: unknown }> = [];
+    const appliedSettings: SyncEntry[] = [];
+    const uiCaches: Array<{
+      entry: SyncEntry;
+      storageKey: string;
+      value: unknown;
+    }> = [];
     for (const entry of settingsEntries) {
       if (entry.key.startsWith("settings.")) {
         const key = entry.key.slice("settings.".length);
-        if (isSyncedSettingKey(key)) patchRaw[key] = entry.value;
+        if (isSyncedSettingKey(key)) {
+          patchRaw[key] = entry.value;
+          appliedSettings.push(entry);
+        } else {
+          markSkipped(entry);
+        }
       } else {
         const uiCache = LOCAL_UI_CACHE_KEYS.find(
           (cache) => cache.syncKey === entry.key,
         );
-        if (uiCache) {
-          uiCaches.push({ storageKey: uiCache.storageKey, value: entry.value });
+        if (!uiCache) {
+          markSkipped(entry);
+        } else if (serializeUiCache(entry.value) === null) {
+          // applyUiCache ignores scalars / oversized values; do not mark meta.
+          markSkipped(entry);
+        } else {
+          uiCaches.push({
+            entry,
+            storageKey: uiCache.storageKey,
+            value: entry.value,
+          });
         }
       }
     }
@@ -995,7 +1136,10 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
         ...(settingsPatch as Partial<typeof s>),
       }));
     }
-    for (const cache of uiCaches) applyUiCache(cache.storageKey, cache.value);
+    for (const cache of uiCaches) {
+      applyUiCache(cache.storageKey, cache.value);
+    }
+    markApplied(...appliedSettings, ...uiCaches.map((cache) => cache.entry));
   });
 
   // Plan items + plan.settings.
@@ -1014,11 +1158,26 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
           )
         : null;
     let planChanged = false;
+    const appliedPlanEntries: SyncEntry[] = [];
+    if (planSettingsEntry) {
+      if (isPlainObject(planSettingsEntry.value)) {
+        userSettings.update((s) => ({
+          ...s,
+          aiSchedule: planSettingsEntry.value as typeof s.aiSchedule,
+        }));
+        appliedPlanEntries.push(planSettingsEntry);
+      } else {
+        markSkipped(planSettingsEntry);
+      }
+    }
     for (const entry of itemEntries) {
       if (entry.deleted) {
         if (planMap) {
           planMap.delete(entry.key.slice("plan.".length));
           planChanged = true;
+          appliedPlanEntries.push(entry);
+        } else {
+          markSkipped(entry);
         }
         continue;
       }
@@ -1026,23 +1185,22 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
       if (clean && planMap) {
         planMap.set(clean.id, clean);
         planChanged = true;
+        appliedPlanEntries.push(entry);
       } else if (!clean) {
         skippedPlan += 1;
         console.warn(
           "[sync] plan: ongeldig extern item overgeslagen",
           entry.key,
         );
+        markSkipped(entry);
+      } else {
+        markSkipped(entry);
       }
-    }
-    if (planSettingsEntry && planSettingsEntry.value) {
-      userSettings.update((s) => ({
-        ...s,
-        aiSchedule: planSettingsEntry.value as typeof s.aiSchedule,
-      }));
     }
     if (planChanged && planMap) {
       await replaceAiScheduleItems([...planMap.values()]);
     }
+    markApplied(...appliedPlanEntries);
   });
 
   const singleValue = (key: string): SyncEntry | undefined =>
@@ -1057,25 +1215,43 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
     const friendsEntry = friendsEntries.find(
       (entry) => entry.key === "friends.state",
     );
-    const tombstones = unionTombstones(
-      ...friendsEntries
-        .filter((entry) => entry.key === "friends.tombstones")
-        .map((entry) => entry.value as Record<string, number> | undefined),
-    );
+    let validFriendsEntry: SyncEntry | undefined;
+    if (friendsEntry) {
+      if (sanitizeState(friendsEntry.value)) validFriendsEntry = friendsEntry;
+      else markSkipped(friendsEntry);
+    }
+    const validTombstoneEntries: SyncEntry[] = [];
+    const tombstoneMaps: Array<Record<string, number>> = [];
+    for (const entry of friendsEntries.filter(
+      (candidate) => candidate.key === "friends.tombstones",
+    )) {
+      if (isValidTombstoneMap(entry.value)) {
+        validTombstoneEntries.push(entry);
+        tombstoneMaps.push(entry.value);
+      } else {
+        markSkipped(entry);
+      }
+    }
+    if (!validFriendsEntry && validTombstoneEntries.length === 0) return;
+    const tombstones = unionTombstones(...tombstoneMaps);
     const nowMs = trustedNowMs();
     const current = get(friends);
     const merged = mergeFriendsStates(
       current,
-      friendsEntry ? friendsEntry.value : current,
+      validFriendsEntry ? validFriendsEntry.value : current,
       {
         now: nowMs,
         aNewer: false,
-        aFallbackAt: friendsEntry?.updatedAt ?? nowMs,
-        bFallbackAt: friendsEntry?.updatedAt ?? nowMs,
+        aFallbackAt: validFriendsEntry?.updatedAt ?? nowMs,
+        bFallbackAt: validFriendsEntry?.updatedAt ?? nowMs,
         tombstones,
       },
     );
-    if (merged) friends.set(merged);
+    if (merged) {
+      friends.set(merged);
+      if (validFriendsEntry) markApplied(validFriendsEntry);
+      markApplied(...validTombstoneEntries);
+    }
   });
 
   const casinoEntries = others.filter(
@@ -1091,10 +1267,38 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
     const stateEntry = casinoEntries.find(
       (entry) => entry.key === "casino.state",
     );
-    let base = getCasinoBase();
-    for (const entry of casinoEntries.filter(
+    let validStateEntry: SyncEntry | undefined;
+    if (stateEntry) {
+      if (isValidCasinoStateShape(stateEntry.value))
+        validStateEntry = stateEntry;
+      else markSkipped(stateEntry);
+    }
+    const baseEntries = casinoEntries.filter(
       (candidate) => candidate.key === "casino.base",
-    )) {
+    );
+    const validBaseEntries = baseEntries.filter((entry) => {
+      if (isValidCasinoStateShape(entry.value)) return true;
+      markSkipped(entry);
+      return false;
+    });
+    const segmentEntries = casinoEntries.filter((candidate) =>
+      candidate.key.startsWith("casino.stats."),
+    );
+    const validSegmentEntries = segmentEntries.filter((entry) => {
+      const device = entry.key.slice("casino.stats.".length);
+      if (device && isValidCasinoSegmentShape(entry.value)) return true;
+      markSkipped(entry);
+      return false;
+    });
+    if (
+      !validStateEntry &&
+      validBaseEntries.length === 0 &&
+      validSegmentEntries.length === 0
+    ) {
+      return;
+    }
+    let base = getCasinoBase();
+    for (const entry of validBaseEntries) {
       base = mergeCasinoBases(base, sanitizeCasinoBase(entry.value), {
         now: nowMs,
         aNewer: false,
@@ -1109,9 +1313,7 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
       version: 1,
       device: xpDeviceId,
     });
-    for (const entry of casinoEntries.filter((candidate) =>
-      candidate.key.startsWith("casino.stats."),
-    )) {
+    for (const entry of validSegmentEntries) {
       const device = entry.key.slice("casino.stats.".length);
       const segment = sanitizeCasinoSegment(entry.value, device);
       const existing = segmentsByKey.get(entry.key);
@@ -1135,18 +1337,20 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
     const current = get(casino);
     const merged = mergeCasinoStates(
       current,
-      stateEntry ? stateEntry.value : current,
+      validStateEntry ? validStateEntry.value : current,
       {
         now: nowMs,
         aNewer: false,
-        aFallbackAt: stateEntry?.updatedAt ?? nowMs,
-        bFallbackAt: stateEntry?.updatedAt ?? nowMs,
+        aFallbackAt: validStateEntry?.updatedAt ?? nowMs,
+        bFallbackAt: validStateEntry?.updatedAt ?? nowMs,
         base,
         segments: [...segmentsByKey.values()],
       },
     );
     setCasinoBase(base);
     casino.set(merged);
+    if (validStateEntry) markApplied(validStateEntry);
+    markApplied(...validBaseEntries, ...validSegmentEntries);
   });
 
   const cardsEntries = others.filter(
@@ -1160,10 +1364,22 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
     const stateEntry = cardsEntries.find(
       (entry) => entry.key === "cards.state",
     );
+    let validStateEntry: SyncEntry | undefined;
+    if (stateEntry) {
+      if (sanitizeGradeRevealState(stateEntry.value))
+        validStateEntry = stateEntry;
+      else markSkipped(stateEntry);
+    }
+    const validMetaEntries: SyncEntry[] = [];
     let meta = emptyCardsMeta();
     for (const entry of cardsEntries.filter((candidate) =>
       candidate.key.startsWith("cards.meta."),
     )) {
+      if (!isValidCardsMetaShape(entry.value)) {
+        markSkipped(entry);
+        continue;
+      }
+      validMetaEntries.push(entry);
       meta = mergeCardsMetaSegments(
         meta,
         sanitizeCardsMetaSegment(entry.value),
@@ -1175,19 +1391,24 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
         },
       );
     }
+    if (!validStateEntry && validMetaEntries.length === 0) return;
     const current = get(gradeRevealState);
     const merged = mergeGradeRevealStates(
       current,
-      stateEntry ? stateEntry.value : current,
+      validStateEntry ? validStateEntry.value : current,
       {
         now: nowMs,
         aNewer: false,
-        aFallbackAt: stateEntry?.updatedAt ?? nowMs,
-        bFallbackAt: stateEntry?.updatedAt ?? nowMs,
+        aFallbackAt: validStateEntry?.updatedAt ?? nowMs,
+        bFallbackAt: validStateEntry?.updatedAt ?? nowMs,
         meta: { opens: meta.opens, removed: meta.removed },
       },
     );
-    if (merged) gradeRevealState.set(merged);
+    if (merged) {
+      gradeRevealState.set(merged);
+      if (validStateEntry) markApplied(validStateEntry);
+      markApplied(...validMetaEntries);
+    }
   });
 
   const letterScanEntry = singleValue("letterScan.state");
@@ -1198,23 +1419,34 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
           (d): d is Record<string, unknown> =>
             !!d &&
             typeof d === "object" &&
+            !Array.isArray(d) &&
             typeof (d as any).token === "string",
         )
       : null;
-    if (!safeLetterScan) return;
+    if (
+      !safeLetterScan ||
+      safeLetterScan.length !== (letterScanEntry.value as unknown[]).length
+    ) {
+      markSkipped(letterScanEntry);
+      return;
+    }
     letterScan.set(safeLetterScan as any);
     try {
       localStorage.setItem("letter_grade_scan", JSON.stringify(safeLetterScan));
     } catch {
       // Blocked storage: the in-memory store still applies.
     }
+    markApplied(letterScanEntry);
   });
 
   const aiEntry = singleValue("ai.state");
   await runStep("AI-instellingen", aiEntry ? [aiEntry] : [], async () => {
     if (!aiEntry) return;
     const aiState = aiEntry.value as AiConfig | null;
-    if (!aiState || typeof aiState.model !== "string" || !aiState.model) return;
+    if (!aiState || typeof aiState.model !== "string" || !aiState.model) {
+      markSkipped(aiEntry);
+      return;
+    }
     // Never sync the API key: an empty key tells the store/backend to keep
     // the key that already exists on this device.
     await setAiConfig(
@@ -1227,32 +1459,48 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
       aiState.ai_notes_ai_can_edit !== false,
       aiState.ai_notes_use_in_chats !== false,
     );
+    markApplied(aiEntry);
   });
 
   const notesEntry = singleValue("notes.state");
   await runStep("notities", notesEntry ? [notesEntry] : [], async () => {
     if (!notesEntry) return;
     const notesState = notesEntry.value as AiNotes | null;
-    if (!notesState || typeof notesState.content !== "string") return;
+    if (!notesState || typeof notesState.content !== "string") {
+      markSkipped(notesEntry);
+      return;
+    }
     const current = await getNotes();
-    if (current.content === notesState.content) return;
-    await saveNotes(notesState.content, current.revision);
+    if (current.content !== notesState.content) {
+      await saveNotes(notesState.content, current.revision);
+    }
+    markApplied(notesEntry);
   });
 
   const chatsEntry = singleValue("chats.state");
   await runStep("AI-gesprekken", chatsEntry ? [chatsEntry] : [], async () => {
     if (!chatsEntry) return;
     const chatsState = chatsEntry.value as ChatsPayload | null;
-    if (!chatsState || !Array.isArray(chatsState.conversations)) return;
+    if (!chatsState || !Array.isArray(chatsState.conversations)) {
+      markSkipped(chatsEntry);
+      return;
+    }
     const localConversations = await dbListConversations();
-    for (const { conversation, messages } of chatsState.conversations) {
-      if (!conversation || !Array.isArray(messages)) continue;
+    let hadInvalid = false;
+    for (const item of chatsState.conversations) {
+      const { conversation, messages } = item ?? ({} as any);
+      if (!conversation || !Array.isArray(messages)) {
+        hadInvalid = true;
+        continue;
+      }
       const local = localConversations.find((c) => c.id === conversation.id);
       if (!local || local.updated_at <= conversation.updated_at) {
         await dbPutConversation(conversation);
         for (const message of messages) await dbAddMessage(message);
       }
     }
+    if (hadInvalid) markSkipped(chatsEntry);
+    else markApplied(chatsEntry);
   });
 
   const calendarEntry = singleValue("calendar.overrides");
@@ -1261,36 +1509,68 @@ async function applyEntries(entries: SyncEntry[]): Promise<SyncApplyResult> {
     calendarEntry ? [calendarEntry] : [],
     () => {
       if (!calendarEntry) return;
-      const calendar =
-        calendarEntry.value && typeof calendarEntry.value === "object"
-          ? (calendarEntry.value as Record<string, unknown>)
-          : null;
-      if (calendar) {
-        writeJson("calendar_overrides", compactCalendarOverrides(calendar));
+      if (!isPlainObject(calendarEntry.value)) {
+        markSkipped(calendarEntry);
+        return;
       }
+      writeJson(
+        "calendar_overrides",
+        compactCalendarOverrides(calendarEntry.value),
+      );
+      markApplied(calendarEntry);
     },
   );
 
   const gradesEntry = singleValue("grades.combinations");
   await runStep("cijfercombinaties", gradesEntry ? [gradesEntry] : [], () => {
     if (!gradesEntry) return;
-    saveCombinations(gradesEntry.value as GradeCombination[]);
+    if (!isValidGradeCombinations(gradesEntry.value)) {
+      markSkipped(gradesEntry);
+      return;
+    }
+    saveCombinations(gradesEntry.value);
+    markApplied(gradesEntry);
   });
 
   // Todos (opt-in category, including deletion tombstones).
-  const todoEntries = partitionTodoSyncEntries(
-    entries.filter((entry) => entry.category === "todos"),
-  );
-  await runStep("taken", todoEntries, async () => {
-    const todoNext = applySyncEntriesToTodos(getTodosSnapshot(), todoEntries);
-    await replaceTodosForSync(todoNext);
+  const todoCandidates = entries.filter((entry) => entry.category === "todos");
+  const todoEntries = partitionTodoSyncEntries(todoCandidates);
+  const validTodoEntries = todoEntries.filter((entry) => {
+    if (syncEntryToTodo(entry)) return true;
+    markSkipped(entry);
+    return false;
   });
+  for (const entry of todoCandidates) {
+    if (!todoEntries.includes(entry)) markSkipped(entry);
+  }
+  await runStep("taken", validTodoEntries, async () => {
+    if (validTodoEntries.length === 0) return;
+    const todoNext = applySyncEntriesToTodos(
+      getTodosSnapshot(),
+      validTodoEntries,
+    );
+    await replaceTodosForSync(todoNext);
+    markApplied(...validTodoEntries);
+  });
+
+  // Any entry not explicitly applied (unknown key, unsupported tombstone,
+  // ignored value) must not save meta as if it were in local state.
+  for (const entry of entries) {
+    if (
+      !failedKeys.has(entry.key) &&
+      !skippedKeys.has(entry.key) &&
+      !appliedKeys.has(entry.key)
+    ) {
+      skippedKeys.add(entry.key);
+    }
+  }
 
   return {
     ledgerConflicts,
     stockConflicts,
     skippedPlan,
     failedKeys,
+    skippedKeys,
     failedSteps,
   };
 }
@@ -1468,6 +1748,214 @@ async function decodeRemoteEventSet(events: CalendarEvent[]): Promise<{
   };
 }
 
+interface SyncOrphanRecord {
+  at: number;
+  date: string;
+  docIds: string[];
+  contents: string[];
+}
+
+const SYNC_ORPHAN_MAX_RECORDS = 20;
+
+function loadSyncOrphans(): SyncOrphanRecord[] {
+  try {
+    const raw = localStorage.getItem(SYNC_ORPHANS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as { records?: unknown };
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.records))
+      return [];
+    const out: SyncOrphanRecord[] = [];
+    for (const item of parsed.records) {
+      if (!item || typeof item !== "object") continue;
+      const r = item as Record<string, unknown>;
+      if (
+        typeof r.at !== "number" ||
+        !Number.isFinite(r.at) ||
+        typeof r.date !== "string" ||
+        !Array.isArray(r.docIds) ||
+        !Array.isArray(r.contents)
+      ) {
+        continue;
+      }
+      const docIds = r.docIds.filter(
+        (id): id is string => typeof id === "string" && id.length > 0,
+      );
+      const contents = r.contents.filter(
+        (value): value is string => typeof value === "string",
+      );
+      if (docIds.length === 0 && contents.length === 0) continue;
+      out.push({ at: r.at, date: r.date, docIds, contents });
+    }
+    return out.slice(-SYNC_ORPHAN_MAX_RECORDS);
+  } catch {
+    return [];
+  }
+}
+
+function saveSyncOrphans(records: SyncOrphanRecord[]): void {
+  try {
+    if (records.length === 0) {
+      localStorage.removeItem(SYNC_ORPHANS_KEY);
+      return;
+    }
+    writeJson(SYNC_ORPHANS_KEY, {
+      version: 1,
+      records: records.slice(-SYNC_ORPHAN_MAX_RECORDS),
+    });
+  } catch {
+    // Diagnostics/safety record only; storage failure must not block sync.
+  }
+}
+
+/** Record an attempted chunk generation before creating its calendar events. */
+function recordSyncOrphan(
+  date: string,
+  docId: string,
+  contents: string[],
+): void {
+  const records = loadSyncOrphans().filter(
+    (record) => !record.docIds.includes(docId),
+  );
+  records.push({
+    at: Date.now(),
+    date,
+    docIds: [docId],
+    contents: [...contents],
+  });
+  saveSyncOrphans(records);
+}
+
+function forgetSyncOrphanDocId(docId: string): void {
+  const records = loadSyncOrphans();
+  const kept = records.filter((record) => !record.docIds.includes(docId));
+  if (kept.length !== records.length) saveSyncOrphans(kept);
+}
+
+function orphanMatchesEvent(
+  event: CalendarEvent,
+  records: readonly SyncOrphanRecord[],
+): boolean {
+  const inhoud = event.Inhoud ?? "";
+  if (!inhoud) return false;
+  const chunk = parseSyncChunk(inhoud);
+  return records.some(
+    (record) =>
+      record.contents.includes(inhoud) ||
+      (!!chunk && record.docIds.includes(chunk.docId)),
+  );
+}
+
+async function deleteOrphanEvents(
+  events: CalendarEvent[],
+): Promise<Set<string>> {
+  const failed = new Set<string>();
+  for (const event of events) {
+    const key = event.Inhoud ?? "";
+    const url = selfUrlOf(event);
+    if (!url) {
+      failed.add(key);
+      continue;
+    }
+    try {
+      await calendarApi.deleteCalendarEvent(url);
+    } catch {
+      failed.add(key);
+    }
+  }
+  return failed;
+}
+
+function pruneSyncOrphanRecords(
+  date: string,
+  events: readonly CalendarEvent[],
+  failedContents: ReadonlySet<string>,
+  validDocIds: ReadonlySet<string>,
+): void {
+  const records = loadSyncOrphans();
+  const kept: SyncOrphanRecord[] = [];
+  for (const record of records) {
+    if (record.docIds.some((id) => validDocIds.has(id))) continue;
+    if (record.date !== date) {
+      kept.push(record);
+      continue;
+    }
+    const matching = events.filter((event) =>
+      orphanMatchesEvent(event, [record]),
+    );
+    if (matching.some((event) => failedContents.has(event.Inhoud ?? ""))) {
+      kept.push(record);
+    }
+    // Otherwise the chunks were deleted successfully or are no longer on the
+    // server: the record has served its purpose.
+  }
+  const before = JSON.stringify(records);
+  if (JSON.stringify(kept) !== before) saveSyncOrphans(kept);
+}
+
+async function resolveRemoteDoc(
+  events: CalendarEvent[],
+  date: string,
+  allowPrune: boolean = true,
+): Promise<{ doc: SyncDoc | null; syncEvents: CalendarEvent[] }> {
+  const records = loadSyncOrphans();
+  const decoded = await decodeRemoteEventSet(events);
+  if (decoded.failedEncrypted) throw new Error(WRONG_PASSWORD_ERROR);
+
+  if (decoded.doc) {
+    const validDocId = decoded.doc.docId;
+    const orphanEvents = events.filter(
+      (event) =>
+        isSyncEvent(event) &&
+        !parseSyncIndex(event.Inhoud) &&
+        orphanMatchesEvent(event, records) &&
+        parseSyncChunk(event.Inhoud ?? "")?.docId !== validDocId,
+    );
+    const failedContents =
+      orphanEvents.length > 0
+        ? await deleteOrphanEvents(orphanEvents)
+        : new Set<string>();
+    if (allowPrune) {
+      pruneSyncOrphanRecords(
+        date,
+        events,
+        failedContents,
+        new Set([validDocId]),
+      );
+    }
+    return { doc: decoded.doc, syncEvents: decoded.syncEvents };
+  }
+
+  const syncChunkLike = events.filter(
+    (event) =>
+      isSyncEvent(event) &&
+      !parseSyncIndex(event.Inhoud) &&
+      (event.Inhoud ?? "").trim().length > 0,
+  );
+  const orphanEvents = syncChunkLike.filter((event) =>
+    orphanMatchesEvent(event, records),
+  );
+  const remaining = syncChunkLike.filter(
+    (event) => !orphanMatchesEvent(event, records),
+  );
+  const failedContents =
+    orphanEvents.length > 0
+      ? await deleteOrphanEvents(orphanEvents)
+      : new Set<string>();
+  if (allowPrune) {
+    pruneSyncOrphanRecords(date, events, failedContents, new Set());
+  }
+  if (remaining.length > 0) throw new Error(UNREADABLE_REMOTE_ERROR);
+  return {
+    doc: null,
+    syncEvents: orphanEvents.filter(
+      (event) =>
+        failedContents.has(event.Inhoud ?? "") &&
+        isSyncEvent(event) &&
+        !!parseSyncChunk(event.Inhoud ?? ""),
+    ),
+  };
+}
+
 const WRONG_PASSWORD_ERROR =
   "Sync-wachtwoord onjuist of het versleutelde document is onvolledig. Er is niets overschreven.";
 const UNREADABLE_REMOTE_ERROR =
@@ -1482,8 +1970,11 @@ async function readRemoteDoc(
   // backend truncates datetime queries to dates. Reuse that day when it is
   // the remote document date (avoids the double full-day read of the audit).
   if (prefetched && prefetched.date === settings.date) {
-    const attempt = await decodeRemoteEventSet(prefetched.events);
-    if (attempt.failedEncrypted) throw new Error(WRONG_PASSWORD_ERROR);
+    const attempt = await resolveRemoteDoc(
+      prefetched.events,
+      settings.date,
+      false,
+    );
     if (attempt.doc) return { doc: attempt.doc, events: attempt.syncEvents };
   }
   const range = syncEventRange(settings.date);
@@ -1494,10 +1985,8 @@ async function readRemoteDoc(
     true,
     true,
   );
-  const decoded = await decodeRemoteEventSet(events);
-  if (decoded.failedEncrypted) throw new Error(WRONG_PASSWORD_ERROR);
-  if (decoded.unreadable) throw new Error(UNREADABLE_REMOTE_ERROR);
-  return { doc: decoded.doc, events: decoded.syncEvents };
+  const resolved = await resolveRemoteDoc(events, settings.date);
+  return { doc: resolved.doc, events: resolved.syncEvents };
 }
 
 /**
@@ -1580,8 +2069,9 @@ async function writeRemoteDoc(
     // Every attempt gets its own docId. If cleanup after a failed attempt
     // misses a chunk, the retry is still a separate generation instead of a
     // second `total` under the same docId (which would decode as corrupt).
+    const attemptDocId = `${doc.docId}-${attempt}`;
     chunks = await encodeSyncDoc(
-      { ...doc, docId: `${doc.docId}-${attempt}` },
+      { ...doc, docId: attemptDocId },
       key,
       payloadSize,
     );
@@ -1596,6 +2086,10 @@ async function writeRemoteDoc(
         `[sync] document nadert het budget: ${chunks.length} blokken, ${budget.totalChars} tekens`,
       );
     }
+    // Persist before creating anything: a server-accepted create whose
+    // response is lost (or a crash) must not look like foreign corruption on
+    // the next sync.
+    recordSyncOrphan(settings.date, attemptDocId, chunks);
     const created: string[] = [];
     try {
       for (let i = 0; i < chunks.length; i++) {
@@ -1615,6 +2109,7 @@ async function writeRemoteDoc(
         created.push(chunks[i]);
       }
       lastError = null;
+      forgetSyncOrphanDocId(attemptDocId);
       break;
     } catch (err) {
       lastError = err;
@@ -1881,6 +2376,8 @@ async function executeSync(
       appVersion: APP_VERSION,
     });
   };
+  let pushedEntries: SyncEntry[] = [];
+  let appliedEntries: SyncEntry[] = [];
   try {
     const settings = loadSyncSettings();
     if (!settings.enabled) throw new Error("Synchronisatie staat uit.");
@@ -2000,9 +2497,6 @@ async function executeSync(
         (entry) => !pruned.prunedKeys.has(entry.key),
       );
     }
-    sentEntries = direction === "pull" ? [] : local.entries;
-    receivedEntries = fromRemote;
-
     let pushed = 0;
     const unchanged =
       remoteDoc != null && entriesEqual(merged, remoteDoc.entries);
@@ -2017,6 +2511,7 @@ async function executeSync(
         entries: merged,
       };
       pushed = await writeRemoteDoc(personId, settings, doc, remote.events);
+      if (pushed > 0) pushedEntries = merged;
       if (writeIndex) {
         await writeSyncIndex(
           personId,
@@ -2040,6 +2535,7 @@ async function executeSync(
     let stockConflicts = 0;
     let skippedPlan = 0;
     let failedKeys = new Set<string>();
+    let skippedKeys = new Set<string>();
     failedSteps = [];
     const entriesToApply = fromRemote.filter(
       (entry) => settings.categories[entry.category]?.enabled !== false,
@@ -2062,19 +2558,23 @@ async function executeSync(
       stockConflicts = applied.stockConflicts;
       skippedPlan = applied.skippedPlan;
       failedKeys = applied.failedKeys;
+      skippedKeys = applied.skippedKeys;
       failedSteps = applied.failedSteps;
       conflicts += ledgerConflicts + stockConflicts;
     }
 
     // Save meta only for values that are really in local state. A remote entry
-    // that was not applied (disabled category or failed step) must not make
-    // the local value look like a user edit on the next run.
+    // that was not applied (disabled category, failed or ignored value) must
+    // not make the local value look like a user edit on the next run.
     const fromRemoteKeys = new Set(fromRemote.map((entry) => entry.key));
-    const appliedRemoteKeys = new Set(
-      entriesToApply
-        .filter((entry) => !failedKeys.has(entry.key))
-        .map((entry) => entry.key),
+    const notAppliedKeys = new Set([...failedKeys, ...skippedKeys]);
+    const appliedEntriesList = entriesToApply.filter(
+      (entry) => !notAppliedKeys.has(entry.key),
     );
+    const appliedRemoteKeys = new Set(
+      appliedEntriesList.map((entry) => entry.key),
+    );
+    appliedEntries = appliedEntriesList;
     const nextMeta: SyncMeta = { ...local.meta };
     for (const key of pruned.prunedKeys) delete nextMeta[key];
     for (const entry of merged) {
@@ -2168,6 +2668,8 @@ async function executeSync(
         window.dispatchEvent(new CustomEvent("friday:ai-schedule-changed"));
       });
     }
+    sentEntries = pushedEntries;
+    receivedEntries = appliedEntries;
     recordLog(failedSteps);
     return result;
   } catch (err) {

@@ -231,7 +231,13 @@ function writeCalendar(events: FakeCalEvent[]): void {
   writeFileSync(command.calendarFile, JSON.stringify(events));
 }
 
-function makeCalendarApi(failOps: string[]) {
+type CalendarFault = {
+  /** Store the event server-side but fail the response (lost ack). */
+  storeThenFailCreate?: boolean;
+  failDelete?: boolean;
+};
+
+function makeCalendarApi(failOps: string[], fault: CalendarFault = {}) {
   const fail = (op: string) => {
     if (failOps.includes(op)) throw new Error("network error");
   };
@@ -273,8 +279,10 @@ function makeCalendarApi(failOps: string[]) {
         ],
       });
       writeCalendar(events);
+      if (fault.storeThenFailCreate) throw new Error("network error");
     },
     async deleteCalendarEvent(selfUrl: string): Promise<void> {
+      if (fault.failDelete) throw new Error("network error");
       fail("delete");
       const id = Number(String(selfUrl).match(/afspraken\/(\d+)$/)?.[1]);
       const events = readCalendar();
@@ -295,7 +303,10 @@ async function runAction(): Promise<unknown> {
     case "sync": {
       const sync = await import("./sync-service.ts");
       sync.__setSyncCalendarApiForTests(
-        makeCalendarApi(args.failCalendar ?? []) as any,
+        makeCalendarApi(
+          args.failCalendar ?? [],
+          args.calendarFault ?? {},
+        ) as any,
       );
       const { get } = await import("svelte/store");
       try {
@@ -471,6 +482,8 @@ async function runAction(): Promise<unknown> {
       const rawMeta = localStorage.getItem("friday_sync_meta_v1");
       const rawSettings = localStorage.getItem("friday_sync_settings_v1");
       const rawBackup = localStorage.getItem("friday_sync_backup_v1");
+      const rawOrphans = localStorage.getItem("friday_sync_orphans_v1");
+      const rawSyncLog = localStorage.getItem("friday_sync_log_v1");
       return {
         settings: pickedSettings,
         notes: note.content,
@@ -488,6 +501,8 @@ async function runAction(): Promise<unknown> {
         meta: rawMeta ? JSON.parse(rawMeta) : {},
         syncSettings: rawSettings ? JSON.parse(rawSettings) : null,
         backup: rawBackup ? JSON.parse(rawBackup) : null,
+        orphans: rawOrphans ? JSON.parse(rawOrphans) : null,
+        syncLog: rawSyncLog ? JSON.parse(rawSyncLog) : [],
       };
     }
     default:

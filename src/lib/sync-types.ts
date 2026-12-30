@@ -7,6 +7,7 @@ export const SYNC_DB_KEY = "friday_sync_v1";
 export const SYNC_SETTINGS_KEY = "friday_sync_settings_v1";
 export const SYNC_META_KEY = "friday_sync_meta_v1";
 export const SYNC_BACKUP_KEY = "friday_sync_backup_v1";
+export const SYNC_ORPHANS_KEY = "friday_sync_orphans_v1";
 
 export type SyncCategory =
   | "settings"
