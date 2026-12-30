@@ -1,0 +1,1 @@
+import{Ti as e}from"./C8ilQNOO.js";import"./DOHk6kvu.js";var t;{let e=t||={};e.Nsis=`nsis`,e.Msi=`msi`,e.Deb=`deb`,e.Rpm=`rpm`,e.AppImage=`appimage`,e.Pacman=`pacman`,e.App=`app`}async function n(){return e(`plugin:app|version`)}export{n as getVersion};

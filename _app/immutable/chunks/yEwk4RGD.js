@@ -1,1 +1,0 @@
-import"./BmSC_QXC.js";
