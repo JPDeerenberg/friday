@@ -474,7 +474,12 @@ object SyncStateManager {
         if (currentGrades != null) {
             nextMissing = NotifyCore.reconcileMissingGrades(prevGradeKeys, validMissing, currentGradeKeys, now)
             if (prevGrades != null) {
-                val newKeys = NotifyCore.detectNewGradeKeys(prevGradeKeys, validMissing, currentGradeKeys)
+                val newKeys = NotifyCore.detectNewGradeKeys(
+                    prevGradeKeys,
+                    validMissing,
+                    currentGradeKeys,
+                    seedSilently = seedSilently,
+                )
                 if (newKeys.isNotEmpty()) {
                     val byKey = HashMap<String, GradeInfo>()
                     for (i in 0 until currentGrades.length()) {
@@ -523,17 +528,13 @@ object SyncStateManager {
             }
         }
 
-        val finalMessages = if (seedSilently) emptyList() else newMessages
-        val finalGrades = if (seedSilently) emptyList() else newGrades
-        val finalDeadlines = if (seedSilently) emptyList() else upcomingDeadlines
-        val finalCalendarEntries = if (seedSilently) JSONArray() else calendarChangeEntries
-        val finalCalendarChanges = if (seedSilently) emptyList() else calendarChanges
-
+        // Only the grade baseline seeds silently on the v1->v2 migration; real
+        // new messages/deadlines/calendar changes still notify normally.
         val relevanceScore = calculateOverallRelevanceScore(
-            finalMessages.size,
-            finalGrades.size,
-            finalDeadlines.size,
-            finalCalendarChanges.size
+            newMessages.size,
+            newGrades.size,
+            upcomingDeadlines.size,
+            calendarChanges.size
         )
 
         // Build next baseline. Start from previous state so failed sections keep
@@ -570,12 +571,12 @@ object SyncStateManager {
         }
 
         return SyncChanges(
-            newMessages = finalMessages,
-            newGrades = finalGrades,
-            upcomingDeadlines = finalDeadlines,
-            calendarChanges = finalCalendarChanges,
+            newMessages = newMessages,
+            newGrades = newGrades,
+            upcomingDeadlines = upcomingDeadlines,
+            calendarChanges = calendarChanges,
             relevanceScore = relevanceScore,
-            calendarChangeEntries = finalCalendarEntries,
+            calendarChangeEntries = calendarChangeEntries,
             newState = newState,
         )
     }

@@ -68,6 +68,29 @@ class NotifyCoreTest {
     }
 
     @Test
+    fun migrationSeedSilentlySuppressesOnlyTheGradeBaseline() {
+        // v1 -> v2 migration: new grade keys are seeded silently, but the same
+        // function still detects genuinely new grades once seeded.
+        assertTrue(
+            NotifyCore.detectNewGradeKeys(
+                previousKeys = emptyList(),
+                validMissing = emptyMap(),
+                currentKeys = listOf("1", "2"),
+                seedSilently = true,
+            ).isEmpty(),
+        )
+        assertEquals(
+            listOf("1", "2"),
+            NotifyCore.detectNewGradeKeys(
+                previousKeys = emptyList(),
+                validMissing = emptyMap(),
+                currentKeys = listOf("1", "2"),
+                seedSilently = false,
+            ),
+        )
+    }
+
+    @Test
     fun revealFailsClosedAndOnlyExplicitFalseShowsValue() {
         assertFalse(NotifyCore.shouldShowGradeValue(true))
         assertFalse(NotifyCore.shouldShowGradeValue(null))

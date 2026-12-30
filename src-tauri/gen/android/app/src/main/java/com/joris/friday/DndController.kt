@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.service.notification.Condition
 import android.util.Log
 import org.json.JSONArray
@@ -97,6 +99,45 @@ object DndController {
             TAG,
             "reconcile: blocks=${blocks.size} active=${current != null} nextChange=${nextChange?.let(::formatTime) ?: "-"}",
         )
+    }
+
+    /**
+     * Settings "Test DND": on API 29+ toggle Friday's own automatic rule
+     * (never the legacy global filter) and restore the real schedule state
+     * after `durationMs`; on API 24-28 use the legacy interruption filter.
+     */
+    @JvmStatic
+    fun testDnd(context: Context, durationMs: Long) {
+        if (!NotificationHelper.hasDndAccess(context)) {
+            Log.w(TAG, "Cannot test DND: permission not granted")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val prefs = SyncPrefs.read(context)
+                val (id, rule) = ensureRule(context, nm, prefs) ?: return
+                if (!rule.isEnabled) {
+                    rule.setEnabled(true)
+                    nm.updateAutomaticZenRule(id, rule)
+                }
+                setRuleState(nm, id, true)
+                Handler(Looper.getMainLooper()).postDelayed({
+                    try {
+                        reconcile(context)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not restore DND after test", e)
+                    }
+                }, durationMs)
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not run own-rule DND test", e)
+            }
+            return
+        }
+        NotificationHelper.updateDndStatus(context, true)
+        Handler(Looper.getMainLooper()).postDelayed({
+            NotificationHelper.updateDndStatus(context, false)
+        }, durationMs)
     }
 
     /** Current snapshot for the Settings UI. */

@@ -210,6 +210,7 @@
   function checkNotificationTap() {
     const tap = consumeNotificationTap();
     if (tap?.page === "calendar") calendarChangesPopup.set(tap.changes);
+    else if (tap?.page === "settings") navigate("settings");
   }
 
   /** Na (her)verbinden: bewaar alles opnieuw, met een kleine pauze zodat de

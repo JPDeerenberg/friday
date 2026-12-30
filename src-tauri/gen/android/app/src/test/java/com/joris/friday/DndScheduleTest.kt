@@ -217,13 +217,23 @@ class DndScheduleTest {
 
     @Test
     fun parseMagisterDateHandlesOffsetsAndNaiveLocal() {
-        // 2026-12-07T08:30:00Z is 09:30 CET in Amsterdam.
-        val utc = DndController.parseMagisterDate("2026-12-07T08:30:00Z")
-        val local = DndController.parseMagisterDate("2026-12-07T09:30:00")
-        assertEquals(utc, local)
-        val withOffset = DndController.parseMagisterDate("2026-12-07T09:30:00+01:00")
-        assertEquals(utc, withOffset)
-        val fractional = DndController.parseMagisterDate("2026-12-07T08:30:00.0000000Z")
-        assertEquals(utc, fractional)
+        val original = TimeZone.getDefault()
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Europe/Amsterdam"))
+            // 2026-12-07T08:30:00Z is 09:30 CET in Amsterdam.
+            val utc = DndController.parseMagisterDate("2026-12-07T08:30:00Z")
+            val local = DndController.parseMagisterDate("2026-12-07T09:30:00")
+            assertEquals(utc, local)
+            val withOffset = DndController.parseMagisterDate("2026-12-07T09:30:00+01:00")
+            assertEquals(utc, withOffset)
+            val fractional = DndController.parseMagisterDate("2026-12-07T08:30:00.0000000Z")
+            assertEquals(utc, fractional)
+            // Explicit UTC default must not change the instant of offset dates.
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+            assertEquals(utc, DndController.parseMagisterDate("2026-12-07T08:30:00Z"))
+            assertEquals(utc, DndController.parseMagisterDate("2026-12-07T09:30:00+01:00"))
+        } finally {
+            TimeZone.setDefault(original)
+        }
     }
 }

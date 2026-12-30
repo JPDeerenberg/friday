@@ -85,7 +85,9 @@ object NotifyCore {
         previousKeys: List<String>,
         validMissing: Map<String, Long>,
         currentKeys: List<String>,
+        seedSilently: Boolean = false,
     ): List<String> {
+        if (seedSilently) return emptyList()
         val seen = HashSet<String>(previousKeys.size + validMissing.size)
         seen.addAll(previousKeys)
         seen.addAll(validMissing.keys)

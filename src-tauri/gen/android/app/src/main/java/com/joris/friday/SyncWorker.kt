@@ -176,17 +176,18 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
             "ERROR"
         }
 
-        // Never log raw JSON payloads: they can contain grade values.
-        Log.d(
-            TAG,
-            if (resultString.startsWith("ERROR") || resultString.startsWith("AUTH_") ||
-                resultString.startsWith("NO_") || resultString.length <= 80
-            ) {
-                "Sync result: $resultString"
-            } else {
-                "Sync result: JSON payload (${resultString.length} chars)"
-            },
-        )
+        // Never log raw payload data: it can contain grade values.
+        val statusLabel = when {
+            resultString.startsWith("{") || resultString.startsWith("[") -> "payload"
+            resultString.startsWith("ERROR: NO_TOKENS") -> "NO_TOKENS"
+            resultString.startsWith("ERROR: NO_PERSON_ID") -> "NO_PERSON_ID"
+            resultString.startsWith("ERROR: STORE_UNAVAILABLE") -> "STORE_UNAVAILABLE"
+            resultString.startsWith("AUTH_REJECTED") -> "AUTH_REJECTED"
+            resultString.startsWith("AUTH_ERROR") -> "AUTH_ERROR"
+            resultString.startsWith("ERROR") -> "ERROR"
+            else -> "other"
+        }
+        Log.d(TAG, "Sync result: $statusLabel (${resultString.length} chars)")
 
         // Process the sync result and detect changes
         // Only transient failures retry: a dead session (logged out /
@@ -194,13 +195,21 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
         // retrying it every tick just burns battery. The alarm chain keeps
         // firing anyway, so the next tick after a fresh login syncs again.
         if (SyncRetryPolicy.isTerminalSessionError(resultString)) {
-            Log.w(TAG, "Sync not possible (no valid session), not retrying: $resultString")
+            Log.w(
+                TAG,
+                "Sync not possible (no valid session), not retrying: " +
+                    SyncRetryPolicy.failureCode(resultString),
+            )
             recordFailure(resultString)
             return Result.success()
         }
         if (SyncRetryPolicy.isRetryableError(resultString)) {
             val failures = recordFailure(resultString)
-            Log.w(TAG, "Sync failed with error: $resultString ($failures consecutive). Retrying later...")
+            Log.w(
+                TAG,
+                "Sync failed with error: ${SyncRetryPolicy.failureCode(resultString)} " +
+                    "($failures consecutive). Retrying later...",
+            )
             return retryResult(failures)
         }
 
@@ -284,7 +293,7 @@ class SyncWorker(appContext: Context, workerParams: WorkerParameters) :
             }
             val knownSections = listOf("calendar", "grades", "messages", "assignments")
             if (knownSections.all { it in failed }) {
-                Log.w(TAG, "Sync result reports all sections failed: $resultString")
+                Log.w(TAG, "Sync result reports all sections failed (${resultString.length} chars)")
                 return true
             }
 
