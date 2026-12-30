@@ -109,12 +109,13 @@ pub fn write_linux_desktop_entry(path: &Path, exe: &Path, data_dir: &Path) -> Re
 
 /// Copy the running sidecar into the app data dir when the sidecar lives
 /// inside a temporary AppImage mount, and return `(registered exe, restart)`.
-/// `restart` is true only when an existing copy was replaced by a new version.
+/// `restart` is true only when an existing copy was replaced. Refreshes on
+/// file content change (works even without a version) or app version change.
 pub fn resolve_install_exe(
     exe: &Path,
     data_dir: &Path,
     appimage: Option<&str>,
-    version: &str,
+    version: Option<&str>,
 ) -> Result<(PathBuf, bool), String> {
     let is_appimage = appimage.map(|v| !v.trim().is_empty()).unwrap_or(false);
     if !is_appimage {
@@ -124,9 +125,25 @@ pub fn resolve_install_exe(
     let dest = data_dir.join(APPIMAGE_EXE_NAME);
     let marker = data_dir.join(APPIMAGE_VERSION_FILE);
     let recorded = std::fs::read_to_string(&marker).unwrap_or_default();
-    let same_version = recorded.trim() == version;
+    let effective_version = version
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    let version_changed = version
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| recorded.trim() != v)
+        .unwrap_or(false);
     let existed = dest.exists();
-    if same_version && existed {
+    let source_bytes = std::fs::read(exe).map_err(|e| format!("notifier lezen mislukt: {e}"))?;
+    let content_changed = match std::fs::read(&dest) {
+        Ok(bytes) => bytes != source_bytes,
+        Err(_) => true,
+    };
+    if existed && !content_changed && !version_changed {
+        if recorded.trim() != effective_version {
+            let _ = std::fs::write(&marker, effective_version);
+        }
         return Ok((dest, false));
     }
     let name = format!(
@@ -136,7 +153,7 @@ pub fn resolve_install_exe(
         rand::random::<u64>()
     );
     let tmp = data_dir.join(name);
-    std::fs::copy(exe, &tmp).map_err(|e| format!("notifier kopiëren mislukt: {e}"))?;
+    std::fs::write(&tmp, &source_bytes).map_err(|e| format!("notifier kopiëren mislukt: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -147,8 +164,8 @@ pub fn resolve_install_exe(
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("notifier plaatsen mislukt: {e}"));
     }
-    let _ = std::fs::write(&marker, version);
-    Ok((dest, existed && !same_version))
+    let _ = std::fs::write(&marker, effective_version);
+    Ok((dest, existed))
 }
 
 pub fn install(exe: &Path, data_dir: &Path) -> Result<String, String> {
@@ -226,6 +243,9 @@ pub fn uninstall(data_dir: &Path) -> Result<(), String> {
             Err(e) => return Err(format!("autostart verwijderen mislukt: {e}")),
         }
     }
+    // Best-effort cleanup of the stable AppImage copy and its version marker.
+    let _ = std::fs::remove_file(data_dir.join(APPIMAGE_EXE_NAME));
+    let _ = std::fs::remove_file(data_dir.join(APPIMAGE_VERSION_FILE));
     stop_running_instance(data_dir);
     Ok(())
 }
@@ -269,10 +289,10 @@ fn stop_running_instance(data_dir: &Path) -> bool {
 
 /// Stop the old service after replacing the AppImage copy and start the copy
 /// detached. Waits briefly for the instance lock so the new service is not
-/// rejected as "already running".
-pub fn restart_running_instance(exe: &Path, data_dir: &Path) {
+/// rejected as "already running". Returns true when a new service was spawned.
+pub fn restart_running_instance(exe: &Path, data_dir: &Path) -> bool {
     if !stop_running_instance(data_dir) {
-        return;
+        return false;
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < deadline {
@@ -284,13 +304,14 @@ pub fn restart_running_instance(exe: &Path, data_dir: &Path) {
             Err(_) => break,
         }
     }
-    let _ = Command::new(exe)
+    Command::new(exe)
         .arg("--data-dir")
         .arg(data_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+        .is_ok()
 }
 
 pub fn is_installed() -> bool {
@@ -385,7 +406,7 @@ mod tests {
             &source,
             &data_dir,
             Some("/tmp/.mount_Friday/friday.AppImage"),
-            "2.29.0",
+            Some("2.29.0"),
         )
         .unwrap();
         assert_eq!(copied, data_dir.join(APPIMAGE_EXE_NAME));
@@ -398,18 +419,16 @@ mod tests {
             assert_eq!(mode, 0o755);
         }
 
-        // Same version: keep the copy, no restart.
-        std::fs::write(&source, b"v1b").unwrap();
+        // Same version and same binary: keep the copy, no restart.
         let (same, restart) = resolve_install_exe(
             &source,
             &data_dir,
             Some("/tmp/.mount_Friday/friday.AppImage"),
-            "2.29.0",
+            Some("2.29.0"),
         )
         .unwrap();
         assert_eq!(same, copied);
         assert!(!restart);
-        assert_eq!(std::fs::read(&copied).unwrap(), b"v1");
 
         // New version: replace the copy atomically and restart.
         std::fs::write(&source, b"v2").unwrap();
@@ -417,15 +436,29 @@ mod tests {
             &source,
             &data_dir,
             Some("/tmp/.mount_Friday/friday.AppImage"),
-            "2.30.0",
+            Some("2.30.0"),
         )
         .unwrap();
         assert_eq!(updated, copied);
         assert!(restart);
         assert_eq!(std::fs::read(&copied).unwrap(), b"v2");
 
+        // Binary changed without a version arg (manual CLI install): still refreshes.
+        std::fs::write(&source, b"v3").unwrap();
+        let (updated, restart) = resolve_install_exe(
+            &source,
+            &data_dir,
+            Some("/tmp/.mount_Friday/friday.AppImage"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(updated, copied);
+        assert!(restart);
+        assert_eq!(std::fs::read(&copied).unwrap(), b"v3");
+
         // Not an AppImage: register the original exe untouched.
-        let (plain, restart) = resolve_install_exe(&source, &data_dir, None, "2.30.0").unwrap();
+        let (plain, restart) =
+            resolve_install_exe(&source, &data_dir, None, Some("2.30.0")).unwrap();
         assert_eq!(plain, source);
         assert!(!restart);
 
@@ -434,6 +467,20 @@ mod tests {
         write_linux_desktop_entry(&desktop, &copied, &data_dir).unwrap();
         let entry = std::fs::read_to_string(&desktop).unwrap();
         assert!(entry.contains(&copied.to_string_lossy().to_string()));
+
+        // Uninstall at an isolated XDG_CONFIG_HOME removes the copy + marker.
+        let old_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        std::env::set_var("XDG_CONFIG_HOME", dir.join("xdg"));
+        install(&copied, &data_dir).unwrap();
+        assert!(copied.exists());
+        assert!(data_dir.join(APPIMAGE_VERSION_FILE).exists());
+        uninstall(&data_dir).unwrap();
+        assert!(!copied.exists());
+        assert!(!data_dir.join(APPIMAGE_VERSION_FILE).exists());
+        match old_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

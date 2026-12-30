@@ -486,7 +486,7 @@ fn find_notifier_sidecar() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn run_notifier_sidecar(args: &[&str], data_dir: &std::path::Path) -> Result<(), String> {
+fn run_notifier_sidecar(args: &[&str], data_dir: &std::path::Path) -> Result<String, String> {
     let sidecar = find_notifier_sidecar().ok_or_else(|| {
         "Achtergrondservice-programma niet gevonden (friday-notifier).".to_string()
     })?;
@@ -503,7 +503,7 @@ fn run_notifier_sidecar(args: &[&str], data_dir: &std::path::Path) -> Result<(),
             stderr.trim().chars().take(200).collect::<String>()
         ));
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 /// Desktop notifier status for Settings (N-8): installed/active heartbeat,
@@ -557,18 +557,36 @@ pub fn install_desktop_notifier(app: AppHandle) -> Result<serde_json::Value, Str
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let dir = desktop_data_dir(&app)?;
-        run_notifier_sidecar(&["--install"], &dir)?;
-        let sidecar = find_notifier_sidecar()
-            .ok_or_else(|| "Achtergrondservice-programma niet gevonden.".to_string())?;
-        // Detached spawn; the single-instance lock keeps it singular.
-        std::process::Command::new(sidecar)
-            .arg("--data-dir")
-            .arg(&dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Achtergrondservice starten mislukt: {e}"))?;
+        let output = run_notifier_sidecar(
+            &["--install", "--app-version", env!("CARGO_PKG_VERSION")],
+            &dir,
+        )?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&output).unwrap_or(serde_json::Value::Null);
+        let restarted = parsed
+            .get("restarted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !restarted {
+            // In an AppImage the install step copies the sidecar to the stable
+            // data dir and returns that path; spawn that instead of the mount.
+            let exe = parsed
+                .get("executable")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_file())
+                .or_else(find_notifier_sidecar)
+                .ok_or_else(|| "Achtergrondservice-programma niet gevonden.".to_string())?;
+            // Detached spawn; the single-instance lock keeps it singular.
+            std::process::Command::new(exe)
+                .arg("--data-dir")
+                .arg(&dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Achtergrondservice starten mislukt: {e}"))?;
+        }
         get_desktop_notifier_status(app)
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -583,7 +601,7 @@ pub fn uninstall_desktop_notifier(app: AppHandle) -> Result<serde_json::Value, S
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let dir = desktop_data_dir(&app)?;
-        run_notifier_sidecar(&["--uninstall"], &dir)?;
+        let _ = run_notifier_sidecar(&["--uninstall"], &dir)?;
         get_desktop_notifier_status(app)
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]

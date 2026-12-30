@@ -27,6 +27,7 @@ Usage:
 Options:
   --data-dir <dir>   override app data dir (default: Tauri app_data_dir for
                      com.joris.friday; env FRIDAY_DATA_DIR also works)
+  --app-version <v>  app version for AppImage copy refresh (from the app)
 ";
 
 #[derive(Default)]
@@ -40,6 +41,7 @@ struct Args {
     help: bool,
     input: Option<String>,
     data_dir: Option<PathBuf>,
+    app_version: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -65,6 +67,12 @@ fn parse_args() -> Result<Args, String> {
                     .next()
                     .ok_or_else(|| "--data-dir vereist een pad".to_string())?;
                 args.data_dir = Some(PathBuf::from(value));
+            }
+            "--app-version" => {
+                args.app_version = Some(
+                    iter.next()
+                        .ok_or_else(|| "--app-version vereist een waarde".to_string())?,
+                );
             }
             other => return Err(format!("onbekende optie: {other}")),
         }
@@ -155,7 +163,7 @@ async fn main() {
             &exe,
             &data_dir,
             appimage.as_deref(),
-            env!("CARGO_PKG_VERSION"),
+            args.app_version.as_deref(),
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -170,9 +178,7 @@ async fn main() {
                 std::process::exit(1);
             }
         };
-        if restart {
-            autostart::restart_running_instance(&exe, &data_dir);
-        }
+        let restarted = restart && autostart::restart_running_instance(&exe, &data_dir);
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -180,6 +186,7 @@ async fn main() {
                 "path": install_path,
                 "executable": exe.to_string_lossy(),
                 "updated": restart,
+                "restarted": restarted,
             }))
             .unwrap_or_default()
         );
